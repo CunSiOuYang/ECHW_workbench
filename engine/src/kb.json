@@ -1,0 +1,51 @@
+{
+  "_说明": "器件参数知识库。confidence: datasheet=取自规格书; assumed=工程估值,报告中会标注,请人工核对。新增器件时按同样格式补充。",
+
+  "LM2675M-ADJ": {
+    "type": "buck_adj",
+    "vref_nom": 1.21,
+    "vref_min": 1.186,
+    "vref_max": 1.234,
+    "ifb_max_a": 1e-7,
+    "confidence": { "vref": "datasheet", "ifb_max_a": "assumed" },
+    "备注": "Vref 限值已含全温度/线性/负载调整率(全包络)"
+  },
+  "MURS120": {
+    "type": "diode",
+    "vf_min": 0.5,
+    "vf_max": 0.875,
+    "confidence": { "vf_max": "datasheet", "vf_min": "assumed" },
+    "备注": "Vf 随电流/温度变化大,按实际负载电流核对"
+  },
+  "MIC5209-5.0": {
+    "type": "ldo_fixed",
+    "vout_nom": 5.0,
+    "acc_total": 0.02,
+    "dropout_max_v": 0.5,
+    "confidence": { "acc_total": "assumed", "dropout_max_v": "assumed" },
+    "备注": "±2% 为全温度范围估值,请按实际采购批次规格书核对"
+  },
+  "MIC5209-3.3": {
+    "type": "ldo_fixed",
+    "vout_nom": 3.3,
+    "acc_total": 0.02,
+    "dropout_max_v": 0.5,
+    "confidence": { "acc_total": "assumed", "dropout_max_v": "assumed" },
+    "备注": "同上"
+  },
+  "ADM660": {
+    "type": "charge_pump_inverter",
+    "rout_min_ohm": 0.0,
+    "rout_max_ohm": 30.0,
+    "confidence": { "rout_max_ohm": "assumed" },
+    "备注": "输出内阻随 V+/温度变化,重载时输出幅度明显下降"
+  },
+  "LM2990S-5": {
+    "type": "ldo_fixed",
+    "vout_nom": -5.0,
+    "acc_total": 0.05,
+    "dropout_max_v": 0.6,
+    "confidence": { "acc_total": "assumed", "dropout_max_v": "datasheet" },
+    "备注": "负压LDO;±5% 为估值需核对。注意输入-6V时裕量很紧"
+  }
+}

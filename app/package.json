@@ -1,0 +1,16 @@
+{
+  "name": "circuit-wcca-agent",
+  "version": "0.1.0",
+  "description": "电路原理图 WCCA 分析 Agent 桌面端",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^3.11.174"
+  }
+}

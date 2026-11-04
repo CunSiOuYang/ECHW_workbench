@@ -1,0 +1,217 @@
+const { app, BrowserWindow, nativeImage } = require("electron");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const childProcess = require("node:child_process");
+const { PassThrough } = require("node:stream");
+
+const root = process.env.WCCA_TEST_DATA;
+if (!root) throw new Error("Run this fixture through npm test.");
+const inbox = path.join(root, "copilot_inbox");
+fs.mkdirSync(inbox);
+fs.mkdirSync(path.join(root, "library"));
+const historyMarker = "HISTORY_FIXTURE_DO_NOT_AUTO_RESTORE";
+const historyExtraction = JSON.stringify({
+  source_image: historyMarker, vin_nom: null, vin_tol: 0.1,
+  blocks: [], analysis_note: historyMarker,
+});
+const fixtureImage = nativeImage.createFromBitmap(Buffer.alloc(32 * 16 * 4, 255),
+  { width: 32, height: 16 }).toPNG();
+for (const [folder, fp] of [
+  ["copilot_outbox", "111111111111"], ["library", "222222222222"],
+]) {
+  const dir = path.join(root, folder, fp);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "extraction.json"), historyExtraction);
+  fs.writeFileSync(path.join(dir, "wcca.json"), "{}");
+  fs.writeFileSync(path.join(dir, "wcca.md"), "# Saved history\n");
+  fs.writeFileSync(path.join(dir, "original.png"), fixtureImage);
+}
+fs.writeFileSync(path.join(inbox, ".status.json"), JSON.stringify({
+  system_state: "ready", vscode_side: { listener_alive: true },
+}));
+fs.writeFileSync(path.join(inbox, ".listener_alive"), new Date().toISOString());
+process.env.WCCA_DATA = root;
+app.setPath("userData", path.join(root, "electron-profile"));
+app.commandLine.appendSwitch("disable-gpu");
+
+// Exercise the activation command without opening another Copilot conversation.
+let activationPrompt = "";
+const engineHold = { enabled: false, callback: null };
+const originalExecFile = childProcess.execFile;
+childProcess.execFile = function (file, args, options, callback) {
+  if (args?.includes("code chat --mode agent --reuse-window -")) {
+    const stdin = new PassThrough();
+    stdin.on("data", (data) => { activationPrompt += data; });
+    stdin.on("finish", () => callback(null, "", ""));
+    return { stdin };
+  }
+  if (engineHold.enabled && args?.includes("analyze")) {
+    engineHold.callback = callback;
+    return { stdout: new PassThrough(), stderr: new PassThrough() };
+  }
+  return originalExecFile(file, args, options, callback);
+};
+
+const workers = [];
+function startListener() {
+  const worker = childProcess.spawn("powershell.exe", ["-NoProfile", "-File",
+    path.join(__dirname, "..", "scripts", "listen-copilot.ps1"),
+    "-Inbox", inbox, "-MaxSeconds", "40", "-PollMilliseconds", "100"]);
+  worker.stderr.on("data", (data) => process.stderr.write(data));
+  workers.push(worker);
+  return worker;
+}
+
+async function until(check) {
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("Timed out waiting for Electron UI transition");
+}
+
+async function run(win) {
+  const evaluate = (source) => win.webContents.executeJavaScript(source);
+  await until(() => evaluate("document.getElementById('waiting-message').textContent.includes('本次')"));
+  const view = () => evaluate(`({
+    waiting: document.body.classList.contains("backend-waiting"),
+    mainVisible: getComputedStyle(document.getElementById("app-main")).display !== "none",
+    apiVisible: getComputedStyle(document.getElementById("btn-env")).display !== "none",
+    modalVisible: getComputedStyle(document.getElementById("pdf-modal")).display !== "none",
+    allInert: [...document.querySelectorAll("[data-backend-ui]")].every(e => e.inert),
+    visibleButtons: [...document.querySelectorAll("button")].filter(e => e.getClientRects().length).length,
+    badge: document.getElementById("system-status").textContent
+  })`);
+  const assertBlankWorkspace = async () => {
+    const workspace = await evaluate(`({
+      json: document.getElementById("json-text").value,
+      jsonPath: document.getElementById("json-path").textContent,
+      imagePath: document.getElementById("image-path").textContent,
+      previewHasSource: document.getElementById("image-preview").hasAttribute("src"),
+      report: document.getElementById("report").textContent.trim(),
+      overlayStatus: document.getElementById("overlay-status").textContent,
+      restoredHistory: document.getElementById("log").textContent.includes(${JSON.stringify(historyMarker)})
+        || document.getElementById("log").textContent.includes("收到 Copilot 结果")
+    })`);
+    assert.equal(workspace.json, "", "Saved archives must not populate a fresh workspace");
+    assert.equal(workspace.jsonPath, "");
+    assert.equal(workspace.imagePath, "");
+    assert.equal(workspace.previewHasSource, false);
+    assert.equal(workspace.report, "报告生成后显示在这里");
+    assert.match(workspace.overlayStatus, /等待分析流程加载图纸/);
+    assert.equal(workspace.restoredHistory, false);
+  };
+  assert.equal((await view()).waiting, true);
+  assert.equal((await view()).visibleButtons, 0);
+  await evaluate("document.getElementById('pdf-modal').style.display = 'flex'");
+  assert.equal((await view()).modalVisible, false);
+  await until(() => activationPrompt.includes("开启WCCA"));
+  assert.equal((await view()).waiting, true, "No ready before acknowledgement");
+  await assertBlankWorkspace();
+
+  const startup = startListener();
+  await until(() => startup.exitCode === 0);
+  await until(async () => (await view()).badge.includes("确认中"));
+  assert.equal((await view()).waiting, true, "Live listener alone cannot open the main page");
+  assert.equal((await view()).visibleButtons, 0);
+  assert.equal(fs.existsSync(path.join(inbox, ".copilot-confirmation.json")), false);
+  // Simulate Copilot's explicit confirmation, not a listener-generated response.
+  const request = JSON.parse(fs.readFileSync(path.join(inbox, ".connection.json"), "utf8"));
+  fs.writeFileSync(path.join(inbox, ".copilot-confirmation.json"), JSON.stringify({
+    protocol_version: 2, session_id: request.session_id,
+    confirmed_by: "copilot", confirmed_at: new Date().toISOString(),
+  }));
+  assert.equal((await view()).waiting, true, "Confirmation alone cannot replace a live listener");
+  const active = startListener();
+  await until(async () => !(await view()).waiting);
+  assert.equal((await view()).mainVisible, true);
+  assert.equal((await view()).apiVisible, true);
+  await evaluate("document.getElementById('pdf-modal').style.display = 'none'");
+  await assertBlankWorkspace();
+
+  const imageBase64 = await evaluate(`(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 8;
+    canvas.getContext("2d").fillRect(0, 0, 8, 8);
+    return canvas.toDataURL("image/png").split(",")[1];
+  })()`);
+  const imagePath = path.join(root, "fixture.png");
+  fs.writeFileSync(imagePath, Buffer.from(imageBase64, "base64"));
+  const sent = await evaluate(`window.wcca.sendToCopilot(${JSON.stringify(imagePath)})`);
+  assert.equal(sent.status.connection_state, "connected");
+  assert.equal(sent.status.task_state, "queued");
+  await until(async () => (await view()).badge.includes("处理中"));
+  assert.equal((await view()).mainVisible, true);
+  assert.equal((await view()).waiting, false);
+
+  await evaluate(`(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 10;
+    const data = canvas.toDataURL("image/png").split(",")[1];
+    await window.wcca.pdfSavePage("abcdef123456", 1, data, "fixture.pdf");
+    return window.wcca.pdfSendPages("abcdef123456", [1]);
+  })()`);
+  assert.equal((await view()).waiting, false, "PDF submission must not reset connection");
+  const status = await evaluate("window.wcca.readStatus()");
+  assert.equal(status.connection_state, "connected");
+  assert.equal(status.backlog_count, 2);
+
+  await until(() => active.exitCode === 0);
+  for (const file of fs.readdirSync(inbox).filter((name) => name.endsWith(".request.json"))) {
+    fs.unlinkSync(path.join(inbox, file));
+  }
+  const rearmed = startListener();
+  await until(async () => (await view()).badge.includes("就绪"));
+  assert.equal((await view()).mainVisible, true);
+  await evaluate("document.querySelector('.tab[data-tab=\"library\"]').click()");
+  await until(() => evaluate("document.querySelectorAll('.lib-card').length === 2"));
+  await evaluate(`Array.from(document.querySelectorAll(".lib-card"))
+    .find(card => card.querySelector(".lib-fp").textContent === "222222222222").click()`);
+  await until(() => evaluate(`document.getElementById("json-text").value.includes(${JSON.stringify(historyMarker)})
+    && document.querySelector('.tab[data-tab="overlay"]').classList.contains("active")`));
+  assert.equal(fs.readFileSync(path.join(root, "library", "222222222222", "extraction.json"), "utf8"),
+    historyExtraction, "Manual archive opening must preserve stored data");
+  await require("./archive-deletion.cjs")(win, root, engineHold);
+  if (rearmed.exitCode === null && rearmed.signalCode === null) {
+    const exited = new Promise((resolve) => rearmed.once("exit", resolve));
+    rearmed.kill();
+    await exited;
+  }
+  fs.writeFileSync(path.join(inbox, ".listener_alive"),
+    new Date(Date.now() - 600001).toISOString());
+  await until(async () => (await view()).waiting);
+  const disconnected = await view();
+  assert.equal(disconnected.visibleButtons, 0);
+  assert.equal(disconnected.allInert, true);
+  assert.equal(disconnected.apiVisible, false);
+  assert.equal(disconnected.modalVisible, false);
+  const closingListener = startListener();
+  await until(async () => (await view()).badge.includes("就绪"));
+  fs.writeFileSync(path.join(root, "shutdown-listener.json"), JSON.stringify({
+    pid: closingListener.pid,
+  }));
+  console.log("CONNECTION_UI_OK");
+  win.close();
+}
+
+app.on("browser-window-created", (_event, win) => {
+  win.hide();
+  win.webContents.once("did-finish-load", () => {
+    run(win).catch((error) => {
+      console.error(error);
+      finish(1);
+    });
+  });
+});
+
+function finish(code) {
+  for (const worker of workers) {
+    if (worker.exitCode === null) worker.kill();
+  }
+  for (const win of BrowserWindow.getAllWindows()) win.destroy();
+  app.exit(code);
+}
+
+require("../main");

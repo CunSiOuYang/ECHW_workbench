@@ -1,0 +1,46 @@
+# Local configuration and editor permissions
+.env
+.env.*
+!.env.example
+/.vscode/
+
+# User documents and generated analysis
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.webp
+*.pdf
+*.extraction.json
+*.wcca.md
+*.wcca.json
+wcca.md
+wcca.json
+/data/*
+!/data/components_db.json
+!/data/copilot_inbox/
+/data/copilot_inbox/*
+!/data/copilot_inbox/README.md
+/engine/samples/*
+!/engine/samples/example_extraction.json
+
+# Downloaded runtimes, dependencies and diagnostic experiments
+node_modules/
+/python/
+/probe/
+*.zip
+*.7z
+
+# Build products and caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+/app/dist/
+/app/out/
+coverage/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

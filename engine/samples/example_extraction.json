@@ -1,0 +1,28 @@
+{
+  "source_image": "Synthetic example; not extracted from a user schematic",
+  "vin_nom": 5.0,
+  "vin_tol": 0.05,
+  "blocks": [
+    {
+      "id": "EXAMPLE_LDO",
+      "name": "Synthetic 5 V to 3.3 V LDO",
+      "topology": "ldo_fixed",
+      "input_net": "VIN",
+      "output_net": "VOUT",
+      "components": [
+        {
+          "ref": "U1",
+          "part": "MIC5209-3.3",
+          "value": null,
+          "role": "regulator"
+        }
+      ],
+      "test_points": [
+        {
+          "id": "TP_OUT",
+          "net": "VOUT"
+        }
+      ]
+    }
+  ]
+}

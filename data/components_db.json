@@ -1,0 +1,101 @@
+{
+  "_说明": "器件知识库(UI 展示层):引脚定义/封装/datasheet 链接。WCCA 计算参数在 src/kb.json,通过 params_ref 关联。symbol_pins 描述 CAD 库标准符号的引脚布局(side=left/right,数组顺序即从上到下),供叠加视图 hover 时做引脚投影。新增器件照此格式补充即可,越用越全。",
+
+  "LM2675M-ADJ": {
+    "desc": "1A 降压开关稳压器 SIMPLE SWITCHER,输入 8~40V",
+    "manufacturer": "TI",
+    "package": "SOIC-8",
+    "params_ref": "LM2675M-ADJ",
+    "datasheet": "https://www.ti.com/lit/ds/symlink/lm2675.pdf",
+    "symbol_pins": [
+      { "num": 7, "name": "VIN", "side": "left",  "desc": "电源输入 8~40V" },
+      { "num": 5, "name": "EN",  "side": "left",  "desc": "使能,高电平工作,可上电时序控制" },
+      { "num": 2, "name": "NC",  "side": "left" },
+      { "num": 3, "name": "NC",  "side": "left" },
+      { "num": 6, "name": "GND", "side": "left" },
+      { "num": 8, "name": "VSW", "side": "right", "desc": "开关节点,接电感与续流二极管" },
+      { "num": 1, "name": "CB",  "side": "right", "desc": "自举电容 0.01uF" },
+      { "num": 4, "name": "FB",  "side": "right", "desc": "反馈输入,Vref=1.21V,接分压器中点" }
+    ]
+  },
+
+  "MIC5209-5.0YS": {
+    "desc": "500mA 低噪声 LDO,固定 5.0V 输出",
+    "manufacturer": "Microchip",
+    "package": "SOT-223",
+    "params_ref": "MIC5209-5.0",
+    "datasheet": "https://ww1.microchip.com/downloads/en/DeviceDoc/MIC5209.pdf",
+    "symbol_pins": [
+      { "num": 1,     "name": "VIN",  "side": "left",  "desc": "输入,需高于输出+压差" },
+      { "num": 2,     "name": "GND",  "side": "left" },
+      { "num": "TAB", "name": "TAB",  "side": "left",  "desc": "散热焊盘,内部接 GND" },
+      { "num": 3,     "name": "VOUT", "side": "right", "desc": "固定 5.0V 输出" }
+    ]
+  },
+
+  "MIC5209-3.3YU": {
+    "desc": "500mA 低噪声 LDO,固定 3.3V 输出",
+    "manufacturer": "Microchip",
+    "package": "SOT-23-5",
+    "params_ref": "MIC5209-3.3",
+    "datasheet": "https://ww1.microchip.com/downloads/en/DeviceDoc/MIC5209.pdf",
+    "symbol_pins": [
+      { "num": 2,     "name": "VIN",  "side": "left",  "desc": "输入" },
+      { "num": 1,     "name": "EN",   "side": "left",  "desc": "使能(此符号接 VIN 常开)" },
+      { "num": 3,     "name": "GND",  "side": "left" },
+      { "num": "TAB", "name": "TAB",  "side": "left",  "desc": "散热焊盘,内部接 GND" },
+      { "num": 4,     "name": "VOUT", "side": "right", "desc": "固定 3.3V 输出" },
+      { "num": 5,     "name": "BYP",  "side": "right", "desc": "噪声旁路,470pF 到地" }
+    ]
+  },
+
+  "ADM660ARZ": {
+    "desc": "电荷泵电压反相器,+1.5~7V 输入 → 反相输出",
+    "manufacturer": "ADI",
+    "package": "SOIC-8",
+    "params_ref": "ADM660",
+    "datasheet": "https://www.analog.com/media/en/technical-documentation/data-sheets/ADM660_866.pdf",
+    "symbol_pins": [
+      { "num": 8, "name": "V+",  "side": "left",  "desc": "正电源输入" },
+      { "num": 1, "name": "FC",  "side": "left",  "desc": "振荡频率选择" },
+      { "num": 7, "name": "OSC", "side": "left",  "desc": "外接振荡电容(可选)" },
+      { "num": 6, "name": "LV",  "side": "left",  "desc": "低压模式选择" },
+      { "num": 3, "name": "GND", "side": "left" },
+      { "num": 5, "name": "OUT",  "side": "right", "desc": "反相输出 -VIN(带内阻)" },
+      { "num": 2, "name": "CAP+", "side": "right", "desc": "泵电容正端" },
+      { "num": 4, "name": "CAP-", "side": "right", "desc": "泵电容负端" }
+    ]
+  },
+
+  "LM2990S-5": {
+    "desc": "1A 负压 LDO,固定 -5V 输出,压差 0.6V",
+    "manufacturer": "TI",
+    "package": "TO-263 (D2PAK)",
+    "params_ref": "LM2990S-5",
+    "datasheet": "https://www.ti.com/lit/ds/symlink/lm2990.pdf",
+    "symbol_pins": [
+      { "num": 2,     "name": "VIN",  "side": "left",  "desc": "负压输入,幅度需 >5.6V" },
+      { "num": "TAB", "name": "TAB",  "side": "left",  "desc": "散热焊盘,内部接 VIN" },
+      { "num": 1,     "name": "GND",  "side": "left" },
+      { "num": 3,     "name": "VOUT", "side": "right", "desc": "固定 -5V 输出" }
+    ]
+  },
+
+  "MURS120T3": {
+    "desc": "1A 200V 超快恢复整流二极管,Vf 0.5~0.875V",
+    "manufacturer": "onsemi",
+    "package": "SMA",
+    "params_ref": "MURS120",
+    "datasheet": "https://www.onsemi.com/pdf/datasheet/murs120t3-d.pdf",
+    "symbol_pins": null
+  },
+
+  "DL5819": {
+    "desc": "1A 40V 肖特基二极管(续流用)",
+    "manufacturer": "LRC",
+    "package": "SOD-123",
+    "params_ref": null,
+    "datasheet": null,
+    "symbol_pins": null
+  }
+}
