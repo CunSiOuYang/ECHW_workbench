@@ -109,10 +109,10 @@
       "topology": "buck_adj|ldo_fixed|charge_pump_inverter",
       "input_net": "+24V", "output_net": "+6.3V",
       "components": [
-        {"ref": "U7", "part": "LM2675M-ADJ", "value": null, "role": "regulator"},
-        {"ref": "R2", "part": "", "value": 4220, "role": "fb_top"}
+        {"ref": "U7", "part": "LM2675M-ADJ", "value": null, "role": "regulator", "bbox": [100, 100, 120, 150]},
+        {"ref": "R2", "part": "", "value": 4220, "role": "fb_top", "bbox": [300, 100, 24, 48]}
       ],
-      "test_points": [{"id": "TP2", "net": "+6.3V"}]
+      "test_points": [{"id": "TP2", "net": "+6.3V", "bbox": [350, 70, 24, 44]}]
     }
   ]
 }
@@ -123,6 +123,11 @@
 - `role` 取值:`regulator` / `fb_top`(反馈上分压电阻) / `fb_bottom` /
   `input_diode` / `series_element`(0Ω串阻) / `""`
 - 电阻 `value` 单位:欧姆(4.99K → 4990)
+- 上述 `bbox` 数字仅为格式示例,实际提取必须按当前原图定位。
+- 每个已识别器件和测试点必须提供 `bbox: [x, y, width, height]`,单位为原图像素,
+  坐标基于档案中的 `original.png` 实际尺寸,不是预览图或缩放后的尺寸。
+  叠加视图只绘制有 `bbox` 的条目;提交前检查坐标非负、宽高为正且边界不超出原图。
+  无法定位时填 `null` 并明确告知用户,禁止猜测坐标或静默省略全部边界框。
 - `topology`:可调 buck = `buck_adj`;固定 LDO = `ldo_fixed`;
   电荷泵反相(ADM660 类)= `charge_pump_inverter`
 - 级联顺序:模块 A 的 output_net 是模块 B 的 input_net 时,A 排前面
