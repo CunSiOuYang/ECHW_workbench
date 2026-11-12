@@ -16,9 +16,24 @@ function readJson(file) {
 }
 
 function writeJson(file, value) {
-  const temp = file + ".tmp";
-  fs.writeFileSync(temp, JSON.stringify(value), "utf8");
-  fs.renameSync(temp, file);
+  const temp = `${file}.${process.pid}.tmp`;
+  const retryWait = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value), "utf8");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(temp, file);
+        return;
+      } catch (error) {
+        if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) || attempt >= 19) {
+          throw error;
+        }
+        Atomics.wait(retryWait, 0, 0, 10);
+      }
+    }
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 class BackendConnection {

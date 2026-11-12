@@ -43,6 +43,15 @@ fs.writeFileSync(path.join(inbox, ".status.json"), JSON.stringify({
 fs.writeFileSync(path.join(inbox, ".listener_alive"), new Date().toISOString());
 process.env.WCCA_DATA = root;
 process.env.WCCA_REGISTRY_ROOT = path.join(root, "integration");
+if (process.argv.includes("--startup-publication-failure")) {
+  const rename = fs.renameSync;
+  fs.renameSync = (source, target) => {
+    if (target === path.join(inbox, ".connection.json")) {
+      throw Object.assign(new Error("STARTUP_SESSION_LOCK"), { code: "EPERM" });
+    }
+    return rename(source, target);
+  };
+}
 app.setPath("userData", path.join(root, "electron-profile"));
 app.commandLine.appendSwitch("disable-gpu");
 
@@ -209,6 +218,13 @@ async function run(win) {
   assert.equal((await view()).apiVisible, true);
   await evaluate("document.getElementById('pdf-modal').style.display = 'none'");
   await assertBlankWorkspace();
+
+  if (process.argv.includes("--issue-overlay-only")) {
+    await require("./joint-analysis.cjs")(win, root);
+    console.log("ISSUE_OVERLAY_OK");
+    win.close();
+    return;
+  }
 
   const imageBase64 = await evaluate(`(() => {
     const canvas = document.createElement("canvas");

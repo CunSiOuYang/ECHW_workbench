@@ -149,8 +149,27 @@ body:not(.backend-waiting) #app-waiting { display: none; }
 .legend-item { display: flex; align-items: center; gap: 6px; }
 .legend-color { width: 16px; height: 3px; border-radius: 2px; }
 .issue-warning { color: #dc2626; font-weight: 600; }
-.tp-bad { color: #dc2626; }
-.tp-good { color: #16a34a; }
+button.ghost.tp-bad { color: #dc2626; }
+button.ghost.tp-good { color: #15803d; }
+button.ghost.location-selected {
+  outline: 2px solid #2563eb; outline-offset: -2px; background: #dbeafe;
+}
+.issue-list { display: grid; gap: 6px; }
+button.issue-link {
+  width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere;
+  color: #b91c1c; background: #fff; border: 1px solid #fecaca;
+  border-radius: 4px; padding: 8px; line-height: 1.5;
+}
+button.issue-link:not(:disabled):hover { color: #991b1b; background: #fff1f2; }
+button.issue-link[aria-pressed="true"] { border-color: #dc2626; background: #fef2f2; font-weight: 600; }
+button.issue-link:focus-visible { outline: 2px solid #b91c1c; outline-offset: 2px; }
+.issue-flashing { animation: issue-message-flash 500ms step-end 6; }
+@keyframes issue-message-flash {
+  50% { background-color: #fee2e2; color: #991b1b; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .issue-flashing { animation: none; }
+}
 
 /* 图纸柜 */
 .lib-grid {

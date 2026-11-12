@@ -12,10 +12,27 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $mutex = $null
 $ownsMutex = $false
 
-function Read-Record($Path) {
-    try { return ([IO.File]::ReadAllText($Path, $utf8) | ConvertFrom-Json) }
+function Read-TextRecord($Path) {
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+            ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $reader = [IO.StreamReader]::new($stream, $utf8, $true)
+        return $reader.ReadToEnd()
+    }
     catch [IO.FileNotFoundException] { return $null }
     catch [IO.DirectoryNotFoundException] { return $null }
+    finally {
+        if ($reader) { $reader.Dispose() }
+        elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Read-Record($Path) {
+    $text = Read-TextRecord $Path
+    if ($null -eq $text) { return $null }
+    return ($text | ConvertFrom-Json)
 }
 
 function Write-Record($Path, $Value) {
@@ -23,7 +40,13 @@ function Write-Record($Path, $Value) {
     [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 8), $utf8)
     try {
         if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
-        else { [IO.File]::Move($temporary, $Path) }
+        else {
+            try { [IO.File]::Move($temporary, $Path) }
+            catch [IO.IOException] {
+                if (-not [IO.File]::Exists($Path)) { throw }
+                [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+            }
+        }
     } finally {
         if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
     }
@@ -79,7 +102,9 @@ function Get-ConnectionState($Request) {
     }
     $heartbeatPath = Join-Path $inbox '.listener_alive'
     if (-not [IO.File]::Exists($heartbeatPath) -or -not $status.vscode_side.listener_alive) { return 'OFFLINE' }
-    $age = ([DateTimeOffset]::UtcNow - [DateTimeOffset]([IO.File]::ReadAllText($heartbeatPath, $utf8).Trim())).TotalSeconds
+    $heartbeatText = Read-TextRecord $heartbeatPath
+    if ($null -eq $heartbeatText) { return 'OFFLINE' }
+    $age = ([DateTimeOffset]::UtcNow - [DateTimeOffset]($heartbeatText.Trim())).TotalSeconds
     $maximum = if ($Request.execution_mode -eq 'app-owned') { 15 } else { 600 }
     if ($age -lt -5 -or $age -ge $maximum) { return 'OFFLINE' }
     if ($status.vscode_side.listener_pid -and -not (Test-ProcessIdentity $status.vscode_side.listener_pid $status.vscode_side.listener_started_at)) { return 'OFFLINE' }

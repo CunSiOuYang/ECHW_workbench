@@ -15,6 +15,29 @@ function isRunning(pid) {
   }
 }
 
+test("startup publication failure exits instead of leaving a windowless application", { timeout: 15000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-startup-failure-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"),
+    [path.join(__dirname, "..", "test-support", "connection-ui.cjs"), "--startup-publication-failure"], { env });
+  let output = "";
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  child.stdout.on("data", chunk => { output += chunk; });
+  child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  assert.equal(code, 1, output);
+  assert.match(output, /WCCA startup failed:.*STARTUP_SESSION_LOCK/s);
+  assert.doesNotMatch(output, /UnhandledPromiseRejection/);
+  assert.equal(isRunning(child.pid), false);
+});
+
 for (const managed of [true, false]) {
   test(`${managed ? "Copilot-managed" : "standalone"} bootstrap respects the launch source`,
     { timeout: 20000 }, async (t) => {
@@ -80,6 +103,27 @@ test("real Electron owns listener handoffs and releases the child on shutdown", 
     }
     console.log("LIFECYCLE_RESOURCES " + JSON.stringify(results));
   });
+
+test("real Electron links analysis issues and schematic flashes", { timeout: 60000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-issue-overlay-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"),
+    [path.join(__dirname, "..", "test-support", "connection-ui.cjs"), "--issue-overlay-only"], { env });
+  let output = "";
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const code = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  assert.equal(code, 0, output);
+  assert.match(output, /ISSUE_OVERLAY_OK/);
+});
 
 test("real Electron PDF selection, background rendering, overlay viewport, archives and shutdown", { timeout: 60000 },
   async (t) => {

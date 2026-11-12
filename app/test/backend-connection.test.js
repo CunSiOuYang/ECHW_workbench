@@ -535,6 +535,87 @@ test("managed listener host marks a killed child offline and never rewrites anot
       "replacement marker");
   });
 
+test("session record reads do not block atomic updates", { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
+  const state = fixture(t, { dataLayout: true });
+  const home = path.resolve(__dirname, "..", "..");
+  const results = Array.from({ length: 3 }, () => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+      path.join(home, "app", "scripts", "wcca-session.ps1"), "-Mode", "Inspect",
+      "-InstallationRoot", home, "-DataRoot", path.dirname(state.inbox),
+      "-SessionId", state.connection.sessionId]);
+    state.children.push(child);
+    let output = "";
+    child.stdout.on("data", chunk => { output += chunk; });
+    child.stderr.on("data", chunk => { output += chunk; });
+    return new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", code => resolve({ code, output }));
+    });
+  });
+  let published = 0;
+  const errors = [];
+  const publisher = setInterval(() => {
+    try {
+      state.connection.start(ownerCreatedAt);
+      published++;
+    } catch (error) {
+      errors.push(error.code);
+    }
+  }, 3);
+  try {
+    for (const result of await Promise.all(results)) {
+      assert.equal(result.code, 0, result.output);
+      assert.equal(JSON.parse(result.output.trim()).result, "CONFIRM_REQUIRED");
+    }
+    assert.ok(published > 10, "The readers must overlap actual atomic publications");
+    assert.deepEqual(errors, [], "Session inspection must not prevent atomic publication");
+  } finally {
+    clearInterval(publisher);
+  }
+});
+
+test("session publication retries transient Windows replace failures", { skip: process.platform !== "win32" }, (t) => {
+  const state = fixture(t);
+  const file = path.join(state.inbox, ".connection.json");
+  const rename = fs.renameSync;
+  let blocked = true;
+  fs.renameSync = (source, target) => {
+    if (target === file && blocked) {
+      blocked = false;
+      throw Object.assign(new Error("temporary reader lock"), { code: "EPERM" });
+    }
+    return rename(source, target);
+  };
+  try {
+    assert.doesNotThrow(() => state.connection.start(ownerCreatedAt));
+    const request = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(request.session_id, state.connection.sessionId);
+    assert.equal(request.state, "open");
+    assert.equal(fs.readdirSync(state.inbox).some(name => name.endsWith(".tmp")), false);
+  } finally {
+    fs.renameSync = rename;
+  }
+});
+
+test("session publication fails explicitly and preserves the previous record under a persistent lock",
+  { skip: process.platform !== "win32" }, (t) => {
+    const state = fixture(t);
+    const file = path.join(state.inbox, ".connection.json");
+    const previous = fs.readFileSync(file, "utf8");
+    const rename = fs.renameSync;
+    fs.renameSync = (source, target) => {
+      if (target === file) throw Object.assign(new Error("persistent reader lock"), { code: "EPERM" });
+      return rename(source, target);
+    };
+    try {
+      assert.throws(() => state.connection.start(ownerCreatedAt), /persistent reader lock/);
+      assert.equal(fs.readFileSync(file, "utf8"), previous);
+      assert.equal(fs.readdirSync(state.inbox).some(name => name.endsWith(".tmp")), false);
+    } finally {
+      fs.renameSync = rename;
+    }
+  });
+
 test("session command checks installation and requires explicit per-session confirmation",
   { skip: process.platform !== "win32" }, (t) => {
     const state = fixture(t, { dataLayout: true });

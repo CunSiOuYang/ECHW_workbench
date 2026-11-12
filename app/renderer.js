@@ -366,8 +366,15 @@ async function loadJson(p) {
 // 从 JSON 路径自动加载叠加视图
 async function loadOverlayFromJson(jsonPath, jsonContent) {
   try {
-    overlay.data = JSON.parse(jsonContent);
+    const data = JSON.parse(jsonContent);
+    const keepLocationSelection = overlay.jsonPath === jsonPath &&
+      JSON.stringify(overlay.data) === JSON.stringify(data);
+    overlay.data = data;
     overlay.issues = {};
+    overlay.blockIssues = {};
+    overlay.issueFrames = [];
+    clearIssueSelection();
+    if (!keepLocationSelection) clearLocationSelection();
     const sameArchive = overlay.jsonPath === jsonPath;
     overlay.jsonPath = jsonPath;
     const fp = jsonPath.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
@@ -566,11 +573,11 @@ function zoomOverlay(factor) {
 }
 
 function updateOverlayPanels() {
-  const hasSources = !!overlay.data?.sources?.length;
-  const visible = hasSources && overlay.detailsVisible;
+  const hasDetails = !!overlay.data?.blocks?.length;
+  const visible = hasDetails && overlay.detailsVisible;
   $("overlay-workspace").classList.toggle("details-hidden", !visible);
   $("overlay-inspector").classList.toggle("hidden", !visible);
-  $("btn-overlay-details").disabled = !hasSources;
+  $("btn-overlay-details").disabled = !hasDetails;
   $("btn-overlay-details").setAttribute("aria-expanded", String(visible));
   $("btn-overlay-details").textContent = visible ? "隐藏连接/TP" : "显示连接/TP";
 }
@@ -632,8 +639,12 @@ function applyResultsJson(raw) {
       JSON.stringify(data._model) !== JSON.stringify(overlay.data)) {
     throw new Error("联合结果与当前提取模型不一致,请重新运行 WCCA");
   }
+  const selectedIssue = overlay.issues[overlay.selectedIssueBlockId];
   overlay.results = {};
   overlay.issues = Object.fromEntries((data._issues || []).map(issue => [issue.block_id, issue]));
+  if (!selectedIssue || JSON.stringify(selectedIssue) !== JSON.stringify(overlay.issues[overlay.selectedIssueBlockId])) {
+    clearIssueSelection();
+  }
   for (const list of Object.values(data.results || data)) {
     if (!Array.isArray(list)) continue;
     for (const r of list) if (r.tp_id) overlay.results[r.block_id ? `${r.block_id}:${r.tp_id}` : r.tp_id] = r;
@@ -651,8 +662,8 @@ async function loadWccaResults(resultsJsonPath) {
     const n = applyResultsJson(raw);
     const warns = Object.values(overlay.results).filter(r => r.warnings?.length).length;
     log(`> 分析结果已叠回图上: ${n} 个 TP${warns ? `,⚠️ ${warns} 个风险项` : ""}`);
-    if (overlay.img) drawOverlay();
     renderJointControls();
+    if (overlay.img) drawOverlay();
   } catch (e) {
     log(`> 结果叠加跳过(无数值 JSON): ${e.message}`);
   }
@@ -769,6 +780,8 @@ const overlay = {
   kb: {},           // 器件知识库(components_db.json)
   results: {},      // tp_id -> WCCA 结果(.wcca.json)
   issues: {},
+  blockIssues: {}, issueFrames: [], selectedIssueBlockId: "", flashUntil: 0,
+  selectedLocation: null,
   sourceId: "", views: {}, jsonPath: null, fit: true, detailsVisible: true,
   blinkOn: true,    // 风险框闪烁相位
   flashBlockId: "", // 当前需要闪烁高亮的问题块
@@ -788,7 +801,22 @@ async function initOverlay() {
   overlay.canvas.addEventListener("mousemove", onOverlayHover);
   overlay.canvas.addEventListener("click", event => {
     onOverlayHover(event);
-    if (overlay.hoverComp?.connectionTarget) jumpToLocation(overlay.hoverComp.connectionTarget);
+    const component = overlay.hoverComp;
+    const bounds = overlay.canvas.getBoundingClientRect();
+    const pointX = (event.clientX - bounds.left) / overlay.scale;
+    const pointY = (event.clientY - bounds.top) / overlay.scale;
+    const frames = overlay.issueFrames.filter(frame => {
+      const [left, top, width, height] = frame.bbox;
+      return pointX >= left && pointX <= left + width && pointY >= top && pointY <= top + height;
+    }).sort((first, second) => first.bbox[2] * first.bbox[3] - second.bbox[2] * second.bbox[3]);
+    const issueBlockId = overlay.blockIssues[component?.blockId] ? component.blockId : frames[0]?.blockId;
+    if (issueBlockId) selectIssueBlock(issueBlockId, false);
+    else if (component?.connectionTarget) jumpToLocation(component.connectionTarget);
+    else {
+      clearIssueSelection();
+      clearLocationSelection();
+      drawOverlay(component);
+    }
   });
   overlay.canvas.addEventListener("mouseleave", () => {
     overlay.hoverComp = null;
@@ -799,10 +827,19 @@ async function initOverlay() {
   // 风险框告警闪烁:500ms 切换相位,仅当图上存在风险项时重绘
   setInterval(() => {
     if (!overlay.img) return;
+    const expired = overlay.flashBlockId && Date.now() >= overlay.flashUntil;
+    if (expired) {
+      overlay.flashBlockId = "";
+      overlay.flashUntil = 0;
+      updateIssueSelection();
+    }
+    if (!document.getElementById("tab-overlay").classList.contains("active")) return;
     const hasRisk = overlay.components.some(
-      c => overlay.results?.[c.resultKey || c.ref]?.warnings?.length);
-    if (!hasRisk) return;
-    overlay.blinkOn = !overlay.blinkOn;
+      c => overlay.results?.[c.resultKey || c.ref]?.warnings?.length ||
+        overlay.flashBlockId && c.blockId === overlay.flashBlockId);
+    if (!hasRisk && !expired) return;
+    overlay.blinkOn = hasRisk && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? !overlay.blinkOn : true;
     drawOverlay(overlay.hoverComp);
   }, 500);
   // 加载器件知识库(Phase 2);KB 就绪后若已有图纸则重算重绘
@@ -839,6 +876,7 @@ function extractComponents() {
             part: comp.part || "",
             bbox: loc.bbox,
             role: comp.role || "",
+            blockId: block.id,
             blockName: block.name,
             kbEntry: kbLookup(comp.part),
             resultKey: ""
@@ -854,6 +892,7 @@ function extractComponents() {
             part: "TP",
             bbox: loc.bbox,
             role: "testpoint",
+            blockId: block.id,
             blockName: block.name,
             kbEntry: null,
             resultKey: overlay.data.sources?.length ? `${block.id}:${tp.id}` : tp.id
@@ -869,12 +908,14 @@ function extractComponents() {
         overlay.components.push({
           ref: link.id, part: `↗ ${link[other].block_id}`, bbox: end.bbox,
           role: "connection", blockName: link.status, kbEntry: null,
+          blockId: end.block_id,
           connectionTarget: link[other], connectionEvidence: link.evidence,
           connectionStatus: link.status,
         });
       }
     }
   }
+  updateIssueFrames();
 }
 
 function itemLocations(item, block) {
@@ -882,6 +923,105 @@ function itemLocations(item, block) {
   const locations = [primary, ...(item.locations || [])];
   return overlay.data.sources?.length
     ? locations.filter(loc => loc.source_id === overlay.sourceId) : [primary];
+}
+
+function blockIssueLocations(block) {
+  const groups = new Map();
+  for (const item of [block, ...(block.components || []), ...(block.test_points || [])]) {
+    for (const location of [
+      { source_id: item.source_id || block.source_id || "", bbox: item.bbox },
+      ...(item.locations || []),
+    ]) {
+      const bbox = location.bbox;
+      if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite) || bbox[2] <= 0 || bbox[3] <= 0) continue;
+      if (!groups.has(location.source_id)) groups.set(location.source_id, []);
+      groups.get(location.source_id).push(bbox);
+    }
+  }
+  return Array.from(groups, ([sourceId, boxes]) => {
+    const source = overlay.data.sources?.find(item => item.id === sourceId);
+    const left = Math.max(0, Math.min(...boxes.map(box => box[0])) - 8);
+    const top = Math.max(0, Math.min(...boxes.map(box => box[1])) - 8);
+    const right = Math.min(source?.width || Infinity, Math.max(...boxes.map(box => box[0] + box[2])) + 8);
+    const bottom = Math.min(source?.height || Infinity, Math.max(...boxes.map(box => box[1] + box[3])) + 8);
+    return { blockId: block.id, source_id: sourceId, bbox: [left, top, right - left, bottom - top] };
+  });
+}
+
+function updateIssueFrames() {
+  overlay.issueFrames = (overlay.data?.blocks || []).filter(block => overlay.blockIssues[block.id])
+    .flatMap(blockIssueLocations).filter(location => !overlay.data.sources?.length || location.source_id === overlay.sourceId);
+}
+
+function updateIssueSelection() {
+  for (const id of ["joint-issues", "report-issues"]) {
+    for (const button of $(id).querySelectorAll("[data-issue-block]")) {
+      const selected = button.dataset.issueBlock === overlay.selectedIssueBlockId;
+      button.setAttribute("aria-pressed", String(selected));
+      button.classList.toggle("issue-flashing", selected && button.dataset.issueBlock === overlay.flashBlockId);
+    }
+  }
+}
+
+function clearIssueSelection() {
+  overlay.selectedIssueBlockId = "";
+  overlay.flashBlockId = "";
+  overlay.flashUntil = 0;
+  overlay.blinkOn = true;
+  updateIssueSelection();
+}
+
+function updateLocationSelection() {
+  for (const id of ["joint-connections", "joint-tps", "report-tps"]) {
+    for (const button of $(id).querySelectorAll("[data-location-key]")) {
+      const selected = button.dataset.locationKey === overlay.selectedLocation?.key;
+      button.setAttribute("aria-pressed", String(selected));
+      button.classList.toggle("location-selected", selected);
+    }
+  }
+}
+
+function clearLocationSelection() {
+  overlay.selectedLocation = null;
+  updateLocationSelection();
+}
+
+function focusOverlayLocation(location) {
+  if (!location?.bbox) return;
+  const wrapper = document.querySelector(".overlay-canvas-wrapper");
+  overlay.hoverComp = overlay.components.find(component =>
+    (!location.blockId || component.blockId === location.blockId) &&
+    JSON.stringify(component.bbox) === JSON.stringify(location.bbox)) || null;
+  wrapper.scrollLeft = Math.max(0, location.bbox[0] * overlay.scale - 80);
+  wrapper.scrollTop = Math.max(0, location.bbox[1] * overlay.scale - 80);
+}
+
+function selectIssueBlock(blockId, navigate = true, { revealMessage = true } = {}) {
+  const issue = overlay.blockIssues[blockId];
+  const block = overlay.data?.blocks?.find(item => item.id === blockId);
+  if (!issue || !block) return;
+  clearLocationSelection();
+  overlay.selectedIssueBlockId = blockId;
+  overlay.flashBlockId = blockId;
+  overlay.flashUntil = Date.now() + 3000;
+  overlay.blinkOn = true;
+  overlay.detailsVisible = true;
+  updateOverlayPanels();
+  updateIssueSelection();
+  $("overlay-status").textContent = `${blockId} · ${issue.reason}`;
+  if (navigate) {
+    const locations = blockIssueLocations(block);
+    const location = locations.find(item => item.source_id === overlay.sourceId) || locations[0] ||
+      { blockId, source_id: block.source_id || overlay.sourceId };
+    jumpToLocation(location);
+  } else {
+    if (revealMessage) {
+      const message = Array.from($("joint-issues").children).find(item => item.dataset.issueBlock === blockId);
+      message?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      message?.focus({ preventScroll: true });
+    }
+    drawOverlay();
+  }
 }
 
 function sourceImagePath(dir, source) {
@@ -896,12 +1036,17 @@ async function selectOverlaySource(sourceId, focus = null) {
   const source = overlay.data?.sources?.find(s => s.id === sourceId);
   if (!source || !state.jsonPath) return;
   const wrapper = document.querySelector(".overlay-canvas-wrapper");
-  overlay.views[overlay.sourceId] = {
-    scale: overlay.scale, left: wrapper.scrollLeft, top: wrapper.scrollTop, fit: overlay.fit,
-  };
   const jsonPath = state.jsonPath;
   const dir = jsonPath.replace(/[\\/][^\\/]+$/, "");
   const imgPath = sourceImagePath(dir, source);
+  if (overlay.sourceId === sourceId && overlay.imgPath === imgPath && overlay.img?.complete) {
+    focusOverlayLocation(focus);
+    drawOverlay(overlay.hoverComp);
+    return;
+  }
+  overlay.views[overlay.sourceId] = {
+    scale: overlay.scale, left: wrapper.scrollLeft, top: wrapper.scrollTop, fit: overlay.fit,
+  };
   overlay.sourceId = sourceId;
   overlay.imgPath = imgPath;
   overlay.hoverComp = null;
@@ -922,18 +1067,8 @@ async function selectOverlaySource(sourceId, focus = null) {
       wrapper.scrollLeft = overlay.views[sourceId]?.left || 0;
       wrapper.scrollTop = overlay.views[sourceId]?.top || 0;
     }
-    if (focus?.bbox) {
-      overlay.hoverComp = overlay.components.find(c =>
-        JSON.stringify(c.bbox) === JSON.stringify(focus.bbox)) || null;
-      wrapper.scrollLeft = Math.max(0, focus.bbox[0] * overlay.scale - 80);
-      wrapper.scrollTop = Math.max(0, focus.bbox[1] * overlay.scale - 80);
-    }
+    focusOverlayLocation(focus);
     drawOverlay(overlay.hoverComp);
-    if (focus?.bbox && !overlay.hoverComp) {
-      overlay.ctx.strokeStyle = "#2563eb";
-      overlay.ctx.lineWidth = 4;
-      overlay.ctx.strokeRect(...focus.bbox);
-    }
     $("overlay-status").textContent = `${source.name || source.id} · ${overlay.components.length} 个标记`;
   };
   img.onerror = () => {
@@ -948,21 +1083,39 @@ async function selectOverlaySource(sourceId, focus = null) {
   renderJointControls();
 }
 
-function jumpToLocation(loc) {
+function jumpToLocation(loc, selectionKey = null) {
+  if (selectionKey) {
+    overlay.selectedLocation = { ...loc, key: selectionKey,
+      source_id: loc.source_id || overlay.sourceId, blockId: loc.blockId || loc.block_id };
+    updateLocationSelection();
+  }
   if (!loc.bbox) log("> 此位置没有可确认的定位框,仅跳转到所属原图");
   document.querySelector('.tab[data-tab="overlay"]').click();
+  if (!overlay.data?.sources?.length) {
+    focusOverlayLocation(loc);
+    drawOverlay(overlay.hoverComp);
+    return;
+  }
   selectOverlaySource(loc.source_id, loc).catch(error => log(`> 跳转失败: ${error.message}`));
 }
 
 function renderJointControls() {
   const sources = overlay.data?.sources || [];
+  const inspector = $("overlay-inspector");
+  const inspectorScroll = { top: inspector.scrollTop, left: inspector.scrollLeft };
+  const activeElement = document.activeElement;
+  const focusedPanelId = activeElement?.closest("#joint-connections, #joint-tps, #report-tps")?.id;
+  const focusedLocationKey = activeElement?.dataset.locationKey;
+  const focusedConnectionId = activeElement?.dataset.connectionId;
   $("overlay-sheets").replaceChildren();
   $("joint-connections").replaceChildren();
+  $("joint-issues").replaceChildren();
+  $("report-issues").replaceChildren();
   $("joint-tps").replaceChildren();
   $("report-tps").replaceChildren();
   $("btn-analyze").title = "";
   updateOverlayPanels();
-  if (!sources.length) return;
+  if (!overlay.data?.blocks) return;
   for (const source of sources) {
     const button = document.createElement("button");
     button.className = source.id === overlay.sourceId ? "active" : "ghost";
@@ -972,7 +1125,7 @@ function renderJointControls() {
   }
   const title = document.createElement("p");
   title.textContent = "跨图连接：确认依据后选择“确认”或“拒绝”，保存 JSON 后运行 WCCA。断开输入须在 external_inputs 声明真实外部电源及容差。";
-  $("joint-connections").appendChild(title);
+  if (overlay.data.connections?.length) $("joint-connections").appendChild(title);
   let pending = false;
   for (const link of overlay.data.connections || []) {
     pending ||= link.status === "pending";
@@ -985,12 +1138,18 @@ function renderJointControls() {
       const end = link[side];
       const button = document.createElement("button");
       button.className = "ghost";
+      const selectionKey = JSON.stringify(["connection", link.id, side]);
+      button.dataset.locationKey = selectionKey;
       const sourceName = sources.find(s => s.id === end.source_id)?.name || end.source_id;
       button.textContent = `${label}: ${sourceName} · ${end.block_id} / ${end.net}${end.ref ? ` / ${end.ref}:${end.pin || ""}` : ""}`;
-      button.onclick = () => jumpToLocation(end);
+      button.onclick = () => {
+        clearIssueSelection();
+        jumpToLocation(end, selectionKey);
+      };
       row.appendChild(button);
     }
     const select = document.createElement("select");
+    select.dataset.connectionId = link.id;
     select.setAttribute("aria-label", `连接 ${link.id} 确认状态`);
     for (const [value, label] of [["pending", "待确认"], ["confirmed", "确认"], ["rejected", "拒绝"]]) {
       const option = document.createElement("option");
@@ -1028,7 +1187,7 @@ function renderJointControls() {
       candidate.source_id === block.source_id && candidate.output_net === block.input_net);
     if (upstream) parentMap.set(block.id, upstream.id);
   }
-  const issueMap = overlay.issues || {};
+  const issueMap = { ...overlay.issues };
   const availability = new Map();
   const hasIssue = id => Boolean(issueMap[id]);
   const resolveAvailability = id => {
@@ -1053,26 +1212,27 @@ function renderJointControls() {
     if (confirmedInputs.has(block.id)) return false;
     return !parentMap.has(block.id);
   });
-  const notices = [];
   for (const block of disconnected) {
-    notices.push(`${block.id}（${block.name || block.id}）输入 ${block.input_net} 缺少供电来源，将列为缺项，不生成该模块及依赖支路的电压；可补齐上游连接，或在 external_inputs 声明有依据的输入电压及容差`);
+    if (!issueMap[block.id]) issueMap[block.id] = {
+      block_id: block.id, code: "missing_input",
+      reason: `输入 ${block.input_net} 缺少供电来源，将列为缺项，不生成该模块及依赖支路的电压；可补齐上游连接，或在 external_inputs 声明有依据的输入电压及容差`,
+    };
   }
-  for (const issue of Object.values(issueMap)) {
-    notices.push(`${issue.block_id} 无法计算：${issue.reason}`);
-  }
+  overlay.blockIssues = issueMap;
+  if (!issueMap[overlay.selectedIssueBlockId]) clearIssueSelection();
+  updateIssueFrames();
   $("btn-analyze").disabled = pending || !(overlay.data.blocks || []).length;
   const blockerMessage = pending ? "联合 WCCA 暂不可运行：跨图连接待确认" : "";
   $("btn-analyze").title = blockerMessage;
-  const noticeMessage = [blockerMessage, ...notices].filter(Boolean).join("；");
-  if (noticeMessage) {
+  if (blockerMessage) {
     const warning = document.createElement("p");
-    warning.textContent = noticeMessage;
+    warning.textContent = blockerMessage;
     warning.classList.add("issue-warning");
     $("joint-connections").appendChild(warning);
-    $("overlay-status").textContent = noticeMessage;
-  } else {
-    $("overlay-status").textContent = "供电连接检查通过，请保存修改并运行 WCCA；器件参数仍由引擎校验";
   }
+  $("overlay-status").textContent = blockerMessage || (Object.keys(issueMap).length
+    ? `${Object.keys(issueMap).length} 个模块存在缺项或不可计算项`
+    : "供电连接检查通过，请保存修改并运行 WCCA；器件参数仍由引擎校验");
   const unlocated = (overlay.data.blocks || []).flatMap(block =>
     [...(block.components || []), ...(block.test_points || [])]).filter(item => !item.bbox).length;
   if (unlocated) {
@@ -1081,13 +1241,6 @@ function renderJointControls() {
     warning.classList.add("issue-warning");
     $("joint-connections").appendChild(warning);
   }
-  const flashIssue = blockId => {
-    const block = (overlay.data.blocks || []).find(item => item.id === blockId);
-    if (!block) return;
-    const candidate = (block.test_points || []).find(tp => tp.bbox) || (block.components || []).find(comp => comp.bbox);
-    if (!candidate) return;
-    jumpToLocation({ source_id: candidate.source_id || block.source_id, bbox: candidate.bbox });
-  };
   for (const block of overlay.data.blocks || []) {
     for (const tp of block.test_points || []) {
       const result = overlay.results[`${block.id}:${tp.id}`];
@@ -1097,12 +1250,18 @@ function renderJointControls() {
       for (const loc of locations) {
         const button = document.createElement("button");
         button.className = "ghost";
+        const selectionKey = JSON.stringify(["tp", block.id, tp.id, loc.source_id || "", loc.bbox || null]);
+        button.dataset.locationKey = selectionKey;
         const sourceName = sources.find(s => s.id === loc.source_id)?.name || loc.source_id;
         button.textContent = `${block.id} / ${tp.id} · ${sourceName} · ${result
           ? `${result.eva_min.toFixed(3)}~${result.eva_max.toFixed(3)} V`
           : issue ? `无法计算：${issue.reason}` : "未分析"}`;
         button.classList.add(resolved ? "tp-good" : "tp-bad");
-        button.onclick = () => jumpToLocation(loc);
+        button.onclick = () => {
+          if (issue) selectIssueBlock(block.id, false, { revealMessage: false });
+          else clearIssueSelection();
+          jumpToLocation({ ...loc, blockId: block.id }, selectionKey);
+        };
         $("joint-tps").appendChild(button);
         const reportButton = button.cloneNode(true);
         reportButton.onclick = button.onclick;
@@ -1114,33 +1273,41 @@ function renderJointControls() {
     const issue = issueMap[blockId];
     const block = (overlay.data.blocks || []).find(item => item.id === blockId);
     if (!block) continue;
-    const anchor = (block.test_points || []).find(tp => tp.bbox) || (block.components || []).find(comp => comp.bbox);
-    if (!anchor) continue;
+    const locations = blockIssueLocations(block);
     const button = document.createElement("button");
-    button.className = "ghost issue-link";
-    button.textContent = `${blockId} · ${issue.reason}`;
-    button.onclick = () => jumpToLocation({ source_id: anchor.source_id || block.source_id, bbox: anchor.bbox });
-    button.addEventListener("mouseenter", () => {
-      overlay.flashBlockId = blockId;
-      overlay.blinkOn = true;
-      drawOverlay();
-    });
-    button.addEventListener("mouseleave", () => {
-      if (overlay.flashBlockId === blockId) overlay.flashBlockId = "";
-      drawOverlay();
-    });
-    $("joint-connections").appendChild(button);
+    button.type = "button";
+    button.className = "issue-link";
+    button.dataset.issueBlock = blockId;
+    button.textContent = `${blockId}（${block.name || blockId}） · ${issue.reason}${locations.length ? "" : "（无定位坐标）"}`;
+    button.onclick = () => selectIssueBlock(blockId);
+    $("joint-issues").appendChild(button);
+    const reportButton = button.cloneNode(true);
+    reportButton.onclick = button.onclick;
+    $("report-issues").appendChild(reportButton);
   }
+  updateIssueSelection();
+  updateLocationSelection();
+  if (focusedPanelId) {
+    const panel = $(focusedPanelId);
+    const focusTarget = focusedLocationKey
+      ? Array.from(panel.querySelectorAll("[data-location-key]")).find(button => button.dataset.locationKey === focusedLocationKey)
+      : Array.from(panel.querySelectorAll("[data-connection-id]")).find(select => select.dataset.connectionId === focusedConnectionId);
+    focusTarget?.focus({ preventScroll: true });
+  }
+  inspector.scrollTop = inspectorScroll.top;
+  inspector.scrollLeft = inspectorScroll.left;
 }
 
 function invalidateJointResults(data) {
   overlay.data = data;
   overlay.results = {};
   overlay.issues = {};
+  clearIssueSelection();
+  clearLocationSelection();
   $("report").textContent = "联合模型已修改,请保存并重新运行 WCCA。";
   extractComponents();
-  drawOverlay();
   renderJointControls();
+  drawOverlay();
 }
 
 $("json-text").addEventListener("input", () => {
@@ -1151,6 +1318,10 @@ $("json-text").addEventListener("input", () => {
   } catch (error) {
     overlay.results = {};
     overlay.issues = {};
+    overlay.blockIssues = {};
+    overlay.issueFrames = [];
+    clearIssueSelection();
+    clearLocationSelection();
     $("btn-analyze").disabled = true;
     $("json-status").textContent = `JSON 格式错误: ${error.message}`;
     drawOverlay();
@@ -1166,7 +1337,8 @@ function drawOverlay(hoverComp = null) {
   for (const comp of overlay.components) {
     const [x, y, w, h] = comp.bbox;
     const isHover = hoverComp === comp;
-    const isIssueBlock = overlay.flashBlockId && comp.blockName === overlay.flashBlockId;
+    const isIssueBlock = overlay.flashBlockId && comp.blockId === overlay.flashBlockId;
+    const hasBlockIssue = Boolean(overlay.blockIssues[comp.blockId]);
 
     // 知识库状态:绿=已收录/TP,黄=有型号未收录,灰=无型号;红色专属风险项
     let color = comp.part === "TP" ? "#10b981"
@@ -1177,7 +1349,7 @@ function drawOverlay(hoverComp = null) {
     const res = overlay.results?.[comp.resultKey || comp.ref];
     const hasWarn = res?.warnings?.length > 0;
     if (hasWarn) color = "#dc2626"; // 分析有风险项:红框加粗
-    if (isIssueBlock) color = "#dc2626";
+    if (hasBlockIssue) color = "#dc2626";
 
     // 风险项闪烁:熄灭相位跳过边框和标签(电压徽章常亮保证可读)
     const blinkOff = (hasWarn || isIssueBlock) && !overlay.blinkOn;
@@ -1187,16 +1359,17 @@ function drawOverlay(hoverComp = null) {
       ctx.strokeRect(x, y, w, h);
 
       // 标签背景(TP 只显示位号;风险项加 ⚠️)
-      const label = (comp.part === "TP" ? comp.ref
+      const label = (comp.part === "TP" || hasBlockIssue ? comp.ref
         : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn || isIssueBlock ? " ⚠️" : "");
       ctx.font = "12px sans-serif";
       const metrics = ctx.measureText(label);
       ctx.fillStyle = color;
-      ctx.fillRect(x, y - 18, metrics.width + 8, 18);
+      const labelTop = Math.max(0, y - 18);
+      ctx.fillRect(x, labelTop, metrics.width + 8, 18);
 
       // 标签文字
       ctx.fillStyle = "#fff";
-      ctx.fillText(label, x + 4, y - 5);
+      ctx.fillText(label, x + 4, labelTop + 13);
     }
 
     // TP 电压范围徽章(WCCA 结果叠回图上)
@@ -1210,9 +1383,36 @@ function drawOverlay(hoverComp = null) {
       ctx.fillText(range, x + 4, y + h + 13);
     }
 
-    // hover:引脚投影 + 信息卡(Phase 2)
-    if (isHover) drawHoverDetails(comp);
   }
+  for (const frame of overlay.issueFrames) {
+    const [left, top, width, height] = frame.bbox;
+    const selected = frame.blockId === overlay.selectedIssueBlockId;
+    const dimmed = frame.blockId === overlay.flashBlockId && !overlay.blinkOn;
+    ctx.save();
+    ctx.strokeStyle = dimmed ? "#fca5a5" : "#dc2626";
+    ctx.lineWidth = selected ? 3 : 2;
+    ctx.strokeRect(left, top, width, height);
+    ctx.font = "12px sans-serif";
+    const labelWidth = ctx.measureText(frame.blockId).width + 8;
+    const labelLeft = Math.max(0, Math.min(left, overlay.canvas.width - labelWidth));
+    const labelTop = top + height + 19 <= overlay.canvas.height
+      ? top + height + 3 : Math.max(0, top - 18);
+    ctx.fillStyle = dimmed ? "#fca5a5" : "#dc2626";
+    ctx.fillRect(labelLeft, labelTop, labelWidth, 16);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(frame.blockId, labelLeft + 4, labelTop + 12);
+    ctx.restore();
+  }
+  const selectedLocation = overlay.selectedLocation;
+  if (selectedLocation?.bbox && (!overlay.data.sources?.length || selectedLocation.source_id === overlay.sourceId)) {
+    const [left, top, width, height] = selectedLocation.bbox;
+    ctx.save();
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(Math.max(0, left - 4), Math.max(0, top - 4), width + 8, height + 8);
+    ctx.restore();
+  }
+  if (hoverComp) drawHoverDetails(hoverComp);
 }
 
 // hover 详情:按 CAD 符号布局把引脚名投影到框两侧,并显示信息卡
@@ -1389,12 +1589,16 @@ function resetAnalysisView() {
   }
   Object.assign(overlay, {
     img: null, imgPath: null, data: null, results: {}, issues: {}, components: [],
+    blockIssues: {}, issueFrames: [], selectedIssueBlockId: "", flashUntil: 0,
+    selectedLocation: null,
     hoverComp: null, flashBlockId: "", scale: 1, blinkOn: true,
     sourceId: "", views: {}, jsonPath: null,
     fit: true,
   });
   $("overlay-sheets").replaceChildren();
   $("joint-connections").replaceChildren();
+  $("joint-issues").replaceChildren();
+  $("report-issues").replaceChildren();
   $("joint-tps").replaceChildren();
   $("report-tps").replaceChildren();
   state.activeTask = null;

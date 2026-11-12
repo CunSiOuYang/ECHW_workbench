@@ -758,7 +758,10 @@ if (app.requestSingleInstanceLock()) {
       win.focus();
     }
   });
-  app.whenReady().then(createWindow);
+  app.whenReady().then(createWindow).catch((error) => {
+    console.error("WCCA startup failed:", error);
+    app.exit(1);
+  });
 } else {
   app.quit();
 }
