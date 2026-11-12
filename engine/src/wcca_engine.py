@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import math
+from copy import deepcopy
 from pathlib import Path
 
 from . import topologies as topo
 from .config import WCCADefaults
-from .models import CircuitBlock, Extraction, RailRange, TPResult
+from .models import AnalysisIssue, AnalysisResults, AnalysisUnavailable, CircuitBlock, Extraction, RailRange, TPResult, TestPoint
 
 KB_PATH = Path(__file__).resolve().parent / "kb.json"
 
@@ -34,6 +36,9 @@ def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResu
 
     results: list[TPResult] = []
     main: list[TPResult] = []
+    synthetic_output = not out_tps
+    if synthetic_output:
+        out_tps = [TestPoint(id="__output__", net=block.output_net)]
 
     if block.topology == "buck_adj":
         main = topo.buck_adj(block.components, out_tps, ctx, load_a)
@@ -44,11 +49,12 @@ def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResu
             block.components, out_tps, ctx, load_a, input_rail
         )
     else:
-        raise ValueError(
+        raise AnalysisUnavailable("unsupported_model",
             f"模块 {block.id} 的拓扑 '{block.topology}' 未注册,"
             f"可用: buck_adj / ldo_fixed / charge_pump_inverter"
         )
-    results.extend(main)
+    if not synthetic_output:
+        results.extend(main)
 
     for tp in aux_tps:
         if _has_role(block, "input_diode"):
@@ -60,11 +66,7 @@ def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResu
                 topo.series_zero_ohm(block.components, [tp], ctx, load_a, main[0])
             )
         else:
-            results.append(TPResult(
-                tp_id=tp.id, net=tp.net, nominal=0,
-                eva_min=0, eva_max=0, rss_min=0, rss_max=0,
-                warnings=[f"TP {tp.id} 无法关联到计算模型,需人工处理"],
-            ))
+            raise AnalysisUnavailable("unsupported_model", f"TP {tp.id} 无法关联到计算模型,需人工处理")
 
     # 注册输出电源网络,供下游级联
     if main:
@@ -77,12 +79,90 @@ def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResu
     return results
 
 
+def _prepare_single(extraction: Extraction):
+    originals = {block.id: block for block in extraction.blocks}
+    if len(originals) != len(extraction.blocks):
+        raise ValueError("Duplicate block IDs")
+    parents = {}
+    for block in extraction.blocks:
+        matches = [upstream.id for upstream in extraction.blocks
+                   if upstream.id != block.id and upstream.output_net == block.input_net]
+        if len(matches) > 1:
+            raise ValueError(f"Block {block.id}: ambiguous local power net")
+        if matches:
+            parents[block.id] = matches[0]
+    external = {}
+    if extraction.vin_nom is not None:
+        if (isinstance(extraction.vin_nom, bool) or not math.isfinite(extraction.vin_nom)
+                or extraction.vin_nom == 0 or not 0 <= extraction.vin_tol < 1):
+            raise ValueError("Invalid external input voltage or tolerance")
+        for block in extraction.blocks:
+            if block.id not in parents:
+                margin = abs(extraction.vin_nom) * extraction.vin_tol
+                external[block.id] = RailRange(f"input:{block.id}", extraction.vin_nom,
+                                             extraction.vin_nom - margin, extraction.vin_nom + margin)
+    remaining = dict(originals)
+    blocks = []
+    while remaining:
+        ready = [bid for bid in remaining if bid not in parents or parents[bid] not in remaining]
+        if not ready:
+            raise ValueError("Power tree contains a cycle")
+        for bid in ready:
+            original = remaining.pop(bid)
+            block = deepcopy(original)
+            block.input_net = f"output:{parents[bid]}" if bid in parents else f"input:{bid}"
+            block.output_net = f"output:{bid}"
+            for tp, original_tp in zip(block.test_points, original.test_points):
+                if original_tp.net == original.output_net:
+                    tp.net = block.output_net
+            blocks.append(block)
+    return blocks, external, parents
+
+
 def run(extraction: Extraction, cfg: WCCADefaults,
-        kb: dict | None = None) -> dict[str, list[TPResult]]:
+        kb: dict | None = None) -> AnalysisResults:
     ctx = topo.AnalysisContext(
         cfg=cfg,
         kb=kb or load_kb(),
         vin_nom=extraction.vin_nom,
         vin_tol=extraction.vin_tol,
     )
-    return {b.id: analyze_block(b, ctx) for b in extraction.blocks}
+    joint = bool(extraction.sources) or extraction.schema_version != 1
+    if joint:
+        from .joint import prepare
+        blocks, external, parents = prepare(extraction, allow_missing_inputs=True)
+    else:
+        blocks, external, parents = _prepare_single(extraction)
+    ctx.rails.update({rail.net: rail for rail in external.values()})
+    originals = {b.id: b for b in extraction.blocks}
+    results = AnalysisResults()
+    for block in blocks:
+        original = originals[block.id]
+        upstream = parents.get(block.id, "")
+        try:
+            if upstream and block.input_net not in ctx.rails:
+                raise AnalysisUnavailable("upstream_unavailable", f"上游模块 {upstream} 无有效输出，当前模块及其下游无法计算")
+            if not upstream and block.id not in external:
+                raise AnalysisUnavailable("missing_input", f"输入 {original.input_net} 缺少已确认的上游连接或有依据的外部电压范围；当前提取模型信息不足，不能据此断言全部原图均未包含")
+            tp_results = analyze_block(block, ctx)
+        except (AnalysisUnavailable, KeyError) as error:
+            code = error.code if isinstance(error, AnalysisUnavailable) else "missing_parameters"
+            reason = str(error) if isinstance(error, AnalysisUnavailable) else f"器件参数缺少字段: {error.args[0]}"
+            results.issues.append(AnalysisIssue(
+                block_id=block.id, source_id=original.source_id, code=code,
+                reason=reason, input_net=original.input_net,
+                test_points=[tp.id for tp in original.test_points], upstream_block_id=upstream,
+            ))
+            results[block.id] = []
+            ctx.rails.pop(block.output_net, None)
+            continue
+        tps = {tp.id: tp for tp in original.test_points}
+        for result in tp_results:
+            result.net = tps[result.tp_id].net
+            if joint:
+                result.source_id = tps[result.tp_id].source_id or original.source_id
+                result.block_id = block.id
+            if block.id in parents:
+                result.contributors.append(f"上游级联: {parents[block.id]} → {block.id}")
+        results[block.id] = tp_results
+    return results

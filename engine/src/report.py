@@ -12,19 +12,49 @@ def render(extraction: Extraction, results: dict[str, list[TPResult]],
 
     w("# WCCA 最坏情况电路分析报告\n")
     w(f"- 输入图样:{extraction.source_image or '(未标注)'}")
+    source_names = {s["id"]: s.get("name", s["file"]) for s in extraction.sources}
+    if extraction.sources:
+        w("- 联合图纸:" + ", ".join(f"{s['id']} ({source_names[s['id']]}; {s['file']})"
+                                for s in extraction.sources))
+        w("\n## 跨图连接核对\n")
+        for link in extraction.connections:
+            w(f"- {link['id']} [{link['status']}]: "
+              f"{link['from']['block_id']} / {link['from']['net']} → "
+              f"{link['to']['block_id']} / {link['to']['net']}; "
+              f"{link['kind']}: {link['evidence']}")
     w(f"- 分析温度范围:{cfg.temp_min}°C ~ {cfg.temp_max}°C(ΔT={cfg.delta_t:.0f}°C)")
     w(f"- 电阻模型:初始 ±{cfg.r_tol * 100:.2f}% / "
       f"TCR {cfg.r_tcr_ppm:.0f}ppm/°C / 老化 ±{cfg.r_aging * 100:.2f}%")
     if extraction.vin_nom:
         w(f"- 系统输入:{extraction.vin_nom}V ±{extraction.vin_tol * 100:.0f}%")
     w("- 合成方法:EVA(极端值)+ RSS(均方根)\n")
+    if extraction.analysis_note:
+        w("\n## 提取说明与分析边界\n")
+        w(extraction.analysis_note)
 
     block_map = {b.id: b for b in extraction.blocks}
     all_warnings: list[str] = []
+    issues = getattr(results, "issues", [])
+    unavailable = {issue.block_id for issue in issues}
+    if issues:
+        w("\n## 缺项与不可计算项\n")
+        w("本报告为不完整分析：仅信息充分且不依赖缺项的支路提供数值；以下项目未生成电压结果，不能视为通过。")
+        w("缺项依据是当前提取模型或器件参数库，不自动代表已核查所有原图且图中没有。")
+        for issue in issues:
+            block = block_map[issue.block_id]
+            source = source_names.get(issue.source_id, issue.source_id)
+            w(f"- {issue.block_id} ({block.name}) [{issue.code}]；原图: {source}；"
+              f"受影响 TP: {', '.join(issue.test_points) or '无 TP，影响下游供电'}；{issue.reason}")
 
     for bid, tp_results in results.items():
+        if bid in unavailable:
+            continue
         block = block_map[bid]
         w(f"\n## 模块 {bid}:{block.name}\n")
+        if extraction.sources:
+            w(f"- 所在原图: {block.source_id} ({source_names[block.source_id]})")
+            for r in tp_results:
+                w(f"- TP 来源: {r.tp_id} → {r.source_id} ({source_names[r.source_id]}; 模块 {bid})")
         w("| TP | 网络 | 标称(V) | EVA min(V) | EVA max(V) | EVA误差 | "
           "RSS min(V) | RSS max(V) |")
         w("|----|------|---------|-----------|-----------|---------|"

@@ -44,9 +44,13 @@
           <div class="row">
             <button id="btn-pick-image">选择图片…</button>
             <button id="btn-pick-pdf" class="ghost">📕 导入 PDF…</button>
+            <button id="btn-pdf-pages" class="ghost hidden">修改 PDF 选页</button>
             <span id="image-path" class="muted ellipsis"></span>
           </div>
           <img id="image-preview" class="hidden" alt="原理图预览" />
+          <div id="source-list" class="sheet-list"></div>
+          <p id="source-hint" class="muted"></p>
+          <p id="pdf-render-status" class="muted" aria-live="polite"></p>
           <div class="row">
             <button id="btn-extract" disabled>视觉提取 → JSON</button>
             <button id="btn-run-full" disabled>一键:提取 + 分析</button>
@@ -98,6 +102,7 @@
           <div id="report" class="report">
             <p class="muted">报告生成后显示在这里</p>
           </div>
+          <div id="report-tps" class="joint-panel"></div>
         </div>
       </section>
     </main>
@@ -112,10 +117,20 @@
         <button id="btn-archive" class="ghost" title="把当前图纸档案移入 library 长期保存">⭐ 归档</button>
         <button id="btn-zoom-in">🔍+</button>
         <button id="btn-zoom-out">🔍-</button>
-        <button id="btn-zoom-reset">重置视图</button>
+        <button id="btn-zoom-reset">适应画布</button>
+        <button id="btn-zoom-actual">1:1</button>
+        <button id="btn-overlay-details" class="ghost" disabled aria-expanded="false">显示连接/TP</button>
       </div>
-      <div class="overlay-canvas-wrapper">
-        <canvas id="overlay-canvas"></canvas>
+      <nav id="overlay-sheets" class="sheet-list" aria-label="原图及 PDF 页码切换"></nav>
+      <div id="overlay-workspace" class="overlay-workspace details-hidden">
+        <div class="overlay-canvas-wrapper">
+          <canvas id="overlay-canvas"></canvas>
+        </div>
+        <aside id="overlay-inspector" class="overlay-inspector hidden">
+          <h3>跨图连接与测试点</h3>
+          <div id="joint-connections" class="joint-panel"></div>
+          <div id="joint-tps" class="joint-panel"></div>
+        </aside>
       </div>
       <div class="overlay-legend">
         <span class="legend-item"><span class="legend-color" style="background:#10b981"></span> 知识库有数据</span>
@@ -162,10 +177,12 @@
         <button id="pdf-select-all" class="ghost">全选</button>
         <button id="pdf-select-none" class="ghost">全不选</button>
         <span id="pdf-progress" class="muted"></span>
+        <span id="pdf-selection" class="muted" aria-live="polite"></span>
         <span style="flex:1"></span>
-        <button id="pdf-send">分析选中页</button>
-        <button id="pdf-close" class="ghost">关闭</button>
+        <button id="pdf-confirm">确定选择</button>
+        <button id="pdf-close" class="ghost">取消</button>
       </div>
+      <p class="muted" style="margin:8px 16px">此窗口只确认选页，不提交分析。确定后请在主界面点击“交给 Copilot”按钮；选一页按单页处理，多页作为同一套电路联合处理。已有单页结果的页面仍可参与联合分析。</p>
       <div id="pdf-grid" style="flex:1;overflow:auto;padding:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;align-content:start"></div>
     </div>
   </div>

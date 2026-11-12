@@ -20,6 +20,8 @@ class Component:
     tol: float | None = None
     tcr_ppm: float | None = None
     aging: float | None = None
+    source_id: str = ""
+    locations: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -27,6 +29,8 @@ class TestPoint:
     id: str                     # TP2
     net: str                    # +6.3V
     bbox: list[float] | None = None  # 边界框 [x, y, w, h],供叠加显示用
+    source_id: str = ""
+    locations: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -39,6 +43,7 @@ class CircuitBlock:
     load_current_a: float | None = None
     components: list[Component] = field(default_factory=list)
     test_points: list[TestPoint] = field(default_factory=list)
+    source_id: str = ""
 
 
 @dataclass
@@ -49,6 +54,11 @@ class Extraction:
     vin_nom: float | None = None   # 系统输入电压标称值
     vin_tol: float = 0.10          # 系统输入电压容差,默认 ±10%
     blocks: list[CircuitBlock] = field(default_factory=list)
+    schema_version: int = 1
+    sources: list[dict] = field(default_factory=list)
+    connections: list[dict] = field(default_factory=list)
+    external_inputs: list[dict] = field(default_factory=list)
+    analysis_note: str = ""
 
     # ---------- 序列化 ----------
     def save(self, path: str | Path) -> None:
@@ -69,10 +79,38 @@ class Extraction:
             vin_nom=data.get("vin_nom"),
             vin_tol=data.get("vin_tol", 0.10),
             blocks=blocks,
+            schema_version=data.get("schema_version", 1),
+            sources=data.get("sources", []),
+            connections=data.get("connections", []),
+            external_inputs=data.get("external_inputs", []),
+            analysis_note=data.get("analysis_note", ""),
         )
 
 
 # ---------- WCCA 计算结果 ----------
+
+@dataclass
+class AnalysisIssue:
+    block_id: str
+    source_id: str
+    code: str
+    reason: str
+    input_net: str
+    test_points: list[str] = field(default_factory=list)
+    upstream_block_id: str = ""
+
+
+class AnalysisResults(dict[str, list["TPResult"]]):
+    def __init__(self):
+        super().__init__()
+        self.issues: list[AnalysisIssue] = []
+
+
+class AnalysisUnavailable(ValueError):
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
+
 
 @dataclass
 class TPResult:
@@ -86,6 +124,8 @@ class TPResult:
     unit: str = "V"
     contributors: list[str] = field(default_factory=list)  # 误差来源分解
     warnings: list[str] = field(default_factory=list)      # 如裕量不足
+    source_id: str = ""
+    block_id: str = ""
 
     @property
     def eva_err_pct(self) -> float:

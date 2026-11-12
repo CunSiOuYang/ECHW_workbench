@@ -1,17 +1,24 @@
 // Electron 主进程:窗口管理 + 调用 Python WCCA 引擎
-const { app, BrowserWindow, ipcMain, dialog, clipboard } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeImage } = require("electron");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { BackendConnection } = require("./backend-connection");
+const { submitJointTask } = require("./joint-task");
+const { ListenerHost } = require("./listener-host");
+const { resolveRuntime, registerRuntime, seedComponentLibrary, appendRuntimeLog } = require("./runtime-layout");
 
 // 交付布局:软件根/ engine/ python/ data/;兼容开发期平铺布局(自动探测)
-const ROOT = path.resolve(__dirname, ".."); // 软件根目录
+const ROOT = app.isPackaged ? path.join(process.resourcesPath, "wcca") : path.resolve(__dirname, ".."); // 软件根目录
 const pick = (...candidates) => candidates.find((p) => fs.existsSync(p)) || candidates[0];
 const ENGINE = pick(path.join(ROOT, "engine"), ROOT); // main.py 所在目录
-const DATA_ROOT = process.env.WCCA_DATA ||
-  pick(path.join(ROOT, "data"), ROOT); // 用户数据根(可写)
+const runtime = resolveRuntime({
+  installationRoot: ROOT, appData: app.getPath("appData"), packaged: app.isPackaged,
+  executable: process.execPath, dataOverride: process.env.WCCA_DATA,
+  registrationOverride: process.env.WCCA_REGISTRY_ROOT,
+});
+const DATA_ROOT = runtime.dataRoot;
 const EMBEDDED_PYTHON = path.join(ROOT, "python", "python.exe");
 const PYTHON = process.env.WCCA_PYTHON ||
   (fs.existsSync(EMBEDDED_PYTHON) ? EMBEDDED_PYTHON : "python");
@@ -19,6 +26,9 @@ const INBOX = path.join(DATA_ROOT, "copilot_inbox");
 const OUTBOX = path.join(DATA_ROOT, "copilot_outbox");
 const LIBRARY = path.join(DATA_ROOT, "library"); // 归档库(长期资产)
 const connection = new BackendConnection(INBOX);
+let listenerHost = null;
+let shuttingDown = false;
+const activationRequests = new Set();
 
 // ---------- 全局图纸索引(data/index.json) ----------
 // 每张见过的图一条:{source_path, status: indexed|analyzed, archive: workbench|library|null, first_seen, last_seen}
@@ -38,7 +48,19 @@ function writeIndex(idx) {
   fs.mkdirSync(DATA_ROOT, { recursive: true });
   const temp = INDEX_FILE + ".tmp";
   fs.writeFileSync(temp, JSON.stringify(idx, null, 2), "utf-8");
-  fs.renameSync(temp, INDEX_FILE);
+  const retryWait = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(temp, INDEX_FILE);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error.code) ||
+          attempt >= 7) throw error;
+      if (attempt === 0) console.warn("图纸索引暂被占用,正在重试原子替换:", error.message);
+      // Windows scanners can briefly hold the destination without delete sharing.
+      Atomics.wait(retryWait, 0, 0, 10);
+    }
+  }
 }
 
 // 登记/更新一条索引(patch 只覆盖传入的字段)
@@ -64,22 +86,24 @@ function readStatus() {
 // 监听 outbox:Copilot 写入 <指纹>/extraction.json 后立即通知界面
 function watchOutbox(win) {
   fs.mkdirSync(OUTBOX, { recursive: true });
-  let timer = null;
-  fs.watch(OUTBOX, { recursive: true }, (_evt, filename) => {
+  const timers = new Map();
+  const watcher = fs.watch(OUTBOX, { recursive: true }, (_evt, filename) => {
     if (!filename) return;
     const norm = filename.replace(/\\/g, "/");
     // 分析结果文件:外部跑完 WCCA 也推给界面自动叠回图上
     if (/^[0-9a-f]{12}\/wcca\.json$/.test(norm)) {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
+      clearTimeout(timers.get(norm));
+      timers.set(norm, setTimeout(() => {
         const full = path.join(OUTBOX, norm);
-        if (fs.existsSync(full)) win.webContents.send("wcca-results", full);
-      }, 300);
+        if (fs.existsSync(full) && !win.isDestroyed()) win.webContents.send("wcca-results", full);
+        timers.delete(norm);
+      }, 300));
       return;
     }
     if (!/^[0-9a-f]{12}\/extraction\.json$/.test(norm)) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
+    clearTimeout(timers.get(norm));
+    timers.set(norm, setTimeout(() => {
+      timers.delete(norm);
       const full = path.join(OUTBOX, norm);
       if (!fs.existsSync(full)) return;
 
@@ -92,8 +116,12 @@ function watchOutbox(win) {
       }
 
       indexTouch(fp, { status: "analyzed", archive: "workbench" });
-      win.webContents.send("outbox-json", full);
-    }, 300); // 等文件写完
+      if (!win.isDestroyed()) win.webContents.send("outbox-json", full);
+    }, 300)); // 等文件写完
+  });
+  win.once("closed", () => {
+    watcher.close();
+    for (const timer of timers.values()) clearTimeout(timer);
   });
 }
 
@@ -101,6 +129,11 @@ function watchOutbox(win) {
 function watchStatus(win) {
   let lastSequence = 0;
   const publish = () => {
+    try {
+      listenerHost?.reconcile();
+    } catch (error) {
+      listenerHost?.fail(error);
+    }
     const status = readStatus();
     if (status.sequence !== lastSequence && !win.isDestroyed()) {
       lastSequence = status.sequence;
@@ -112,18 +145,47 @@ function watchStatus(win) {
 }
 
 function createWindow() {
-  connection.start(process.getCreationTime());
+  registerRuntime(runtime);
+  seedComponentLibrary(runtime);
+  const externalListener = process.argv.includes("--external-listener");
+  connection.start(process.getCreationTime(), {
+    executionMode: externalListener ? "external" : "app-owned", installationRoot: ROOT,
+  });
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
+      backgroundThrottling: false,
     },
   });
   win.loadFile(path.join(__dirname, "index.html"));
   watchOutbox(win);
   watchStatus(win);
+  if (!externalListener) {
+    listenerHost = new ListenerHost({
+      inbox: INBOX,
+      script: path.join(__dirname, "scripts", "listen-copilot.ps1"),
+      onEvent: async (event) => {
+        if (event.kind === "STARTUP" && process.argv.includes("--copilot-managed")) return;
+        const prompt = event.kind === "STARTUP"
+          ? `开启WCCA。软件已经启动,不要重复打开软件。`
+          : `处理 WCCA 图纸交接。请求文件: ${event.file}。不要启动其他软件实例。`;
+        await requestCopilot(win, `${prompt} 安装目录: ${ROOT}。数据目录: ${DATA_ROOT}。本次启动编号: ${event.sessionId}。使用 circuit-wcca-loop skill,通过 app/scripts/wcca-session.ps1 核验本次会话。启动确认必须由你显式执行 Confirm;图纸任务按 data/copilot_inbox/README.md 读取全部来源并写结果。监听由软件托管,不要另挂后台监听或手动写 ready。若会话已关闭、被替换或 owner_pid/owner_started_at 不匹配,直接结束,不要重开软件。`);
+      },
+      onError: (error) => {
+        console.error("WCCA listener host:", error.message);
+        try {
+          appendRuntimeLog(runtime, error.message);
+        } catch (logError) {
+          console.error("WCCA lifecycle log:", logError.message);
+        }
+        if (!win.isDestroyed()) win.webContents.send("status-update", readStatus());
+      },
+    });
+    listenerHost.start();
+  }
 
   // 启动仅做连接确认,历史档案由用户主动打开。
   win.webContents.once("did-finish-load", () => {
@@ -150,23 +212,36 @@ function createWindow() {
 
 // An existing listener dispatches STARTUP to Copilot; it cannot confirm the launch itself.
 async function startBootstrap(win) {
+  if (listenerHost || process.argv.includes("--copilot-managed")) return;
   await new Promise((resolve) => setTimeout(resolve, 5000));
   const status = readStatus();
   if (win.isDestroyed() || status.connection_state === "connected" || status.startup_dispatched) return;
   connection.bootstrapMessage = "已请求 VS Code 激活 WCCA skill,正在等待本次连接确认...";
   // Use VS Code's supported chat command. Tool approvals remain under VS Code control.
-  const child = execFile(process.env.ComSpec || "cmd.exe",
-    ["/d", "/s", "/c", "code chat --mode agent --reuse-window -"],
-    { cwd: ROOT, windowsHide: true, timeout: 60000 }, (error) => {
-      if (!error) return;
-      clipboard.writeText("开启WCCA");
-      connection.bootstrapMessage = `自动启动 Copilot 失败: ${error.message}。请在 VS Code 发送「开启WCCA」; 连接确认前不会开放操作。`;
-      if (!win.isDestroyed()) win.webContents.send("status-update", readStatus());
-    });
-  child.stdin.on("error", (error) => {
-    connection.bootstrapMessage = `启动请求发送失败: ${error.message}。请在 VS Code 发送「开启WCCA」。`;
+  try {
+    await requestCopilot(win, `开启WCCA。软件已经启动,不要重复打开软件。安装目录: ${ROOT}。数据目录: ${DATA_ROOT}。本次启动编号: ${connection.sessionId}。使用 circuit-wcca-loop skill 核验本次会话,会话已关闭或身份变化则停止。`);
+  } catch (error) {
+    if (win.isDestroyed()) return;
+    clipboard.writeText("开启WCCA");
+    connection.bootstrapMessage = `自动启动 Copilot 失败: ${error.message}。请在 VS Code 发送「开启WCCA」。`;
+    win.webContents.send("status-update", readStatus());
+  }
+}
+
+function requestCopilot(win, prompt) {
+  if (win.isDestroyed() || shuttingDown) return Promise.reject(new Error("Application is closing"));
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.env.ComSpec || "cmd.exe",
+      ["/d", "/s", "/c", "code chat --mode agent --reuse-window -"],
+      { cwd: ROOT, windowsHide: true, timeout: 60000, maxBuffer: 65536 }, (error) => {
+        activationRequests.delete(child);
+        if (error) reject(error);
+        else resolve();
+      });
+    activationRequests.add(child);
+    child.stdin.once("error", reject);
+    child.stdin.end(prompt);
   });
-  child.stdin.end(`开启WCCA。软件已经启动,不要重复打开软件。安装目录是 ${ROOT}, 数据目录是 ${DATA_ROOT}。请使用用户级 circuit-wcca-loop skill,亲自读取 ${path.join(INBOX, ".connection.json")} 并检查本次启动,检查通过后由你写入 .copilot-confirmation.json,然后运行 ${path.join(__dirname, "scripts", "listen-copilot.ps1")} 监听 ${INBOX}。本次启动编号: ${connection.sessionId}。若该编号已关闭、被替换或 owner_pid/owner_started_at 不再对应实际存活进程,直接结束,不要重开软件、写确认或重挂监听。仅运行监听脚本、自动应答或手动写 ready 均不算完成 Copilot 启动确认。`);
 }
 
 let runningEngineJobs = 0;
@@ -203,6 +278,20 @@ ipcMain.handle("pick-file", async (_e, filters) => {
   const r = await dialog.showOpenDialog({ properties: ["openFile"], filters });
   return r.canceled ? null : r.filePaths[0];
 });
+ipcMain.handle("pick-images", async () => {
+  const r = await dialog.showOpenDialog({
+    properties: ["openFile", "multiSelections"],
+    filters: [{ name: "原理图", extensions: ["png", "jpg", "jpeg", "bmp"] }],
+  });
+  return r.canceled ? [] : r.filePaths;
+});
+ipcMain.handle("confirm-discard", async (event) => {
+  const result = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+    type: "warning", message: "当前提取 JSON 有未保存修改,是否放弃并切换档案？",
+    buttons: ["取消", "放弃修改"], defaultId: 0, cancelId: 0,
+  });
+  return result.response === 1;
+});
 
 ipcMain.handle("read-status", () => readStatus());
 
@@ -235,12 +324,19 @@ ipcMain.handle("extract", async (event, imagePath) => {
 });
 
 ipcMain.handle("analyze", async (event, jsonPath, params) => {
+  const extraction = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+  if (extraction.schema_version === 2) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(jsonPath), "task.json"), "utf8"));
+    if (JSON.stringify(extraction.sources) !== JSON.stringify(manifest.sources)) {
+      throw new Error("联合提取的 sources 必须与任务原图清单一致,请勿修改图片身份和尺寸");
+    }
+  }
   // 档案目录结构:wcca.md / wcca.json 与 extraction.json 同目录
   const out = path.join(path.dirname(jsonPath), "wcca.md");
   const args = ["analyze", "--json", jsonPath, "--out", out,
                 ...paramArgs(params)];
   const r = await runPython(args, event.sender, "log");
-  return { ...r, reportPath: fs.existsSync(out) ? out : null };
+  return { ...r, reportPath: r.code === 0 && fs.existsSync(out) ? out : null };
 });
 
 ipcMain.handle("run-full", async (event, imagePath, params) => {
@@ -272,45 +368,76 @@ function paramArgs(p) {
   return args;
 }
 
-ipcMain.handle("send-to-copilot", async (_e, imagePath) => {
-  connection.assertConnected();
+function submitImageTask(imagePath, origin = {}) {
   fs.mkdirSync(INBOX, { recursive: true });
   const fp = fingerprint(imagePath);
-  indexTouch(fp, { source_path: imagePath }); // 登记来源路径
+  indexTouch(fp, { source_path: imagePath, ...origin });
   const dstImage = path.join(INBOX, fp + ".png");
-  fs.copyFileSync(imagePath, dstImage);
+  const archiveDir = path.join(OUTBOX, fp);
 
   // 内容寻址去重:同一张图已有档案 → 直接调档,不再发起请求
   const existingJson = path.join(OUTBOX, fp, "extraction.json");
   const existingLib = path.join(LIBRARY, fp, "extraction.json");
   const alreadyDone = fs.existsSync(existingJson) || fs.existsSync(existingLib);
   if (alreadyDone) {
-    fs.unlinkSync(dstImage); // 不产生 inbox 垃圾
     return { imageName: fp + ".png", fingerprint: fp, alreadyDone: true,
              existingJson: fs.existsSync(existingJson) ? existingJson : existingLib,
+             archiveDir: fs.existsSync(existingJson) ? archiveDir : path.join(LIBRARY, fp),
              fromLibrary: !fs.existsSync(existingJson),
-             listenerAlive: readStatus().connection_state === "connected", hint: null,
-             systemState: readStatus()?.system_state || "unknown",
+             status: readStatus(),
              backlogCount: 0 };
   }
 
+  const reqPath = path.join(INBOX, `${fp}.request.json`);
+  if (fs.existsSync(reqPath)) {
+    return { imageName: fp + ".png", fingerprint: fp, alreadyDone: false,
+      alreadyQueued: true, archiveDir, status: readStatus() };
+  }
+  fs.copyFileSync(imagePath, dstImage);
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const originalImage = path.join(archiveDir, "original.png");
+  if (!fs.existsSync(originalImage)) fs.copyFileSync(imagePath, originalImage);
   const request = {
     image: path.basename(dstImage),
     fingerprint: fp,
+    ...(origin.doc_fp ? { doc_fp: origin.doc_fp, page_no: origin.page_no } : {}),
     created_at: new Date().toISOString(),
     output: `copilot_outbox/${fp}/extraction.json`,
     note: "按 copilot_inbox/README.md 中的协议与 schema 输出提取 JSON",
   };
-  const reqPath = path.join(INBOX, `${fp}.request.json`);
-  fs.writeFileSync(reqPath, JSON.stringify(request, null, 2), "utf-8");
+  const temp = reqPath + ".tmp";
+  fs.writeFileSync(temp, JSON.stringify(request, null, 2), "utf-8");
+  fs.renameSync(temp, reqPath);
 
   const status = readStatus();
-  _e.sender.send("status-update", status);
   return { imageName: path.basename(dstImage), output: request.output,
-           fingerprint: fp, alreadyDone: false,
+           fingerprint: fp, alreadyDone: false, archiveDir,
            listenerAlive: status.connection_state === "connected", hint: null,
            systemState: status.system_state, status,
            backlogCount: status.backlog_count };
+}
+
+ipcMain.handle("send-to-copilot", (_e, imagePath) => {
+  connection.assertConnected();
+  const result = submitImageTask(imagePath);
+  _e.sender.send("status-update", result.status);
+  return result;
+});
+
+function publishJointTask(event, imagePaths, pdf = null) {
+  const result = submitJointTask(DATA_ROOT, imagePaths,
+    (_p, bytes) => nativeImage.createFromBuffer(bytes).getSize(), pdf);
+  indexTouch(result.fingerprint, {
+    source_path: pdf ? `${pdf.path}#pages=${pdf.page_nos.join(",")}` : imagePaths.join("\n"), joint: true,
+    source_count: result.sources.length });
+  const status = readStatus();
+  event.sender.send("status-update", status);
+  return { ...result, status };
+}
+
+ipcMain.handle("send-joint-to-copilot", (event, imagePaths) => {
+  connection.assertConnected();
+  return publishJointTask(event, imagePaths);
 });
 
 // 归档:工作台 → library(长期资产,同盘 rename)
@@ -335,6 +462,10 @@ function archiveCard(root, fp, where) {
                  hasImage: fs.existsSync(path.join(dir, "original.png")), mtime: 0 };
   try {
     const ext = JSON.parse(fs.readFileSync(path.join(dir, "extraction.json"), "utf-8"));
+    if (ext.sources?.length) {
+      card.sourceCount = ext.sources.length;
+      card.hasImage = fs.existsSync(path.join(dir, ext.sources[0].file));
+    }
     for (const b of ext.blocks || []) {
       card.tpCount += (b.test_points || []).length;
       card.compCount += (b.components || []).length;
@@ -525,13 +656,23 @@ ipcMain.handle("index-stats", () => {
 // ---------- PDF 整本导入(页级指纹) ----------
 const PDF_PAGES = path.join(DATA_ROOT, "pdf_pages"); // 页图像缓存
 const PDF_MAX_BYTES = 80 * 1024 * 1024;
+const pdfDocuments = new Map();
+
+function validatePdfPage(docFp, pageNo) {
+  if (typeof docFp !== "string" || !/^[0-9a-f]{12}$/.test(docFp) ||
+      !Number.isSafeInteger(pageNo) || pageNo < 1) {
+    throw new Error("PDF 文档指纹或页码无效");
+  }
+}
 
 // 打开 PDF:返回整体指纹 + 字节(pdf.js 在渲染进程解析)
 ipcMain.handle("pdf-open", (_e, pdfPath) => {
   const buf = fs.readFileSync(pdfPath);
   if (buf.length > PDF_MAX_BYTES) throw new Error("PDF 超过 80MB,暂不支持");
-  return { docFp: fingerprint(pdfPath), base64: buf.toString("base64"),
-           size: buf.length, name: path.basename(pdfPath) };
+  const docFp = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 12);
+  const name = path.basename(pdfPath);
+  pdfDocuments.set(docFp, { path: pdfPath, name });
+  return { docFp, base64: buf.toString("base64"), size: buf.length, name };
 });
 
 // 某页是否已有档案(工作台或图纸柜)
@@ -542,6 +683,10 @@ function pageAnalyzed(pageFp) {
 
 // 保存一页的高清 PNG,算页级指纹并登记索引
 ipcMain.handle("pdf-save-page", (_e, docFp, pageNo, pngB64, pdfPath) => {
+  validatePdfPage(docFp, pageNo);
+  const document = pdfDocuments.get(docFp);
+  if (document && document.path !== pdfPath) throw new Error("PDF 页面来源与已导入文档不一致");
+  if (!document) pdfDocuments.set(docFp, { path: pdfPath, name: path.basename(pdfPath) });
   const dir = path.join(PDF_PAGES, docFp);
   fs.mkdirSync(dir, { recursive: true });
   const p = path.join(dir, `page-${pageNo}.png`);
@@ -549,33 +694,34 @@ ipcMain.handle("pdf-save-page", (_e, docFp, pageNo, pngB64, pdfPath) => {
   const pageFp = fingerprint(p);
   indexTouch(pageFp, { source_path: `${pdfPath}#page=${pageNo}`,
                        doc_fp: docFp, page_no: pageNo });
-  return { pageFp, analyzed: pageAnalyzed(pageFp) };
+  return { pageFp, analyzed: pageAnalyzed(pageFp), imagePath: p };
 });
 
-// 批量把选中页送入 inbox(已分析的跳过,报告调档)
-ipcMain.handle("pdf-send-pages", (_e, docFp, pageNos) => {
+// 多页始终作为一套电路提交,不能用已有的单页档案替代联合识别。
+ipcMain.handle("pdf-send-pages", (event, docFp, pageNos) => {
   connection.assertConnected();
-  fs.mkdirSync(INBOX, { recursive: true });
-  const sent = [], skipped = [];
-  for (const no of pageNos) {
-    const p = path.join(PDF_PAGES, docFp, `page-${no}.png`);
-    if (!fs.existsSync(p)) continue;
-    const pageFp = fingerprint(p);
-    if (pageAnalyzed(pageFp)) { skipped.push({ pageNo: no, pageFp }); continue; }
-    const dstImage = path.join(INBOX, pageFp + ".png");
-    fs.copyFileSync(p, dstImage);
-    fs.writeFileSync(path.join(INBOX, `${pageFp}.request.json`), JSON.stringify({
-      image: pageFp + ".png", fingerprint: pageFp,
-      doc_fp: docFp, page_no: no,
-      created_at: new Date().toISOString(),
-      output: `copilot_outbox/${pageFp}/extraction.json`,
-      note: "按 copilot_inbox/README.md 中的协议与 schema 输出提取 JSON",
-    }, null, 2), "utf-8");
-    sent.push({ pageNo: no, pageFp });
+  if (!Array.isArray(pageNos) || !pageNos.length || new Set(pageNos).size !== pageNos.length) {
+    throw new Error("请选择有效且不重复的 PDF 页码");
   }
-  const status = readStatus();
-  _e.sender.send("status-update", status);
-  return { sent, skipped, status };
+  for (const no of pageNos) validatePdfPage(docFp, no);
+  const document = pdfDocuments.get(docFp);
+  if (!document) throw new Error("找不到 PDF 来源信息,请重新导入文档");
+  const nos = [...pageNos].sort((a, b) => a - b);
+  const imagePaths = nos.map(no => {
+    const p = path.join(PDF_PAGES, docFp, `page-${no}.png`);
+    if (!fs.existsSync(p)) throw new Error(`PDF 第 ${no} 页尚未渲染完成或缓存已丢失,请重新导入`);
+    return p;
+  });
+  if (nos.length > 1) {
+    return { ...publishJointTask(event, imagePaths,
+      { doc_fp: docFp, name: document.name, path: document.path, page_nos: nos }), mode: "joint" };
+  }
+  const result = submitImageTask(imagePaths[0], {
+    doc_fp: docFp, page_no: nos[0], source_path: `${document.path}#page=${nos[0]}`,
+  });
+  event.sender.send("status-update", result.status);
+  return { ...result, mode: "single", pageNo: nos[0], imagePath: imagePaths[0],
+    name: `${document.name} · 第 ${nos[0]} 页` };
 });
 
 // .env 读写(数据目录优先,兼容引擎根目录的旧位置)
@@ -589,11 +735,20 @@ ipcMain.handle("write-env", (_e, content) => {
 });
 
 if (app.requestSingleInstanceLock()) {
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try {
       connection.close();
     } catch (error) {
       console.error("WCCA listener shutdown signalling failed:", error);
+    }
+    for (const child of activationRequests) child.kill?.();
+    activationRequests.clear();
+    if (listenerHost) {
+      event.preventDefault();
+      void listenerHost.stop().catch((error) => console.error(error.message))
+        .finally(() => app.quit());
     }
   });
   app.on("second-instance", () => {

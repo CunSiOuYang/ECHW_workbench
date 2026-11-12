@@ -2,6 +2,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("wcca", {
   pickFile: (filters) => ipcRenderer.invoke("pick-file", filters),
+  pickImages: () => ipcRenderer.invoke("pick-images"),
+  sendJointToCopilot: (paths) => ipcRenderer.invoke("send-joint-to-copilot", paths),
+  confirmDiscard: () => ipcRenderer.invoke("confirm-discard"),
   readFile: (p) => ipcRenderer.invoke("read-file", p),
   fileExists: (p) => ipcRenderer.invoke("file-exists", p),
   readFileBase64: (p) => ipcRenderer.invoke("read-file-base64", p),

@@ -37,11 +37,16 @@ def _apply_overrides(cfg, args) -> None:
             setattr(cfg, attr, val)
 
 
-def _write_results_json(report_path: str, results: dict) -> str:
+def _write_results_json(report_path: str, results: dict, model: dict | None = None) -> str:
     """在报告旁输出机器可读 .wcca.json,供 Electron 叠加视图消费
     (TP 电压范围 / 误差来源 / 警告)。"""
     p = Path(report_path).with_suffix(".json")
     payload = {bid: [asdict(r) for r in tp_list] for bid, tp_list in results.items()}
+    issues = getattr(results, "issues", [])
+    payload["_issues"] = [asdict(issue) for issue in issues]
+    payload["_analysis_status"] = ("partial" if any(results.values()) else "unavailable") if issues else "complete"
+    if model is not None:
+        payload["_model"] = model
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(p)
 
@@ -54,7 +59,8 @@ def cmd_analyze(args) -> None:
     report = render(extraction, results, settings.wcca)
     out = args.out or str(Path(args.json).parent / "wcca.md")
     Path(out).write_text(report, encoding="utf-8")
-    _write_results_json(out, results)
+    model = json.loads(Path(args.json).read_text(encoding="utf-8")) if extraction.sources else None
+    _write_results_json(out, results, model)
     print(report)
     print(f"报告已保存: {out}")
 

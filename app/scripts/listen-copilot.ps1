@@ -10,6 +10,22 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $listenerId = [guid]::NewGuid().ToString()
 $lock = $null
 $boundSession = $null
+$currentProcess = [Diagnostics.Process]::GetCurrentProcess()
+try {
+    $listenerStartedAt = ([DateTimeOffset]$currentProcess.StartTime).ToUniversalTime().ToString('o')
+} finally {
+    $currentProcess.Dispose()
+}
+
+# Windows PowerShell 5 has no File.Move overload that atomically replaces a file.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class WccaAtomicFile {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool MoveFileEx(string existing, string replacement, uint flags);
+}
+'@
 
 function Read-JsonFile($Name) {
     $stream = $null
@@ -50,11 +66,32 @@ function Test-OwnerAlive($Request) {
     }
 }
 
-function Write-JsonFile($Name, $Value) {
+function Write-TextFile($Name, $Text) {
     $target = Join-Path $Inbox $Name
     $temp = "$target.$PID.tmp"
-    [IO.File]::WriteAllText($temp, ($Value | ConvertTo-Json -Depth 6), $utf8)
-    Move-Item -LiteralPath $temp -Destination $target -Force
+    [IO.File]::WriteAllText($temp, $Text, $utf8)
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if ($attempt -gt 0 -and $Name -eq '.listener_alive') {
+            $current = Read-JsonFile '.connection.json'
+            if (-not $current -or $current.session_id -ne $boundSession -or
+                $current.state -ne 'open' -or -not (Test-OwnerAlive $current)) {
+                [IO.File]::Delete($temp)
+                Stop-Listener 'Owning application closed while publishing heartbeat.'
+                exit 0
+            }
+        }
+        if ([WccaAtomicFile]::MoveFileEx($temp, $target, 1)) { return }
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($code -notin @(5, 32, 33) -or $attempt -eq 19) {
+            throw [ComponentModel.Win32Exception]::new($code, "Cannot publish $Name")
+        }
+        if ($attempt -eq 0) { Write-Verbose "Reader is holding $Name; retrying atomic publication." }
+        Start-Sleep -Milliseconds 10
+    }
+}
+
+function Write-JsonFile($Name, $Value) {
+    Write-TextFile $Name ($Value | ConvertTo-Json -Depth 6)
 }
 
 function Write-Status($State, $Message, $Alive, $Count) {
@@ -65,6 +102,8 @@ function Write-Status($State, $Message, $Alive, $Count) {
         backlog_count = $Count
         vscode_side = @{
             listener_id = $listenerId
+            listener_pid = $PID
+            listener_started_at = $listenerStartedAt
             listener_alive = $Alive
             last_heartbeat = [DateTimeOffset]::UtcNow.ToString('o')
         }
@@ -106,8 +145,7 @@ try {
             exit 0
         }
         if ($request.protocol_version -ne 2) { throw 'Restart WCCA to use startup confirmation protocol v2.' }
-        [IO.File]::WriteAllText((Join-Path $Inbox '.listener_alive'),
-            [DateTimeOffset]::UtcNow.ToString('o'), $utf8)
+        Write-TextFile '.listener_alive' ([DateTimeOffset]::UtcNow.ToString('o'))
         if ($request) {
             if ($request.session_id -ne $acknowledgedSession) {
                 $confirmation = Read-JsonFile '.copilot-confirmation.json'
@@ -150,6 +188,12 @@ try {
             Sort-Object LastWriteTime, Name)
         if ($pending.Count -gt 0) {
             Write-Status 'extracting' 'Copilot is processing submitted drawings.' $true $pending.Count
+            $current = Read-JsonFile '.connection.json'
+            if (-not $current -or $current.session_id -ne $boundSession -or
+                $current.state -ne 'open' -or -not (Test-OwnerAlive $current)) {
+                Stop-Listener 'Application closed or changed while dispatching a request.'
+                exit 0
+            }
             Write-Output ('TRIGGER: ' + $pending[0].FullName)
             Write-Output ('SESSION: ' + $boundSession)
             exit 0

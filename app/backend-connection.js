@@ -3,6 +3,8 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const HEARTBEAT_TTL_MS = 10 * 60 * 1000;
+const MANAGED_HEARTBEAT_TTL_MS = 15000;
+const MAX_TASK_LEASE_MS = 15 * 60 * 1000;
 
 function readJson(file) {
   try {
@@ -29,11 +31,15 @@ class BackendConnection {
     this.bootstrapMessage = null;
   }
 
-  start(ownerCreatedAt) {
+  start(ownerCreatedAt, { executionMode = "external", installationRoot = null } = {}) {
     if (!Number.isFinite(ownerCreatedAt) || ownerCreatedAt <= 0) {
       throw new Error("无法获取 WCCA 进程创建时间,不能启动监听连接");
     }
     fs.mkdirSync(this.inbox, { recursive: true });
+    const cancelled = this.cancelPendingRequests();
+    if (cancelled.length) {
+      this.bootstrapMessage = `已取消上次遗留的 ${cancelled.length} 项未完成请求,请重新选择并提交需要分析的图纸。`;
+    }
     this.startedAt = Date.now();
     writeJson(path.join(this.inbox, ".connection.json"), {
       protocol_version: 2,
@@ -42,7 +48,30 @@ class BackendConnection {
       owner_pid: process.pid,
       owner_started_at: new Date(ownerCreatedAt).toISOString(),
       created_at: new Date(this.startedAt).toISOString(),
+      cancelled_previous_requests: cancelled,
+      execution_mode: executionMode,
+      installation_root: installationRoot,
+      data_root: path.dirname(this.inbox),
     });
+  }
+
+  pendingRequests() {
+    return fs.readdirSync(this.inbox)
+      .filter(name => /^[0-9a-f]{12}\.request\.json$/.test(name))
+      .map(name => name.slice(0, 12));
+  }
+
+  cancelPendingRequests(fingerprints = this.pendingRequests()) {
+    for (const fp of fingerprints) {
+      for (const name of [`${fp}.png`, `${fp}.request.json`]) {
+        try {
+          fs.unlinkSync(path.join(this.inbox, name));
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
+    }
+    return fingerprints;
   }
 
   close() {
@@ -52,15 +81,27 @@ class BackendConnection {
     if (current?.session_id !== this.sessionId || current.state !== "open") return false;
     const statusFile = path.join(this.inbox, ".status.json");
     const previous = readJson(statusFile) || {};
-    writeJson(file, { ...current, state: "closed", closed_at: new Date().toISOString() });
-    writeJson(statusFile, {
-      ...previous,
-      session_id: this.sessionId,
-      system_state: "stopped",
-      message: "软件已关闭,监听已停用",
-      vscode_side: { ...previous.vscode_side, listener_alive: false },
+    const pending = this.pendingRequests();
+    writeJson(file, {
+      ...current, state: "closed", closed_at: new Date().toISOString(),
+      cancelled_requests: pending,
     });
-    fs.rmSync(path.join(this.inbox, ".listener_alive"), { force: true });
+    let cancelled = false;
+    try {
+      this.cancelPendingRequests(pending);
+      cancelled = true;
+    } finally {
+      fs.rmSync(path.join(this.inbox, ".listener_alive"), { force: true });
+      writeJson(statusFile, {
+        ...previous,
+        session_id: this.sessionId,
+        system_state: "stopped",
+        backlog_count: this.pendingRequests().length,
+        message: cancelled ? `软件已关闭,已取消 ${pending.length} 项未完成请求,监听已停用`
+          : "软件已关闭,部分请求取消失败,请查看日志;下次启动将再次清理",
+        vscode_side: { ...previous.vscode_side, listener_alive: false },
+      });
+    }
     return true;
   }
 
@@ -86,8 +127,7 @@ class BackendConnection {
   }
 
   resolveStatus() {
-    const pending = fs.readdirSync(this.inbox)
-      .filter((name) => /^[0-9a-f]{12}\.request\.json$/.test(name)).length;
+    const pending = this.pendingRequests().length;
     const waiting = {
       connection_state: "connecting",
       system_state: "starting_up",
@@ -146,8 +186,21 @@ class BackendConnection {
       if (error.code !== "ENOENT") throw error;
     }
     const age = now - heartbeat;
-    if (worker.vscode_side.listener_alive !== true ||
-        !Number.isFinite(age) || age < -5000 || age >= HEARTBEAT_TTL_MS) {
+    const managed = request.execution_mode === "app-owned";
+    const lease = worker.task_lease;
+    const leaseUpdatedAt = Date.parse(lease?.updated_at);
+    const leaseExpiresAt = Date.parse(lease?.expires_at);
+    const processingLease = managed && worker.session_id === this.sessionId &&
+      worker.system_state === "extracting" && lease?.session_id === this.sessionId &&
+      lease.owner_pid === request.owner_pid &&
+      lease.owner_started_at === request.owner_started_at &&
+      Number.isFinite(leaseUpdatedAt) && leaseUpdatedAt >= this.startedAt &&
+      leaseUpdatedAt <= now + 5000 && Number.isFinite(leaseExpiresAt) &&
+      leaseExpiresAt > now && leaseExpiresAt - leaseUpdatedAt <= MAX_TASK_LEASE_MS;
+    const listenerAlive = worker.vscode_side.listener_alive === true &&
+      Number.isFinite(age) && age >= -5000 &&
+      age < (managed ? MANAGED_HEARTBEAT_TTL_MS : HEARTBEAT_TTL_MS);
+    if (!listenerAlive && !processingLease) {
       return {
         ...waiting,
         connection_state: "disconnected",

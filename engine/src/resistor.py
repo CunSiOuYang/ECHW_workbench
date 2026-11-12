@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from .config import WCCADefaults
-from .models import Component
+from .models import AnalysisUnavailable, Component
 
 
 @dataclass
@@ -23,7 +23,7 @@ class ResistorExtremes:
 
 def resistor_extremes(comp: Component, cfg: WCCADefaults) -> ResistorExtremes:
     if comp.value is None:
-        raise ValueError(f"电阻 {comp.ref} 缺少阻值")
+        raise AnalysisUnavailable("missing_parameters", f"电阻 {comp.ref} 缺少阻值")
     tol = comp.tol if comp.tol is not None else cfg.r_tol
     tcr = comp.tcr_ppm if comp.tcr_ppm is not None else cfg.r_tcr_ppm
     aging = comp.aging if comp.aging is not None else cfg.r_aging

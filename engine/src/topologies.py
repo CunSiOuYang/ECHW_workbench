@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 
 from .config import WCCADefaults
-from .models import Component, RailRange, TPResult
+from .models import AnalysisUnavailable, Component, RailRange, TPResult
 from .resistor import resistor_extremes
 
 
@@ -39,14 +39,14 @@ def _kb_entry(ctx: AnalysisContext, part: str) -> dict:
     for key, entry in ctx.kb.items():
         if key.upper() in part.upper():
             return entry
-    raise KeyError(f"知识库中找不到器件参数: {part}(请在 kb.json 中补充)")
+    raise AnalysisUnavailable("missing_parameters", f"知识库中找不到器件参数: {part}(请在 kb.json 中补充)")
 
 
 def _find(block_components: list[Component], role: str) -> Component:
     for c in block_components:
         if c.role == role:
             return c
-    raise KeyError(f"拓扑缺少角色为 '{role}' 的器件")
+    raise AnalysisUnavailable("missing_parameters", f"拓扑缺少角色为 '{role}' 的器件")
 
 
 def _fmt_pct(x: float) -> str:

@@ -5,8 +5,18 @@ const path = require("node:path");
 const childProcess = require("node:child_process");
 const { PassThrough } = require("node:stream");
 
+process.on("uncaughtException", error => {
+  console.error(error);
+  finish(1);
+});
+process.on("unhandledRejection", error => {
+  console.error(error);
+  finish(1);
+});
+
 const root = process.env.WCCA_TEST_DATA;
 if (!root) throw new Error("Run this fixture through npm test.");
+if (!process.argv.includes("--app-owned-lifecycle")) process.argv.push("--external-listener");
 const inbox = path.join(root, "copilot_inbox");
 fs.mkdirSync(inbox);
 fs.mkdirSync(path.join(root, "library"));
@@ -32,6 +42,7 @@ fs.writeFileSync(path.join(inbox, ".status.json"), JSON.stringify({
 }));
 fs.writeFileSync(path.join(inbox, ".listener_alive"), new Date().toISOString());
 process.env.WCCA_DATA = root;
+process.env.WCCA_REGISTRY_ROOT = path.join(root, "integration");
 app.setPath("userData", path.join(root, "electron-profile"));
 app.commandLine.appendSwitch("disable-gpu");
 
@@ -107,6 +118,74 @@ async function run(win) {
   assert.equal((await view()).visibleButtons, 0);
   await evaluate("document.getElementById('pdf-modal').style.display = 'flex'");
   assert.equal((await view()).modalVisible, false);
+  if (process.argv.includes("--app-owned-lifecycle")) {
+    const request = JSON.parse(fs.readFileSync(path.join(inbox, ".connection.json"), "utf8"));
+    assert.equal(request.execution_mode, "app-owned");
+    await until(async () => (await view()).badge.includes("确认中"));
+    assert.equal(activationPrompt, "", "A chat-managed startup must not start another conversation");
+    assert.equal(fs.existsSync(path.join(inbox, ".listener_alive")), false);
+    const confirmed = JSON.parse(childProcess.execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-File",
+      path.join(__dirname, "..", "scripts", "wcca-session.ps1"),
+      "-Mode", "Confirm", "-DataRoot", root, "-SessionId", request.session_id,
+      "-CopilotConfirmed", "-WaitSeconds", "0",
+    ], { encoding: "utf8", timeout: 15000 }).trim());
+    assert.equal(confirmed.engine_health, "PASS");
+    await until(async () => !(await view()).waiting);
+    const activeStatus = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+    assert.ok(activeStatus.vscode_side.listener_pid > 0);
+    await evaluate('appendLog("x".repeat(220000))');
+    assert.equal(await evaluate('document.getElementById("log").textContent.length'), 200000);
+    const snapshot = async () => ({
+      privateKb: (await process.getProcessMemoryInfo()).private,
+      watchers: process.getActiveResourcesInfo().filter((kind) => kind === "FSEventWrap").length,
+      timeouts: process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length,
+    });
+    const before = await snapshot();
+    const rounds = Number(process.env.WCCA_HANDOFF_ROUNDS || 1);
+    assert.ok(Number.isInteger(rounds) && rounds >= 1 && rounds <= 20);
+    for (let index = 0; index < rounds; index++) {
+      const imagePath = path.join(root, `managed-fixture-${index}.png`);
+      fs.writeFileSync(imagePath, nativeImage.createFromBitmap(Buffer.alloc(32 * 16 * 4, index + 10),
+        { width: 32, height: 16 }).toPNG());
+      const submitted = await evaluate(`window.wcca.sendToCopilot(${JSON.stringify(imagePath)})`);
+      await until(() => activationPrompt.includes(submitted.fingerprint + ".request.json"));
+      const handoff = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+      assert.equal(handoff.vscode_side.listener_alive, false);
+      assert.ok(handoff.task_lease);
+      assert.equal((await view()).waiting, false, "A bounded handoff remains connected");
+      const prompt = activationPrompt;
+      await evaluate("window.wcca.readStatus()");
+      assert.equal(activationPrompt, prompt, "Status reads must not duplicate a handoff");
+      fs.unlinkSync(path.join(inbox, submitted.fingerprint + ".request.json"));
+      fs.unlinkSync(path.join(inbox, submitted.fingerprint + ".png"));
+      await until(async () => (await view()).badge.includes("就绪"));
+    }
+    const after = await snapshot();
+    assert.equal(after.watchers, before.watchers, "File watchers must not grow after handoffs");
+    assert.ok(after.timeouts <= before.timeouts + 1, "Timers must return to the idle bound");
+    assert.equal((activationPrompt.match(/处理 WCCA 图纸交接/g) || []).length, rounds);
+    const rearmed = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+    fs.writeFileSync(path.join(root, "managed-listener.json"), JSON.stringify({
+      pid: rearmed.vscode_side.listener_pid,
+      before, after, handoffs: rounds,
+    }));
+    console.log("APP_OWNED_LIFECYCLE_OK");
+    win.close();
+    return;
+  }
+  if (process.argv.includes("--bootstrap-only")) {
+    await new Promise((resolve) => setTimeout(resolve, 6500));
+    const managed = process.argv.includes("--copilot-managed");
+    assert.equal(activationPrompt.includes("开启WCCA"), !managed,
+      "Only standalone launches should request another Copilot conversation");
+    assert.equal((await view()).waiting, true, "Startup mode must not bypass confirmation");
+    assert.equal(fs.existsSync(path.join(inbox, ".copilot-confirmation.json")), false);
+    await assertBlankWorkspace();
+    console.log("BOOTSTRAP_OK");
+    win.close();
+    return;
+  }
   await until(() => activationPrompt.includes("开启WCCA"));
   assert.equal((await view()).waiting, true, "No ready before acknowledgement");
   await assertBlankWorkspace();
@@ -162,6 +241,10 @@ async function run(win) {
   for (const file of fs.readdirSync(inbox).filter((name) => name.endsWith(".request.json"))) {
     fs.unlinkSync(path.join(inbox, file));
   }
+  await require("./preview-switching.cjs")(win, root, fixtureImage);
+  await require("./pdf-joint.cjs")(win, root);
+  await require("./joint-analysis.cjs")(win, root);
+  await require("./overlay-viewport.cjs")(win, root);
   const rearmed = startListener();
   await until(async () => (await view()).badge.includes("就绪"));
   assert.equal((await view()).mainVisible, true);
@@ -193,6 +276,13 @@ async function run(win) {
     pid: closingListener.pid,
   }));
   console.log("CONNECTION_UI_OK");
+  const cancelledSingle = await evaluate(`window.wcca.sendToCopilot(${JSON.stringify(imagePath)})`);
+  const cancelledJoint = await evaluate(`window.wcca.sendJointToCopilot(${
+    JSON.stringify([path.join(root, "joint-a.png"), path.join(root, "joint-b.png")])})`);
+  fs.writeFileSync(path.join(root, "cancelled-on-close.json"), JSON.stringify({
+    single: cancelledSingle.fingerprint, joint: cancelledJoint.fingerprint,
+    sourceImage: imagePath, jointArchive: cancelledJoint.archiveDir,
+  }));
   win.close();
 }
 

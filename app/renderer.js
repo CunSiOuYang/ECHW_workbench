@@ -4,13 +4,18 @@ const $ = (id) => document.getElementById(id);
 const state = {
   imagePath: null, jsonPath: null, systemState: "unknown", uiReady: false,
   statusSequence: 0,
+  sourceSequence: 0,
+  imagePaths: [], activeTask: null, savedJson: "",
+  imageActions: false,
+  previewSources: [], previewTask: null, previewSourceId: null, awaitingSubmit: false,
+  pdfSelection: null,
 };
 
 // ---------- 日志 ----------
 function appendLog(text) {
   for (const id of ["log", "waiting-log"]) {
     const output = $(id);
-    output.textContent += text;
+    output.textContent = (output.textContent + text).slice(-200000);
     output.scrollTop = output.scrollHeight;
   }
 }
@@ -33,25 +38,117 @@ $("btn-save-env").onclick = async () => {
 };
 
 // ---------- ① 选择图片 ----------
-$("btn-pick-image").onclick = async () => {
-  const p = await window.wcca.pickFile([
-    { name: "原理图", extensions: ["png", "jpg", "jpeg", "bmp"] },
-  ]);
-  if (!p) return;
-  state.imagePath = p;
-  $("image-path").textContent = p;
+function updateSourcePreview(imagePath, label, imageActions) {
+  state.imageActions = imageActions;
+  state.imagePath = imageActions ? imagePath : null;
+  $("image-path").textContent = label;
   const img = $("image-preview");
-  img.src = "file:///" + p.replace(/\\/g, "/");
-  img.classList.remove("hidden");
-  $("btn-extract").disabled = false;
-  $("btn-run-full").disabled = false;
-  $("btn-copilot").disabled = false;
-};
+  if (imagePath) {
+    img.src = "file:///" + imagePath.replace(/\\/g, "/");
+    img.classList.remove("hidden");
+  } else {
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+  }
+  const joint = imageActions && state.imagePaths.length > 1;
+  const pdfCount = state.pdfSelection?.pageNos.length || 0;
+  $("btn-extract").disabled = !imageActions || joint;
+  $("btn-run-full").disabled = !imageActions || joint;
+  $("btn-copilot").disabled = !imageActions && !pdfCount;
+  $("btn-copilot").textContent = pdfCount > 1 ? `🤖 交给 Copilot 联合分析（${pdfCount} 页）`
+    : pdfCount === 1 ? "🤖 交给 Copilot 分析本页"
+    : joint ? `🤖 联合处理 ${state.imagePaths.length} 张图` : "🤖 交给 Copilot 处理";
+}
+
+$("btn-pick-image").onclick = () => withBusy($("btn-pick-image"), async () => {
+  const paths = await window.wcca.pickImages();
+  if (!paths.length) return;
+  if (state.jsonPath && $("json-text").value !== state.savedJson &&
+      !(await window.wcca.confirmDiscard())) return;
+  resetAnalysisView();
+  state.sourceSequence++;
+  state.imagePaths = paths;
+  state.activeTask = null;
+  state.awaitingSubmit = true;
+  state.previewSources = [];
+  state.previewTask = null;
+  state.previewSourceId = null;
+  state.pdfSelection = null;
+  const previousDoc = pdfState.doc;
+  Object.assign(pdfState, { docFp: null, path: null, doc: null, pages: [] });
+  $("pdf-modal").style.display = "none";
+  $("btn-pdf-pages").classList.add("hidden");
+  $("pdf-render-status").textContent = "";
+  updateSourcePreview(paths[0], paths.length > 1 ? `已选择 ${paths.length} 张图 · ${paths[0]}` : paths[0], true);
+  renderSourceList();
+  if (previousDoc) await previousDoc.destroy();
+});
+
+function renderSourceList() {
+  $("source-list").replaceChildren();
+  const archived = state.previewSources.length > 0;
+  const sources = archived ? state.previewSources : state.imagePaths.map(p =>
+    ({ id: p, imagePath: p, name: p.split(/[\\/]/).pop() }));
+  const pdf = sources.some(source => source.pdf);
+  $("source-hint").textContent = pdf
+    ? state.awaitingSubmit ? `已确认 ${sources.length} 页，尚未提交；请点击主界面“交给 Copilot”按钮。`
+    : sources.length > 1
+      ? `本次选择 ${sources.length} 页，作为同一套电路联合分析；点击缩略图与叠加视图同步切换。`
+      : "本次为 PDF 单页分析。"
+    : state.imagePaths.length > 1 && !archived
+    ? "这些图片作为同一套电路联合提取;跨图连接核对后再运行 WCCA。API 单图入口暂不用于联合任务。" : "";
+  if (sources.length < 2) return;
+  for (const source of sources) {
+    const button = document.createElement("button");
+    button.className = (archived ? source.id === state.previewSourceId
+      : source.imagePath === state.imagePath) ? "active" : "ghost";
+    button.dataset.sourceId = source.id;
+    button.title = source.name;
+    const img = document.createElement("img");
+    const thumbnail = source.pdf?.doc_fp === pdfState.docFp
+      ? pdfState.pages.find(page => page.no === source.pdf.page_no)?.thumbnail : null;
+    img.src = thumbnail || "file:///" + source.imagePath.replace(/\\/g, "/");
+    img.loading = "lazy";
+    img.decoding = "async";
+    button.append(img, document.createTextNode(source.name));
+    button.onclick = () => {
+      if (archived && state.jsonPath && overlay.jsonPath === state.jsonPath &&
+          state.previewTask === state.jsonPath.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop() &&
+          overlay.data?.sources?.some(s => s.id === source.id)) {
+        selectOverlaySource(source.id).catch(error => log(`> 切换原图失败: ${error.message}`));
+        return;
+      }
+      state.previewSourceId = source.id;
+      updateSourcePreview(source.imagePath, archived ? source.name
+        : `已选择 ${state.imagePaths.length} 张图 · ${source.imagePath}`, !archived);
+      renderSourceList();
+    };
+    $("source-list").appendChild(button);
+  }
+}
 
 // ---------- 交给 Copilot(人工回环,免 API) ----------
 $("btn-copilot").onclick = () => withBusy($("btn-copilot"), async () => {
+  const sequence = state.sourceSequence;
+  if (state.pdfSelection) {
+    await submitSelectedPdf(sequence);
+    return;
+  }
+  if (state.imagePaths.length > 1) {
+    const r = await window.wcca.sendJointToCopilot([...state.imagePaths]);
+    handleStatus(r.status);
+    log(`> 联合任务 ${r.fingerprint}: ${r.sources.length} 张原图,${r.alreadyDone ? "已有档案" : r.alreadyQueued ? "已在队列中" : "已提交"}`);
+    if (sequence !== state.sourceSequence) return;
+    state.activeTask = r.fingerprint;
+    state.awaitingSubmit = false;
+    if (r.alreadyDone) await loadJson(r.existingJson);
+    return;
+  }
   const r = await window.wcca.sendToCopilot(state.imagePath);
   if (r.status) handleStatus(r.status);
+  if (sequence !== state.sourceSequence) return;
+  state.activeTask = r.fingerprint;
+  state.awaitingSubmit = false;
 
   // 内容寻址命中:此图分析过,直接调档秒回
   if (r.alreadyDone) {
@@ -149,10 +246,28 @@ window.addEventListener("DOMContentLoaded", async () => {
   }
 });
 
-window.wcca.onOutboxJson(async (p) => {
+async function handleOutboxJson(p) {
+  const fp = p.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
+  if (state.awaitingSubmit || (state.activeTask && fp !== state.activeTask)) {
+    log("> 其他任务已完成,可在图纸柜打开;保留当前选择和分析任务");
+    return;
+  }
+  if (state.jsonPath === p) {
+    const sequence = state.sourceSequence;
+    const content = await window.wcca.readFile(p);
+    if (sequence !== state.sourceSequence || state.jsonPath !== p || state.awaitingSubmit) return;
+    // Saving the current JSON also triggers fs.watch; do not reload our own unchanged content.
+    if (content === state.savedJson) return;
+    if ($("json-text").value !== state.savedJson) {
+      log("> 当前 JSON 有未保存修改,保留编辑内容;新结果已落盘");
+      return;
+    }
+  }
   log(`✓ 收到 Copilot 结果: ${p}`);
   await loadJson(p);
-});
+}
+window.wcca.onOutboxJson(p => handleOutboxJson(p).catch(error =>
+  log(`> 读取提取结果失败: ${error.message}`)));
 
 // ---------- 演示模式(启动参数 --demo) ----------
 window.wcca.onLoadJson(async (p) => {
@@ -199,11 +314,23 @@ $("btn-pick-json").onclick = async () => {
 };
 
 async function loadJson(p) {
+  if (state.jsonPath && state.jsonPath !== p && $("json-text").value !== state.savedJson) {
+    if (!(await window.wcca.confirmDiscard())) return false;
+  }
+  const fp = p.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
+  if (state.pdfSelection && (state.awaitingSubmit || state.previewTask !== fp)) {
+    state.pdfSelection = null;
+  }
   state.jsonPath = p;
+  state.savedJson = "";
+  state.activeTask = p.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
+  state.awaitingSubmit = false;
   $("json-path").textContent = p;
+  $("report").innerHTML = '<p class="muted">报告生成后显示在这里</p>';
   const content = await window.wcca.readFile(p);
   if (state.jsonPath !== p) return;
   $("json-text").value = content;
+  state.savedJson = content;
   $("btn-save-json").disabled = false;
   $("btn-analyze").disabled = false;
 
@@ -233,18 +360,47 @@ async function loadJson(p) {
 
   // 自动同步到叠加视图(无需手动加载)
   await loadOverlayFromJson(p, content);
+  return true;
 }
 
 // 从 JSON 路径自动加载叠加视图
 async function loadOverlayFromJson(jsonPath, jsonContent) {
   try {
     overlay.data = JSON.parse(jsonContent);
-    await tryLoadSiblingResults(jsonPath);
+    overlay.issues = {};
+    const sameArchive = overlay.jsonPath === jsonPath;
+    overlay.jsonPath = jsonPath;
+    const fp = jsonPath.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
+    const preferredId = sameArchive ? overlay.sourceId
+      : state.previewTask === fp ? state.previewSourceId : null;
+    const currentSource = overlay.data.sources?.find(s => s.id === preferredId);
+    overlay.sourceId = currentSource?.id || overlay.data.sources?.[0]?.id || "";
+    if (!sameArchive) {
+      overlay.views = {};
+      overlay.fit = true;
+      overlay.scale = 1;
+    }
+    $("overlay-sheets").replaceChildren();
+    $("joint-connections").replaceChildren();
+    $("joint-tps").replaceChildren();
+    const resultsPath = await tryLoadSiblingResults(jsonPath);
     if (state.jsonPath !== jsonPath) return;
+    if (resultsPath && (overlay.data.sources?.length || overlay.data.blocks?.length)) {
+      const reportPath = resultsPath.replace(/\.json$/, ".md");
+      if (await window.wcca.fileExists(reportPath)) {
+        const report = await window.wcca.readFile(reportPath);
+        if (state.jsonPath !== jsonPath) return;
+        $("report").innerHTML = mdToHtml(report);
+      }
+    } else if (overlay.data.sources?.length && overlay.data.blocks?.length) {
+      $("report").textContent = "联合模型尚无匹配的 WCCA 报告，请核对连接后运行分析。";
+    }
 
     // 推导原图路径:档案结构(同目录 original.png)优先,兼容旧命名
     const dir = jsonPath.replace(/[\\/][^\\/]+$/, "");
-    const imgCandidates = [...new Set([
+    const imgCandidates = overlay.data.sources?.length
+      ? [sourceImagePath(dir, currentSource || overlay.data.sources[0])]
+      : [...new Set([
       dir + "/original.png",
       jsonPath.replace(/\.extraction\.json$/, ".original.png"),
     ])];
@@ -259,6 +415,27 @@ async function loadOverlayFromJson(jsonPath, jsonContent) {
       $("overlay-status").textContent = "无原图";
       return;
     }
+    renderJointControls();
+    if (overlay.data.sources?.length) {
+      state.previewSources = overlay.data.sources.map(source =>
+        ({ ...source, imagePath: sourceImagePath(dir, source) }));
+      state.previewTask = fp;
+      state.previewSourceId = overlay.sourceId;
+      updateSourcePreview(overlay.imgPath, (currentSource || overlay.data.sources[0]).name || overlay.sourceId, false);
+    } else {
+      const pdfSource = state.previewTask === fp && state.previewSources.find(source => source.pdf);
+      if (pdfSource) {
+        state.previewSources = [{ ...pdfSource, imagePath: overlay.imgPath }];
+        state.previewSourceId = pdfSource.id;
+        updateSourcePreview(overlay.imgPath, pdfSource.name, false);
+      } else if (state.previewSources.length) {
+        state.previewSources = [];
+        state.previewTask = null;
+        state.previewSourceId = null;
+        updateSourcePreview(overlay.imgPath, overlay.data.source_image || overlay.imgPath, false);
+      }
+    }
+    renderSourceList();
 
     // 加载图片(用规范化 file:// 协议,Windows 路径需要特殊处理)
     log(`> 叠加视图:尝试加载 ${overlay.imgPath}`);
@@ -272,9 +449,12 @@ async function loadOverlayFromJson(jsonPath, jsonContent) {
       log(`> 叠加视图:图片加载成功 ${overlay.img.width}x${overlay.img.height}`);
       overlay.canvas.width = overlay.img.width;
       overlay.canvas.height = overlay.img.height;
+      if (overlay.fit) fitOverlay();
+      else applyZoom();
       extractComponents();
       drawOverlay();
       $("overlay-status").textContent = `${overlay.components.length} 个器件`;
+      renderJointControls();
       log(`> 叠加视图:已绘制 ${overlay.components.length} 个器件`);
     };
     img.onerror = () => {
@@ -303,6 +483,8 @@ async function loadImageAsBase64(imgPath) {
       log(`> 叠加视图:base64 图片加载成功 ${overlay.img.width}x${overlay.img.height}`);
       overlay.canvas.width = overlay.img.width;
       overlay.canvas.height = overlay.img.height;
+      if (overlay.fit) fitOverlay();
+      else applyZoom();
       extractComponents();
       drawOverlay();
       $("overlay-status").textContent = `${overlay.components.length} 个器件`;
@@ -322,22 +504,75 @@ async function loadImageAsBase64(imgPath) {
 
 // 移除旧的手动加载按钮事件(已改为自动)
 // 保留缩放控制
-$("btn-zoom-in").onclick = () => { overlay.scale *= 1.2; applyZoom(); };
-$("btn-zoom-out").onclick = () => { overlay.scale /= 1.2; applyZoom(); };
-$("btn-zoom-reset").onclick = () => { overlay.scale = 1.0; applyZoom(); };
+$("btn-zoom-in").onclick = () => zoomOverlay(1.2);
+$("btn-zoom-out").onclick = () => zoomOverlay(1 / 1.2);
+$("btn-zoom-reset").onclick = () => { overlay.fit = true; fitOverlay(); };
+$("btn-zoom-actual").onclick = () => {
+  overlay.fit = false;
+  overlay.scale = 1;
+  applyZoom();
+};
+$("btn-overlay-details").onclick = () => {
+  overlay.detailsVisible = !overlay.detailsVisible;
+  updateOverlayPanels();
+};
 
 // 归档:当前图纸档案 工作台 → library
 $("btn-archive").onclick = async () => {
   if (!state.jsonPath) { $("overlay-status").textContent = "先加载图纸"; return; }
+  if ($("json-text").value !== state.savedJson) {
+    $("overlay-status").textContent = "请先保存 JSON 修改再归档";
+    return;
+  }
   const fp = state.jsonPath.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
   const r = await window.wcca.archiveToLibrary(fp);
   log(`> ${r.msg}`);
   $("overlay-status").textContent = r.msg;
+  if (r.ok) {
+    const archived = await window.wcca.openArchive(fp, "library");
+    if (archived) await loadJson(archived);
+  }
 };
 
 function applyZoom() {
-  overlay.canvas.style.transform = `scale(${overlay.scale})`;
-  overlay.canvas.style.transformOrigin = "top left";
+  overlay.canvas.style.transform = "none";
+  overlay.canvas.style.width = `${overlay.canvas.width * overlay.scale}px`;
+  overlay.canvas.style.height = `${overlay.canvas.height * overlay.scale}px`;
+}
+
+function fitOverlay() {
+  if (!overlay.img?.complete || !overlay.img.naturalWidth) return;
+  const wrapper = document.querySelector(".overlay-canvas-wrapper");
+  if (!wrapper.clientWidth || !wrapper.clientHeight) return;
+  const style = getComputedStyle(wrapper);
+  const width = wrapper.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 2;
+  const height = wrapper.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 2;
+  overlay.scale = Math.min(1, Math.max(1, width) / overlay.canvas.width,
+    Math.max(1, height) / overlay.canvas.height);
+  applyZoom();
+  wrapper.scrollLeft = 0;
+  wrapper.scrollTop = 0;
+}
+
+function zoomOverlay(factor) {
+  const wrapper = document.querySelector(".overlay-canvas-wrapper");
+  const centerX = (wrapper.scrollLeft + wrapper.clientWidth / 2) / overlay.scale;
+  const centerY = (wrapper.scrollTop + wrapper.clientHeight / 2) / overlay.scale;
+  overlay.fit = false;
+  overlay.scale *= factor;
+  applyZoom();
+  wrapper.scrollLeft = centerX * overlay.scale - wrapper.clientWidth / 2;
+  wrapper.scrollTop = centerY * overlay.scale - wrapper.clientHeight / 2;
+}
+
+function updateOverlayPanels() {
+  const hasSources = !!overlay.data?.sources?.length;
+  const visible = hasSources && overlay.detailsVisible;
+  $("overlay-workspace").classList.toggle("details-hidden", !visible);
+  $("overlay-inspector").classList.toggle("hidden", !visible);
+  $("btn-overlay-details").disabled = !hasSources;
+  $("btn-overlay-details").setAttribute("aria-expanded", String(visible));
+  $("btn-overlay-details").textContent = visible ? "隐藏连接/TP" : "显示连接/TP";
 }
 
 $("btn-save-json").onclick = async () => {
@@ -345,19 +580,28 @@ $("btn-save-json").onclick = async () => {
     JSON.parse($("json-text").value);
   } catch (e) {
     $("json-status").textContent = "JSON 格式错误: " + e.message;
-    return;
+    return false;
   }
   await window.wcca.writeFile(state.jsonPath, $("json-text").value);
+  state.savedJson = $("json-text").value;
   $("json-status").textContent = "已保存";
+  await loadOverlayFromJson(state.jsonPath, state.savedJson);
+  return true;
 };
 
 // ---------- ③ WCCA 分析 ----------
 $("btn-analyze").onclick = () => withBusy($("btn-analyze"), async () => {
-  await $("btn-save-json").onclick(); // 先保存编辑
+  if (!(await $("btn-save-json").onclick())) return;
+  if (overlay.data?.sources?.length && $("btn-analyze").disabled) {
+    log(`> ${$("btn-analyze").title || "联合模型尚未满足计算条件"}`);
+    return;
+  }
   log(`> WCCA 分析: ${state.jsonPath}`);
   const r = await window.wcca.analyze(state.jsonPath, collectParams());
   if (r.reportPath) await showReport(r.reportPath);
-  log(r.code === 0 ? "✓ 分析完成" : `✗ 分析失败(code=${r.code})`);
+  log(r.code === 0 ? Object.keys(overlay.issues || {}).length
+    ? "分析完成，存在缺项或不可计算项，请查看报告" : "✓ 分析完成"
+    : `✗ 分析失败(code=${r.code})`);
 });
 
 function collectParams() {
@@ -384,10 +628,15 @@ async function showReport(p) {
 // 解析 .wcca.json 到 overlay.results(tp_id -> 结果)
 function applyResultsJson(raw) {
   const data = JSON.parse(raw);
+  if ((overlay.data?.sources?.length || overlay.data?.schema_version === 2) &&
+      JSON.stringify(data._model) !== JSON.stringify(overlay.data)) {
+    throw new Error("联合结果与当前提取模型不一致,请重新运行 WCCA");
+  }
   overlay.results = {};
+  overlay.issues = Object.fromEntries((data._issues || []).map(issue => [issue.block_id, issue]));
   for (const list of Object.values(data.results || data)) {
     if (!Array.isArray(list)) continue;
-    for (const r of list) if (r.tp_id) overlay.results[r.tp_id] = r;
+    for (const r of list) if (r.tp_id) overlay.results[r.block_id ? `${r.block_id}:${r.tp_id}` : r.tp_id] = r;
   }
   return Object.keys(overlay.results).length;
 }
@@ -403,6 +652,7 @@ async function loadWccaResults(resultsJsonPath) {
     const warns = Object.values(overlay.results).filter(r => r.warnings?.length).length;
     log(`> 分析结果已叠回图上: ${n} 个 TP${warns ? `,⚠️ ${warns} 个风险项` : ""}`);
     if (overlay.img) drawOverlay();
+    renderJointControls();
   } catch (e) {
     log(`> 结果叠加跳过(无数值 JSON): ${e.message}`);
   }
@@ -417,16 +667,23 @@ async function tryLoadSiblingResults(jsonPath) {
     jsonPath.replace(/\.json$/, ".wcca.json"),
   ])];
   for (const c of candidates) {
+    if (c === jsonPath) continue;
     if (!(await window.wcca.fileExists(c))) continue;
     try {
       const raw = await window.wcca.readFile(c);
       if (state.jsonPath !== jsonPath) return;
       const n = applyResultsJson(raw);
       log(`> 已恢复分析结果叠加: ${n} 个 TP`);
-      return;
-    } catch { /* 尝试下一个候选路径 */ }
+      return c;
+    } catch (error) {
+      if (overlay.data?.sources?.length) log(`> 未恢复旧联合结果: ${error.message}`);
+    }
   }
-  if (state.jsonPath === jsonPath) overlay.results = {}; // 新图无结果,清空防旧数据污染
+  if (state.jsonPath === jsonPath) {
+    overlay.results = {};
+    overlay.issues = {};
+  }
+  return null;
 }
 
 // 极简 Markdown 渲染(标题/表格/列表/加粗/引用),够用即可
@@ -480,6 +737,14 @@ async function withBusy(btn, fn) {
     log(`✗ ${error.message}`);
   } finally {
     btn.disabled = false;
+    if (["btn-copilot", "btn-extract", "btn-run-full"].includes(btn.id)) {
+      btn.disabled = btn.id === "btn-copilot" ? !state.imageActions && !state.pdfSelection
+        : !state.imageActions || state.imagePaths.length > 1;
+    }
+    if (btn.id === "btn-analyze" && overlay.data?.sources?.length) {
+      renderJointControls();
+    }
+    if (btn.id === "pdf-confirm") updatePdfSelection();
   }
 }
 
@@ -490,6 +755,7 @@ document.querySelectorAll(".tab").forEach(tab => {
     document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
     tab.classList.add("active");
     $(`tab-${tab.dataset.tab}`).classList.add("active");
+    if (tab.dataset.tab === "overlay" && overlay.fit) requestAnimationFrame(fitOverlay);
   };
 });
 
@@ -502,7 +768,10 @@ const overlay = {
   data: null,
   kb: {},           // 器件知识库(components_db.json)
   results: {},      // tp_id -> WCCA 结果(.wcca.json)
+  issues: {},
+  sourceId: "", views: {}, jsonPath: null, fit: true, detailsVisible: true,
   blinkOn: true,    // 风险框闪烁相位
+  flashBlockId: "", // 当前需要闪烁高亮的问题块
   hoverComp: null,  // 当前悬停器件(闪烁重绘时保持 hover 卡片)
   scale: 1.0,
   offsetX: 0,
@@ -512,7 +781,15 @@ const overlay = {
 
 async function initOverlay() {
   overlay.ctx = overlay.canvas.getContext("2d");
+  const resizeObserver = new ResizeObserver(() => {
+    if (overlay.fit) fitOverlay();
+  });
+  resizeObserver.observe(document.querySelector(".overlay-canvas-wrapper"));
   overlay.canvas.addEventListener("mousemove", onOverlayHover);
+  overlay.canvas.addEventListener("click", event => {
+    onOverlayHover(event);
+    if (overlay.hoverComp?.connectionTarget) jumpToLocation(overlay.hoverComp.connectionTarget);
+  });
   overlay.canvas.addEventListener("mouseleave", () => {
     overlay.hoverComp = null;
     $("overlay-status").textContent = overlay.data ?
@@ -523,7 +800,7 @@ async function initOverlay() {
   setInterval(() => {
     if (!overlay.img) return;
     const hasRisk = overlay.components.some(
-      c => overlay.results?.[c.ref]?.warnings?.length);
+      c => overlay.results?.[c.resultKey || c.ref]?.warnings?.length);
     if (!hasRisk) return;
     overlay.blinkOn = !overlay.blinkOn;
     drawOverlay(overlay.hoverComp);
@@ -555,34 +832,333 @@ function extractComponents() {
   if (!overlay.data?.blocks) return;
   for (const block of overlay.data.blocks) {
     for (const comp of block.components || []) {
-      if (comp.bbox && comp.ref) {
-        overlay.components.push({
-          ref: comp.ref,
-          part: comp.part || "",
-          bbox: comp.bbox,
-          role: comp.role || "",
-          blockName: block.name,
-          kbEntry: kbLookup(comp.part)
-        });
+      for (const loc of itemLocations(comp, block)) {
+        if (loc.bbox && comp.ref) {
+          overlay.components.push({
+            ref: comp.ref,
+            part: comp.part || "",
+            bbox: loc.bbox,
+            role: comp.role || "",
+            blockName: block.name,
+            kbEntry: kbLookup(comp.part),
+            resultKey: ""
+          });
+        }
       }
     }
     for (const tp of block.test_points || []) {
-      if (tp.bbox && tp.id) {
+      for (const loc of itemLocations(tp, block)) {
+        if (loc.bbox && tp.id) {
+          overlay.components.push({
+            ref: tp.id,
+            part: "TP",
+            bbox: loc.bbox,
+            role: "testpoint",
+            blockName: block.name,
+            kbEntry: null,
+            resultKey: overlay.data.sources?.length ? `${block.id}:${tp.id}` : tp.id
+          });
+        }
+      }
+    }
+  }
+  for (const link of overlay.data.connections || []) {
+    for (const [side, other] of [["from", "to"], ["to", "from"]]) {
+      const end = link[side];
+      if (end.source_id === overlay.sourceId && end.bbox) {
         overlay.components.push({
-          ref: tp.id,
-          part: "TP",
-          bbox: tp.bbox,
-          role: "testpoint",
-          blockName: block.name,
-          kbEntry: null
+          ref: link.id, part: `↗ ${link[other].block_id}`, bbox: end.bbox,
+          role: "connection", blockName: link.status, kbEntry: null,
+          connectionTarget: link[other], connectionEvidence: link.evidence,
+          connectionStatus: link.status,
         });
       }
     }
   }
 }
 
+function itemLocations(item, block) {
+  const primary = { source_id: item.source_id || block.source_id, bbox: item.bbox };
+  const locations = [primary, ...(item.locations || [])];
+  return overlay.data.sources?.length
+    ? locations.filter(loc => loc.source_id === overlay.sourceId) : [primary];
+}
+
+function sourceImagePath(dir, source) {
+  if (typeof source.file !== "string" || !source.file ||
+      /(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))/.test(source.file)) {
+    throw new Error(`原图 ${source.id} 的档案相对路径无效`);
+  }
+  return dir + "\\" + source.file.replace(/\//g, "\\");
+}
+
+async function selectOverlaySource(sourceId, focus = null) {
+  const source = overlay.data?.sources?.find(s => s.id === sourceId);
+  if (!source || !state.jsonPath) return;
+  const wrapper = document.querySelector(".overlay-canvas-wrapper");
+  overlay.views[overlay.sourceId] = {
+    scale: overlay.scale, left: wrapper.scrollLeft, top: wrapper.scrollTop, fit: overlay.fit,
+  };
+  const jsonPath = state.jsonPath;
+  const dir = jsonPath.replace(/[\\/][^\\/]+$/, "");
+  const imgPath = sourceImagePath(dir, source);
+  overlay.sourceId = sourceId;
+  overlay.imgPath = imgPath;
+  overlay.hoverComp = null;
+  overlay.components = [];
+  overlay.scale = overlay.views[sourceId]?.scale || 1;
+  overlay.fit = overlay.views[sourceId]?.fit ?? true;
+  overlay.ctx.clearRect(0, 0, overlay.canvas.width, overlay.canvas.height);
+  const img = new Image();
+  overlay.img = img;
+  img.onload = () => {
+    if (overlay.img !== img || state.jsonPath !== jsonPath) return;
+    overlay.canvas.width = img.width;
+    overlay.canvas.height = img.height;
+    extractComponents();
+    if (overlay.fit) fitOverlay();
+    else {
+      applyZoom();
+      wrapper.scrollLeft = overlay.views[sourceId]?.left || 0;
+      wrapper.scrollTop = overlay.views[sourceId]?.top || 0;
+    }
+    if (focus?.bbox) {
+      overlay.hoverComp = overlay.components.find(c =>
+        JSON.stringify(c.bbox) === JSON.stringify(focus.bbox)) || null;
+      wrapper.scrollLeft = Math.max(0, focus.bbox[0] * overlay.scale - 80);
+      wrapper.scrollTop = Math.max(0, focus.bbox[1] * overlay.scale - 80);
+    }
+    drawOverlay(overlay.hoverComp);
+    if (focus?.bbox && !overlay.hoverComp) {
+      overlay.ctx.strokeStyle = "#2563eb";
+      overlay.ctx.lineWidth = 4;
+      overlay.ctx.strokeRect(...focus.bbox);
+    }
+    $("overlay-status").textContent = `${source.name || source.id} · ${overlay.components.length} 个标记`;
+  };
+  img.onerror = () => {
+    if (overlay.img !== img || state.jsonPath !== jsonPath) return;
+    log(`> 原图读取失败: ${imgPath}`);
+    $("overlay-status").textContent = "原图读取失败";
+  };
+  img.src = "file:///" + imgPath.replace(/\\/g, "/");
+  state.previewSourceId = source.id;
+  updateSourcePreview(imgPath, source.name || source.id, false);
+  renderSourceList();
+  renderJointControls();
+}
+
+function jumpToLocation(loc) {
+  if (!loc.bbox) log("> 此位置没有可确认的定位框,仅跳转到所属原图");
+  document.querySelector('.tab[data-tab="overlay"]').click();
+  selectOverlaySource(loc.source_id, loc).catch(error => log(`> 跳转失败: ${error.message}`));
+}
+
+function renderJointControls() {
+  const sources = overlay.data?.sources || [];
+  $("overlay-sheets").replaceChildren();
+  $("joint-connections").replaceChildren();
+  $("joint-tps").replaceChildren();
+  $("report-tps").replaceChildren();
+  $("btn-analyze").title = "";
+  updateOverlayPanels();
+  if (!sources.length) return;
+  for (const source of sources) {
+    const button = document.createElement("button");
+    button.className = source.id === overlay.sourceId ? "active" : "ghost";
+    button.textContent = source.name || source.id;
+    button.onclick = () => selectOverlaySource(source.id).catch(error => log(`> 切换原图失败: ${error.message}`));
+    $("overlay-sheets").appendChild(button);
+  }
+  const title = document.createElement("p");
+  title.textContent = "跨图连接：确认依据后选择“确认”或“拒绝”，保存 JSON 后运行 WCCA。断开输入须在 external_inputs 声明真实外部电源及容差。";
+  $("joint-connections").appendChild(title);
+  let pending = false;
+  for (const link of overlay.data.connections || []) {
+    pending ||= link.status === "pending";
+    const row = document.createElement("div");
+    row.className = "joint-row";
+    const text = document.createElement("span");
+    text.textContent = `${link.id} · ${link.kind} · ${link.evidence}`;
+    row.appendChild(text);
+    for (const [side, label] of [["from", "上游"], ["to", "下游"]]) {
+      const end = link[side];
+      const button = document.createElement("button");
+      button.className = "ghost";
+      const sourceName = sources.find(s => s.id === end.source_id)?.name || end.source_id;
+      button.textContent = `${label}: ${sourceName} · ${end.block_id} / ${end.net}${end.ref ? ` / ${end.ref}:${end.pin || ""}` : ""}`;
+      button.onclick = () => jumpToLocation(end);
+      row.appendChild(button);
+    }
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", `连接 ${link.id} 确认状态`);
+    for (const [value, label] of [["pending", "待确认"], ["confirmed", "确认"], ["rejected", "拒绝"]]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      select.appendChild(option);
+    }
+    select.value = link.status;
+    select.onchange = () => {
+      try {
+        const data = JSON.parse($("json-text").value);
+        const connection = data.connections.find(c => c.id === link.id);
+        if (!connection) throw new Error("当前编辑内容中未找到连接");
+        connection.status = select.value;
+        $("json-text").value = JSON.stringify(data, null, 2);
+        invalidateJointResults(data);
+        $("json-status").textContent = "连接状态已修改,请保存";
+      } catch (error) {
+        log(`> 连接核对失败: ${error.message}`);
+        $("json-status").textContent = error.message;
+      }
+    };
+    row.appendChild(select);
+    $("joint-connections").appendChild(row);
+  }
+  const externalInputs = new Set((overlay.data.external_inputs || []).map(entry => entry.block_id));
+  const confirmedInputs = new Set((overlay.data.connections || []).filter(link => link.status === "confirmed").map(link => link.to.block_id));
+  const parentMap = new Map();
+  for (const link of overlay.data.connections || []) {
+    if (link.status === "confirmed") parentMap.set(link.to.block_id, link.from.block_id);
+  }
+  for (const block of overlay.data.blocks || []) {
+    if (parentMap.has(block.id)) continue;
+    const upstream = (overlay.data.blocks || []).find(candidate => candidate.id !== block.id &&
+      candidate.source_id === block.source_id && candidate.output_net === block.input_net);
+    if (upstream) parentMap.set(block.id, upstream.id);
+  }
+  const issueMap = overlay.issues || {};
+  const availability = new Map();
+  const hasIssue = id => Boolean(issueMap[id]);
+  const resolveAvailability = id => {
+    if (availability.has(id)) return availability.get(id);
+    if (externalInputs.has(id) || confirmedInputs.has(id)) {
+      availability.set(id, !hasIssue(id));
+      return availability.get(id);
+    }
+    const upstream = parentMap.get(id);
+    if (!upstream) {
+      availability.set(id, false);
+      return false;
+    }
+    const available = resolveAvailability(upstream) && !hasIssue(id);
+    availability.set(id, available);
+    return available;
+  };
+  for (const block of overlay.data.blocks || []) resolveAvailability(block.id);
+
+  const disconnected = (overlay.data.blocks || []).filter(block => {
+    if (externalInputs.has(block.id)) return false;
+    if (confirmedInputs.has(block.id)) return false;
+    return !parentMap.has(block.id);
+  });
+  const notices = [];
+  for (const block of disconnected) {
+    notices.push(`${block.id}（${block.name || block.id}）输入 ${block.input_net} 缺少供电来源，将列为缺项，不生成该模块及依赖支路的电压；可补齐上游连接，或在 external_inputs 声明有依据的输入电压及容差`);
+  }
+  for (const issue of Object.values(issueMap)) {
+    notices.push(`${issue.block_id} 无法计算：${issue.reason}`);
+  }
+  $("btn-analyze").disabled = pending || !(overlay.data.blocks || []).length;
+  const blockerMessage = pending ? "联合 WCCA 暂不可运行：跨图连接待确认" : "";
+  $("btn-analyze").title = blockerMessage;
+  const noticeMessage = [blockerMessage, ...notices].filter(Boolean).join("；");
+  if (noticeMessage) {
+    const warning = document.createElement("p");
+    warning.textContent = noticeMessage;
+    warning.classList.add("issue-warning");
+    $("joint-connections").appendChild(warning);
+    $("overlay-status").textContent = noticeMessage;
+  } else {
+    $("overlay-status").textContent = "供电连接检查通过，请保存修改并运行 WCCA；器件参数仍由引擎校验";
+  }
+  const unlocated = (overlay.data.blocks || []).flatMap(block =>
+    [...(block.components || []), ...(block.test_points || [])]).filter(item => !item.bbox).length;
+  if (unlocated) {
+    const warning = document.createElement("p");
+    warning.textContent = `${unlocated} 个器件/TP 没有主定位框,不能在原图绘制该位置;请核对 JSON。`;
+    warning.classList.add("issue-warning");
+    $("joint-connections").appendChild(warning);
+  }
+  const flashIssue = blockId => {
+    const block = (overlay.data.blocks || []).find(item => item.id === blockId);
+    if (!block) return;
+    const candidate = (block.test_points || []).find(tp => tp.bbox) || (block.components || []).find(comp => comp.bbox);
+    if (!candidate) return;
+    jumpToLocation({ source_id: candidate.source_id || block.source_id, bbox: candidate.bbox });
+  };
+  for (const block of overlay.data.blocks || []) {
+    for (const tp of block.test_points || []) {
+      const result = overlay.results[`${block.id}:${tp.id}`];
+      const issue = issueMap[block.id];
+      const resolved = Boolean(result) || availability.get(block.id);
+      const locations = [{ source_id: tp.source_id || block.source_id, bbox: tp.bbox }, ...(tp.locations || [])];
+      for (const loc of locations) {
+        const button = document.createElement("button");
+        button.className = "ghost";
+        const sourceName = sources.find(s => s.id === loc.source_id)?.name || loc.source_id;
+        button.textContent = `${block.id} / ${tp.id} · ${sourceName} · ${result
+          ? `${result.eva_min.toFixed(3)}~${result.eva_max.toFixed(3)} V`
+          : issue ? `无法计算：${issue.reason}` : "未分析"}`;
+        button.classList.add(resolved ? "tp-good" : "tp-bad");
+        button.onclick = () => jumpToLocation(loc);
+        $("joint-tps").appendChild(button);
+        const reportButton = button.cloneNode(true);
+        reportButton.onclick = button.onclick;
+        $("report-tps").appendChild(reportButton);
+      }
+    }
+  }
+  for (const blockId of Object.keys(issueMap)) {
+    const issue = issueMap[blockId];
+    const block = (overlay.data.blocks || []).find(item => item.id === blockId);
+    if (!block) continue;
+    const anchor = (block.test_points || []).find(tp => tp.bbox) || (block.components || []).find(comp => comp.bbox);
+    if (!anchor) continue;
+    const button = document.createElement("button");
+    button.className = "ghost issue-link";
+    button.textContent = `${blockId} · ${issue.reason}`;
+    button.onclick = () => jumpToLocation({ source_id: anchor.source_id || block.source_id, bbox: anchor.bbox });
+    button.addEventListener("mouseenter", () => {
+      overlay.flashBlockId = blockId;
+      overlay.blinkOn = true;
+      drawOverlay();
+    });
+    button.addEventListener("mouseleave", () => {
+      if (overlay.flashBlockId === blockId) overlay.flashBlockId = "";
+      drawOverlay();
+    });
+    $("joint-connections").appendChild(button);
+  }
+}
+
+function invalidateJointResults(data) {
+  overlay.data = data;
+  overlay.results = {};
+  overlay.issues = {};
+  $("report").textContent = "联合模型已修改,请保存并重新运行 WCCA。";
+  extractComponents();
+  drawOverlay();
+  renderJointControls();
+}
+
+$("json-text").addEventListener("input", () => {
+  if (!overlay.data?.sources?.length) return;
+  try {
+    invalidateJointResults(JSON.parse($("json-text").value));
+    $("json-status").textContent = "未保存";
+  } catch (error) {
+    overlay.results = {};
+    overlay.issues = {};
+    $("btn-analyze").disabled = true;
+    $("json-status").textContent = `JSON 格式错误: ${error.message}`;
+    drawOverlay();
+  }
+});
+
 function drawOverlay(hoverComp = null) {
-  if (!overlay.img || !overlay.ctx) return;
+  if (!overlay.img?.complete || !overlay.img.naturalWidth || !overlay.ctx) return;
   const ctx = overlay.ctx;
   ctx.clearRect(0, 0, overlay.canvas.width, overlay.canvas.height);
   ctx.drawImage(overlay.img, 0, 0);
@@ -590,25 +1166,29 @@ function drawOverlay(hoverComp = null) {
   for (const comp of overlay.components) {
     const [x, y, w, h] = comp.bbox;
     const isHover = hoverComp === comp;
+    const isIssueBlock = overlay.flashBlockId && comp.blockName === overlay.flashBlockId;
 
     // 知识库状态:绿=已收录/TP,黄=有型号未收录,灰=无型号;红色专属风险项
     let color = comp.part === "TP" ? "#10b981"
       : !comp.part ? "#94a3b8"
       : comp.kbEntry ? "#10b981" : "#f59e0b";
-    const res = overlay.results?.[comp.ref];
+    if (comp.role === "connection") color = comp.connectionStatus === "confirmed"
+      ? "#2563eb" : comp.connectionStatus === "rejected" ? "#94a3b8" : "#d97706";
+    const res = overlay.results?.[comp.resultKey || comp.ref];
     const hasWarn = res?.warnings?.length > 0;
     if (hasWarn) color = "#dc2626"; // 分析有风险项:红框加粗
+    if (isIssueBlock) color = "#dc2626";
 
     // 风险项闪烁:熄灭相位跳过边框和标签(电压徽章常亮保证可读)
-    const blinkOff = hasWarn && !overlay.blinkOn;
+    const blinkOff = (hasWarn || isIssueBlock) && !overlay.blinkOn;
     if (!blinkOff) {
       ctx.strokeStyle = color;
-      ctx.lineWidth = isHover || hasWarn ? 3 : 2;
+      ctx.lineWidth = isHover || hasWarn || isIssueBlock ? 3 : 2;
       ctx.strokeRect(x, y, w, h);
 
       // 标签背景(TP 只显示位号;风险项加 ⚠️)
       const label = (comp.part === "TP" ? comp.ref
-        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn ? " ⚠️" : "");
+        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn || isIssueBlock ? " ⚠️" : "");
       ctx.font = "12px sans-serif";
       const metrics = ctx.measureText(label);
       ctx.fillStyle = color;
@@ -667,7 +1247,11 @@ function drawHoverDetails(comp) {
 
   // ② 信息卡(贴框下沿,越界则翻到上方/左移;有电压徽章时再下移避让)
   const lines = [];
-  const res = overlay.results?.[comp.ref];
+  if (comp.connectionTarget) {
+    lines.push(`连接 ${comp.connectionStatus}: ${comp.connectionEvidence}`);
+    lines.push(`点击跳转 ${comp.connectionTarget.source_id} / ${comp.connectionTarget.net}`);
+  }
+  const res = overlay.results?.[comp.resultKey || comp.ref];
   if (res) {
     lines.push(`标称 ${res.nominal.toFixed(3)}V | EVA ${res.eva_min.toFixed(3)}~${res.eva_max.toFixed(3)}V`);
     lines.push(`RSS ${res.rss_min.toFixed(3)}~${res.rss_max.toFixed(3)}V`);
@@ -751,7 +1335,7 @@ async function renderLibrary() {
           <div class="lib-fp">${c.fp}</div>
           <button class="lib-delete" type="button" title="永久删除此档案" aria-label="永久删除档案 ${c.fp}">删除</button>
         </div>
-        <div>${c.compCount} 器件 · ${c.tpCount} TP</div>
+        <div>${c.sourceCount ? `${c.sourceCount} 张联合 · ` : ""}${c.compCount} 器件 · ${c.tpCount} TP</div>
         <div class="lib-badges">
           <span class="lib-badge where-${c.where}">${c.where === "library" ? "📚 图纸柜" : "🔧 工作台"}</span>
           ${c.riskCount ? `<span class="lib-badge risk">⚠️ ${c.riskCount} 风险</span>`
@@ -779,7 +1363,19 @@ function clearDeletedArchive(result) {
     for (const id of ["btn-extract", "btn-run-full", "btn-copilot"]) $(id).disabled = true;
   }
   if (normalize(state.jsonPath) !== normalize(result.jsonPath)) return;
+  state.pdfSelection = null;
+  updateSourcePreview(null, "", false);
+  state.previewSources = [];
+  state.previewTask = null;
+  state.previewSourceId = null;
+  state.imagePaths = [];
+  renderSourceList();
+  resetAnalysisView();
+}
+
+function resetAnalysisView() {
   state.jsonPath = null;
+  state.savedJson = "";
   $("json-path").textContent = "";
   $("json-text").value = "";
   $("json-status").textContent = "";
@@ -792,12 +1388,20 @@ function clearDeletedArchive(result) {
     overlay.img.onerror = null;
   }
   Object.assign(overlay, {
-    img: null, imgPath: null, data: null, results: {}, components: [],
-    hoverComp: null, scale: 1, blinkOn: true,
+    img: null, imgPath: null, data: null, results: {}, issues: {}, components: [],
+    hoverComp: null, flashBlockId: "", scale: 1, blinkOn: true,
+    sourceId: "", views: {}, jsonPath: null,
+    fit: true,
   });
+  $("overlay-sheets").replaceChildren();
+  $("joint-connections").replaceChildren();
+  $("joint-tps").replaceChildren();
+  $("report-tps").replaceChildren();
+  state.activeTask = null;
   overlay.canvas.width = 300;
   overlay.canvas.height = 150;
   applyZoom();
+  updateOverlayPanels();
   $("overlay-status").textContent = "等待分析流程加载图纸...";
 }
 
@@ -828,7 +1432,10 @@ async function fillThumb(el, c) {
     // 通过档案 JSON 路径推导原图,复用 readFileBase64
     const jsonPath = await window.wcca.openArchive(c.fp, c.where);
     if (!jsonPath) return;
-    const imgPath = jsonPath.replace(/[\\/]extraction\.json$/, "\\original.png");
+    const ext = JSON.parse(await window.wcca.readFile(jsonPath));
+    const dir = jsonPath.replace(/[\\/][^\\/]+$/, "");
+    const imgPath = ext.sources?.length
+      ? sourceImagePath(dir, ext.sources[0]) : dir + "\\original.png";
     const b64 = await window.wcca.readFileBase64(imgPath);
     const img = document.createElement("img");
     img.className = "lib-thumb";
@@ -840,7 +1447,7 @@ async function fillThumb(el, c) {
 async function openArchiveCard(c) {
   const p = await window.wcca.openArchive(c.fp, c.where);
   if (!p) { log(`> 档案 ${c.fp} 打不开`); return; }
-  await loadJson(p); // loadJson 自动同步叠加视图
+  if (!(await loadJson(p))) return;
   document.querySelector('.tab[data-tab="overlay"]').click();
   log(`> 已从${c.where === "library" ? "图纸柜" : "工作台"}载入: ${c.fp}`);
 }
@@ -887,24 +1494,55 @@ document.querySelector('.tab[data-tab="library"]').addEventListener("click", ren
 
 // ---------- PDF 整本导入(页级指纹 + 分拣) ----------
 const pdfState = { docFp: null, path: null, doc: null, pages: [] };
-// pages[i] = { no, selected, analyzed, pageFp, hiSaved }
+// pages[i] = { no, selected, analyzed, pageFp, hiSaved, imagePath }
 
 $("btn-pick-pdf").onclick = () => withBusy($("btn-pick-pdf"), async () => {
   const p = await window.wcca.pickFile([
     { name: "原理图 PDF", extensions: ["pdf"] }]);
   if (!p) return;
+  if (state.jsonPath && $("json-text").value !== state.savedJson &&
+      !(await window.wcca.confirmDiscard())) return;
+  resetAnalysisView();
+  const sequence = ++state.sourceSequence;
+  state.imagePaths = [];
+  state.activeTask = null;
+  state.awaitingSubmit = true;
+  state.previewSources = [];
+  state.previewTask = null;
+  state.previewSourceId = null;
+  state.pdfSelection = null;
+  renderSourceList();
+  const previousDoc = pdfState.doc;
+  Object.assign(pdfState, { docFp: null, path: p, doc: null, pages: [] });
+  $("pdf-modal").style.display = "none";
+  $("btn-pdf-pages").classList.add("hidden");
+  $("pdf-progress").textContent = "";
+  $("pdf-render-status").textContent = "正在读取 PDF…";
+  updateSourcePreview(null, p, false);
   log(`> 导入 PDF: ${p}`);
-  const info = await window.wcca.pdfOpen(p);
-  pdfState.docFp = info.docFp;
-  pdfState.path = p;
-  pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
-  const data = Uint8Array.from(atob(info.base64), (c) => c.charCodeAt(0));
-  pdfState.doc = await pdfjsLib.getDocument({ data }).promise;
-  const n = pdfState.doc.numPages;
-  pdfState.pages = Array.from({ length: n }, (_, i) =>
-    ({ no: i + 1, selected: true, analyzed: false, pageFp: null, hiSaved: false }));
-  log(`> PDF 共 ${n} 页(指纹 ${info.docFp}),正在渲染预览...`);
-  openPdfModal();
+  try {
+    if (previousDoc) await previousDoc.destroy();
+    const info = await window.wcca.pdfOpen(p);
+    if (sequence !== state.sourceSequence) return;
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
+    const data = Uint8Array.from(atob(info.base64), (c) => c.charCodeAt(0));
+    const doc = await pdfjsLib.getDocument({ data }).promise;
+    if (sequence !== state.sourceSequence) {
+      await doc.destroy();
+      return;
+    }
+    pdfState.docFp = info.docFp;
+    pdfState.doc = doc;
+    const n = doc.numPages;
+    pdfState.pages = Array.from({ length: n }, (_, i) =>
+      ({ no: i + 1, selected: true, analyzed: false, pageFp: null, hiSaved: false, imagePath: null, error: null }));
+    log(`> PDF 共 ${n} 页(指纹 ${info.docFp}),正在渲染预览...`);
+    $("btn-pdf-pages").classList.remove("hidden");
+    openPdfModal();
+  } catch (error) {
+    if (sequence === state.sourceSequence) $("pdf-render-status").textContent = `PDF 导入失败: ${error.message}`;
+    throw error;
+  }
 });
 
 function openPdfModal() {
@@ -916,6 +1554,9 @@ function openPdfModal() {
   for (const pg of pdfState.pages) {
     const card = document.createElement("div");
     card.id = `pdf-card-${pg.no}`;
+    card.setAttribute("role", "checkbox");
+    card.tabIndex = 0;
+    card.setAttribute("aria-label", `第 ${pg.no} 页`);
     card.style.cssText = "border:2px solid #cbd5e1;border-radius:8px;padding:6px;cursor:pointer;background:#fff";
     card.innerHTML = `
       <canvas style="width:100%;background:#f8fafc"></canvas>
@@ -924,22 +1565,52 @@ function openPdfModal() {
       </div>`;
     card.onclick = () => {
       pg.selected = !pg.selected;
-      card.style.borderColor = pg.selected ? "#2563eb" : "#e2e8f0";
-      card.style.opacity = pg.selected ? "1" : "0.45";
+      updatePdfSelection();
+    };
+    card.onkeydown = event => {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        card.click();
+      }
     };
     grid.appendChild(card);
   }
+  updatePdfSelection();
   renderAllPages(); // 后台逐页:缩略图 + 高清落盘 + 查已分析
+}
+
+function updatePdfSelection() {
+  const selected = pdfState.pages.filter(page => page.selected);
+  for (const pg of pdfState.pages) {
+    const card = $(`pdf-card-${pg.no}`);
+    if (!card) continue;
+    card.style.borderColor = pg.selected ? "#2563eb" : "#e2e8f0";
+    card.style.opacity = pg.selected ? "1" : "0.45";
+    card.setAttribute("aria-checked", String(pg.selected));
+  }
+  const failed = selected.some(page => page.error);
+  const waiting = selected.some(page => !page.hiSaved);
+  $("pdf-selection").textContent = `已选 ${selected.length} 页${failed ? " · 含渲染失败页，请取消该页或重新导入"
+    : waiting ? " · 等待所选页渲染完成" : ""}`;
+  $("pdf-confirm").textContent = `确定选择（${selected.length} 页）`;
+  $("pdf-confirm").disabled = !selected.length || waiting || failed;
 }
 
 // 逐页串行渲染:先缩略图显示,再高清 PNG 落盘算指纹,已分析的亮徽标
 async function renderAllPages() {
+  const sequence = state.sourceSequence;
+  const { doc, docFp, path, pages } = pdfState;
   let done = 0;
-  for (const pg of pdfState.pages) {
+  for (const pg of pages) {
+    if (sequence !== state.sourceSequence) return;
     const card = $(`pdf-card-${pg.no}`);
     if (!card) return; // 模态已关
+    let page = null;
+    let hi = null;
+    $("pdf-render-status").textContent = `正在渲染 PDF 第 ${pg.no}/${pages.length} 页（切到后台仍会继续）`;
     try {
-      const page = await pdfState.doc.getPage(pg.no);
+      page = await doc.getPage(pg.no);
+      if (sequence !== state.sourceSequence) return;
       // ① 缩略图
       const vp0 = page.getViewport({ scale: 1.0 });
       const thumbScale = 160 / vp0.height;
@@ -948,56 +1619,133 @@ async function renderAllPages() {
       const vpT = page.getViewport({ scale: thumbScale });
       canvas.width = vpT.width; canvas.height = vpT.height;
       await page.render({ canvasContext: ctx, viewport: vpT }).promise;
+      if (sequence !== state.sourceSequence) return;
+      pg.thumbnail = canvas.toDataURL("image/png");
       // ② 高清落盘(分析用,2x)
-      const hi = document.createElement("canvas");
+      hi = document.createElement("canvas");
       const vpH = page.getViewport({ scale: 2.0 });
       hi.width = vpH.width; hi.height = vpH.height;
       await page.render({ canvasContext: hi.getContext("2d"), viewport: vpH }).promise;
+      if (sequence !== state.sourceSequence) return;
       const b64 = hi.toDataURL("image/png").split(",")[1];
       const r = await window.wcca.pdfSavePage(
-        pdfState.docFp, pg.no, b64, pdfState.path);
+        docFp, pg.no, b64, path);
+      if (sequence !== state.sourceSequence) return;
       pg.pageFp = r.pageFp; pg.analyzed = r.analyzed; pg.hiSaved = true;
+      pg.imagePath = r.imagePath;
       const badge = card.querySelector(".pdf-badge");
       if (r.analyzed) {
-        badge.textContent = "✓ 已分析"; badge.style.color = "#059669";
-        pg.selected = false;
-        card.style.borderColor = "#e2e8f0"; card.style.opacity = "0.45";
+        badge.textContent = "✓ 已有单页结果"; badge.style.color = "#059669";
+        badge.title = "可继续选中参与本次联合分析；单页结果不会替代跨页连接识别";
       } else {
         badge.textContent = "待分析"; badge.style.color = "#d97706";
       }
-      pg.selected = !r.analyzed;
-      card.style.borderColor = pg.selected ? "#2563eb" : "#e2e8f0";
-      card.style.opacity = pg.selected ? "1" : "0.45";
     } catch (e) {
+      if (sequence !== state.sourceSequence) return;
+      pg.error = e.message;
       const badge = card.querySelector(".pdf-badge");
-      if (badge) { badge.textContent = "渲染失败"; badge.style.color = "#dc2626"; }
+      if (badge) {
+        badge.textContent = "渲染失败";
+        badge.style.color = "#dc2626";
+        badge.title = e.message;
+      }
+      log(`> PDF 第 ${pg.no} 页渲染失败: ${e.message}`);
+    } finally {
+      if (hi) { hi.width = 0; hi.height = 0; }
+      if (page) page.cleanup();
     }
-    $("pdf-progress").textContent = `渲染 ${++done}/${pdfState.pages.length}`;
+    $("pdf-progress").textContent = `渲染 ${++done}/${pages.length}`;
+    $("pdf-render-status").textContent = `PDF 渲染 ${done}/${pages.length}`;
+    updatePdfSelection();
   }
-  log(`> PDF 预览完成:${pdfState.pages.filter(p => p.analyzed).length} 页已分析过(自动不勾选)`);
+  const failed = pages.filter(page => page.error).length;
+  $("pdf-render-status").textContent = failed
+    ? `PDF 渲染完成，${failed} 页失败；请取消失败页或重新导入。` : `PDF 渲染完成（${pages.length} 页）`;
+  log(`> PDF 预览完成:${pages.filter(p => p.analyzed).length} 页已有单页结果,仍可选入联合分析`);
 }
 
-$("pdf-select-all").onclick = () => pdfState.pages.forEach((p, i) => {
-  p.selected = true;
-  const c = $(`pdf-card-${p.no}`);
-  if (c) { c.style.borderColor = "#2563eb"; c.style.opacity = "1"; }
-});
-$("pdf-select-none").onclick = () => pdfState.pages.forEach((p) => {
-  p.selected = false;
-  const c = $(`pdf-card-${p.no}`);
-  if (c) { c.style.borderColor = "#e2e8f0"; c.style.opacity = "0.45"; }
-});
-$("pdf-close").onclick = () => { $("pdf-modal").style.display = "none"; };
+$("pdf-select-all").onclick = () => {
+  pdfState.pages.forEach(page => { page.selected = true; });
+  updatePdfSelection();
+};
+$("pdf-select-none").onclick = () => {
+  pdfState.pages.forEach(page => { page.selected = false; });
+  updatePdfSelection();
+};
+$("pdf-close").onclick = () => {
+  if (state.pdfSelection?.docFp === pdfState.docFp) {
+    const confirmed = new Set(state.pdfSelection.pageNos);
+    pdfState.pages.forEach(page => { page.selected = confirmed.has(page.no); });
+    updatePdfSelection();
+  }
+  $("pdf-modal").style.display = "none";
+};
+$("btn-pdf-pages").onclick = () => {
+  $("pdf-modal").style.display = "flex";
+  updatePdfSelection();
+};
 
-$("pdf-send").onclick = () => withBusy($("pdf-send"), async () => {
+$("pdf-confirm").onclick = () => withBusy($("pdf-confirm"), async () => {
+  const sequence = state.sourceSequence;
+  const { docFp, path, pages } = pdfState;
   // 等未完成的页渲完
-  const wait = pdfState.pages.filter(p => p.selected && !p.hiSaved);
+  const wait = pages.filter(p => p.selected && !p.hiSaved);
   if (wait.length) { $("pdf-progress").textContent = "等待渲染完成..."; return; }
-  const nos = pdfState.pages.filter(p => p.selected).map(p => p.no);
+  const selected = pages.filter(p => p.selected);
+  const nos = selected.map(p => p.no);
   if (!nos.length) { $("pdf-progress").textContent = "未选中任何页"; return; }
-  const r = await window.wcca.pdfSendPages(pdfState.docFp, nos);
-  handleStatus(r.status);
-  log(`> 已送 ${r.sent.length} 页进 inbox${r.skipped.length ? `,${r.skipped.length} 页已分析直接调档` : ""}`);
-  log("> 已连接,正在逐页处理;主界面保持可见,结果陆续出现在图纸柜");
+  const sameSelection = state.pdfSelection?.docFp === docFp &&
+    JSON.stringify(state.pdfSelection.pageNos) === JSON.stringify(nos);
+  if (sameSelection) {
+    $("pdf-modal").style.display = "none";
+    return;
+  }
+  if (state.jsonPath && $("json-text").value !== state.savedJson &&
+      !(await window.wcca.confirmDiscard())) return;
+  if (sequence !== state.sourceSequence) return;
+  const preferredPage = state.previewSources.find(source => source.id === state.previewSourceId)?.pdf?.page_no;
+  resetAnalysisView();
+  state.pdfSelection = { docFp, path, pageNos: nos };
+  state.awaitingSubmit = true;
+  state.previewTask = null;
+  state.previewSources = selected.map(page => ({
+    id: `${docFp}:${page.no}`, imagePath: page.imagePath,
+    name: `${path.split(/[\\/]/).pop()} · 第 ${page.no} 页`,
+    pdf: { doc_fp: docFp, name: path.split(/[\\/]/).pop(), page_no: page.no },
+  }));
+  const preview = state.previewSources.find(source => source.pdf.page_no === preferredPage) || state.previewSources[0];
+  state.previewSourceId = preview.id;
+  updateSourcePreview(preview.imagePath, preview.name, false);
+  renderSourceList();
+  log(`> 已确认 PDF ${nos.length} 页，尚未提交；请在主界面点击“交给 Copilot”`);
   $("pdf-modal").style.display = "none";
 });
+
+async function submitSelectedPdf(sequence) {
+  const selection = state.pdfSelection;
+  if (!selection) throw new Error("请先确认 PDF 选页");
+  const r = await window.wcca.pdfSendPages(selection.docFp, selection.pageNos);
+  if (sequence !== state.sourceSequence || selection !== state.pdfSelection) return;
+  const preferredPage = state.previewSources.find(source => source.id === state.previewSourceId)?.pdf?.page_no;
+  state.activeTask = r.fingerprint;
+  state.awaitingSubmit = false;
+  state.previewTask = r.fingerprint;
+  state.previewSources = r.mode === "joint" ? r.sources.map(source =>
+    ({ ...source, imagePath: sourceImagePath(r.archiveDir, source) })) : [{
+      id: "S" + r.fingerprint, imagePath: r.imagePath, name: r.name,
+      pdf: { doc_fp: selection.docFp, page_no: r.pageNo },
+    }];
+  const preview = state.previewSources.find(source => source.pdf.page_no === preferredPage) || state.previewSources[0];
+  state.previewSourceId = preview.id;
+  updateSourcePreview(preview.imagePath, preview.name, false);
+  renderSourceList();
+  handleStatus(r.status);
+  log(`> PDF ${r.mode === "joint" ? `联合任务（${selection.pageNos.length} 页）` : `第 ${r.pageNo} 页`}: ${
+    r.alreadyDone ? "已有档案，正在加载" : r.alreadyQueued ? "已在队列中" : "已提交"}`);
+  if (r.mode === "joint") log("> 所选页将共同识别跨页供电连接，核对并保存后运行联合 WCCA");
+  const jsonPath = r.existingJson || (r.archiveDir ? r.archiveDir + "\\extraction.json" : null);
+  if (jsonPath && (r.alreadyDone || await window.wcca.fileExists(jsonPath)) &&
+      sequence === state.sourceSequence && selection === state.pdfSelection) {
+    await loadJson(jsonPath);
+  }
+}

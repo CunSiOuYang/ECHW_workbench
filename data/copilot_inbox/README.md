@@ -22,12 +22,15 @@
 ## 流程
 
 1. Electron 应用把待识别原理图以 `<fp>.png` 复制到本目录,并生成 `<fp>.request.json`
-2. Copilot 会话里的后台监听器(闹钟)发现新请求后退出,系统通知唤醒 Copilot
+2. Electron 托管的非交互 PS1 子进程发现新请求后退出,软件通过 `code chat` 交给 Copilot
 3. Copilot 读取图片,按下面的 schema 输出提取结果到
    `copilot_outbox/<fp>/extraction.json`(**先创建目录**),删除已处理的
-   inbox 文件(`<fp>.png` 和 `<fp>.request.json`),然后**重新挂监听器并刷新心跳**
+  inbox 文件(`<fp>.png` 和 `<fp>.request.json`),然后由软件自动重新挂监听器
 4. Electron 监听 outbox,`<fp>/extraction.json` 出现即自动加载,
    用户核对后点"运行 WCCA 分析"
+
+PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的 Copilot 按钮明确提交,
+单页产生一项单图请求,多页产生一项联合请求;积压按请求计数,不按页数计数。
 
 ## 启动握手与任务状态
 
@@ -35,12 +38,17 @@
   `.connection.json`。旧的 `ready`、心跳、已运行的监听器均不能解锁本次启动。
   请求同时包含 `state: open`、`owner_pid` 和 `owner_started_at`。
   PID 与进程创建时间必须同时匹配,不能把 PID 被复用后的其他进程当成软件。
-- Copilot 会话必须运行软件附带的 `app/scripts/listen-copilot.ps1`。
+- 默认由 Electron 启动并回收软件附带的 `app/scripts/listen-copilot.ps1`,
+  不创建 VS Code 后台终端。`.connection.json` 的 `execution_mode: app-owned`
+  标明该模式,并记录实际 `installation_root`/`data_root`。
+  `--external-listener` 仅保留给兼容诊断和旧协议测试,不作为交付默认入口。
   脚本发现未经 Copilot 确认的新启动时,只写 `stage: awaiting_copilot` 的
   接收回执,输出 `STARTUP: <.connection.json 路径>` 并退出唤醒 Copilot。
   **这个自动回执绝不代表就绪。**
-- Copilot 必须实际读取本次请求、核对安装/数据路径并验证嵌入式引擎可运行
-  (`python/python.exe engine/main.py --help`),检查通过后由 Copilot 写入
+- 正常启动由 Copilot 同步调用 `app/scripts/wcca-session.ps1 -Mode Prepare`,
+  入口核对本次请求、安装/数据路径、进程身份并实际验证嵌入式引擎可运行。
+  返回 `CONFIRM_REQUIRED` 后,由 Copilot 显式调用
+  `-Mode Confirm -SessionId <本次编号> -CopilotConfirmed`,入口再次验证身份后写入
   `.copilot-confirmation.json`:
   ```json
   {
@@ -51,29 +59,39 @@
   }
   ```
   该确认不得由监听脚本自动生成,也不得复用上次编号或时间。
-- Copilot 随后重新挂监听脚本。脚本只有核对本次确认后才写 `ready` 和
+- 软件检测到显式确认后自动重新挂监听脚本。脚本只有核对本次确认后才写 `ready` 和
   `stage: ready` 的最终回执,并将确认时间关联进 `copilot_confirmed_at`。
   Electron 同时核对本次 Copilot 确认、最终回执、监听器身份与心跳,才进入
   主界面。只有确认记录但未重新挂载监听器也不能解锁。
-  心跳仍使用 ISO 时间戳,有效期 10 分钟;处理长批次时每页结束刷新一次。
-- 启动 5 秒仍无应答时,Electron 通过 VS Code 官方 `code chat --mode agent`
-  命令请求激活用户级 skill。该命令不会绕过登录、企业策略或工具审批;
-  打开 VS Code/修改信任设置本身不等于连接成功。失败原因显示在日志页。
-  已有监听器输出 `STARTUP` 时不再重复启动另一段 Copilot 对话。
+  应用托管监听的心跳有效期为 15 秒,同时记录监听 PID 和创建时间。
+  图纸交接后监听进程已退出,`listener_alive: false`,不伪造心跳;
+  由绑定本次会话和应用身份的 `task_lease` 保持处理状态,默认有效期 10 分钟,
+  最多接受 15 分钟的有界租期。过期明确离线,不能用旧 ready 掩盖失败。
+  外部兼容监听模式仍使用原 10 分钟心跳,不得与托管模式混用。
+- 独立打开软件时,托管监听器输出 `STARTUP` 后由 Electron 通过
+  `code chat --mode agent --reuse-window -` 请求 Copilot 确认。
+  已有 VS Code 和登录 Copilot、企业策略一致为交付前提。命令不绕过工具审批;
+  发出请求本身不代表连接成功。失败明确记录,不会无限重复唤起。
+  从现有 Copilot 对话启动时必须传入 `--copilot-managed`,由当前对话完成握手,
+  不再触发上述 5 秒自动激活。该参数不代替启动确认、监听器回执或心跳检查。
 - **连接状态与任务状态独立**:任务提交后,连接仍是 `connected`,任务变成
   `queued/processing`,主界面保持可见,顶部显示“已连接 · 处理中”。
   只有未握手/连接中断/连接检查失败才隐藏主界面,连 API 配置和 PDF 模态
   也一并隐藏并禁止键盘交互。
-- 完成批次后重新运行监听脚本,由脚本写 `ready` 并完成应答。禁止在重新挂
-  监听器之前手动写 `ready`。同一次软件运行中的后续分析任务无需重复启动
+- 完成批次并删除仍有效的请求后,软件自动重新运行监听脚本,由脚本写 `ready`
+  并完成应答。Copilot 不再另挂后台监听,也不手动写 `ready`。
+  同一次软件运行中的后续分析任务无需重复启动
   确认;每次重开软件则必须由 Copilot 再处理一次启动请求。
   多个软件实例或监听器不得同时操作此协议目录。
 
 ## 关闭软件与监听器生命周期
 
 - 正常关闭最后一个窗口或退出应用时,Electron 在退出前将本次请求标记为
-  `state: closed`,写入 `closed_at`,标记 `stopped` 并清除心跳。
-- 监听器每轮检查本次会话和所属进程,下一轮检查即退出(默认间隔 2 秒)并释放锁。
+  `state: closed`,写入 `closed_at` 和 `cancelled_requests`,自动取消全部未完成请求,
+  标记 `stopped` 并清除心跳。取消仅删除本 inbox 中指纹命名的 request 和单图副本,
+  不删除 outbox/library 档案、联合 sources 原图、源 PDF/图片或 PDF 页缓存。
+- Electron 正常退出时只终止并等待自己创建的监听子进程,目标 3 秒内回收。
+  监听器也会每轮检查本次会话和所属进程,下一轮检查退出(默认间隔 2 秒)并释放锁。
   软件异常退出、未能写关闭标记时,也会通过 PID 与创建时间发现所属进程已消失。
 - 监听器输出 `STOPPED:` 代表正常停止,不代表新任务。`STARTUP:`、`TRIGGER:`
   和 `STOPPED:` 同时带有 `SESSION:` 编号;延迟通知必须核对这个编号。
@@ -81,22 +99,126 @@
 - Copilot 在写启动确认、处理下一项请求、重新挂监听器之前,都必须重新核对
   当前会话仍为 `open` 且所属进程身份一致。自动启动消息到达时若软件已关闭,
   直接结束,不能把它当成用户要求重新启动。
-- 关闭软件不会删除档案或未处理请求。不强杀已经开始的分析;当前项可保存结果,
-  剩余请求保留,不继续领取新项或重挂。下次启动并确认后再处理积压。
+- 已保存档案保留,但未完成请求不再跨次启动恢复。异常退出或取消失败的遗留请求,
+  下次启动在新会话建立前再次清理并显示取消数量;IO 错误必须明确报出,不能假称取消成功。
+  已经开始的 Python 计算不强杀,已写出的产物保留;Copilot 在处理下一页或写提取结果前
+  应核对软件生命周期及原请求仍存在。已关闭/取消则停止,不继续写新提取结果或重新入队。
 
 ## 监听器激活口令
 
-用户在 Copilot 聊天中说「**开始监听**」时,Copilot 应:
-1. 确认本次软件进程仍存活,完成 Copilot 启动确认;此后才能处理待办请求,
-   包括监听器启动之前已经存在的请求。
-2. 通过后台 PowerShell 运行 `app/scripts/listen-copilot.ps1 -Inbox <本目录>`。
-   脚本负责锁、握手、心跳和任务状态;启动确认输出 `STARTUP:`,图纸任务输出
-   `TRIGGER:`,两者均退出唤醒 Copilot,不能混为图纸提取请求。
-   处理期间不能把 `extracting` 当成连接断开。软件已关闭时只会输出 `STOPPED`,
-   不得重新挂载或继续刷新心跳。
-3. 默认轮询间隔 2 秒,总超时 8 小时;超时会明确标记离线,不得残留假就绪。
+用户在 Copilot 聊天中说「**开始监听**」或「**开启WCCA**」时,按精简 Skill
+同步调用会话入口,正常只需 Prepare 和显式 Confirm 两次调用。
+自动交接消息必须使用 Inspect 并携带原 session_id;旧会话只返回 STOPPED,
+不得通过 Prepare 意外重开软件。图纸处理时才读取本协议的完整 Schema。
+监听器默认轮询间隔 2 秒、总超时 8 小时;异常退出由宿主立即清除心跳并记录错误,
+不会无限重启。需要时由用户显式 Confirm 同次会话重连。
 
 ## 输出 schema(与 engine/src/models.py 的 Extraction 一致)
+
+### 联合图片请求 (schema_version: 2)
+
+`type: "joint"` 的 request 是**一套电路的一项任务**,不是多项单图任务。
+先核对生命周期,然后读取请求列出的**全部** `sources[].image` 原图。
+它们是软件已经保存的本地档案副本,不要删除这些原图。
+输出仍是 `copilot_outbox/<任务指纹>/extraction.json`,完成后只删除对应
+`<任务指纹>.request.json`,再按原有流程重挂监听。禁止为此任务生成逐图独立结果。
+
+联合档案包含 `task.json` 和 `sources/` 原图目录,归档/删除以整套档案为单位。
+任务指纹根据去重后的整套图片内容生成,不受选择顺序影响;不复用单图分析结果
+冒充联合结果。`sources` **原样复制 task.json 的 sources**,不复制 request 中额外的
+`image` 绝对路径,不要更改 id/file/name/fingerprint/width/height。
+
+从 PDF 选中两页及以上时也产生一项 `type: "joint"` 请求,不能拆回逐页分析。
+此时每个 source 还含有 `pdf: {"doc_fp": "<文档指纹>", "name": "<PDF 文件名>",
+"page_no": <原始页码>}`;同样原样保留。用原始页码理解跨页引用,不要按选中顺序
+重新编号。即使某页曾有独立分析档案,也必须读取并参与本次联合识别。
+PDF 页身份包含文档指纹与页码,相同像素的不同页仍分别保留;整套 PDF 选页任务
+仅在同一文档、同一组原始页及相同页图内容下复用,不会命中不含 PDF 页来源的图片任务。
+仅选一页时仍按兼容单图协议处理。
+
+联合提取 schema:
+
+```json
+{
+  "schema_version": 2,
+  "source_image": "<任务指纹>",
+  "vin_nom": null,
+  "vin_tol": 0.10,
+  "sources": [
+    {"id": "S1", "file": "sources\\a.png", "name": "a.png", "fingerprint": "<实际完整 SHA256>", "width": 120, "height": 100},
+    {"id": "S2", "file": "sources\\b.png", "name": "b.png", "fingerprint": "<实际完整 SHA256>", "width": 200, "height": 150}
+  ],
+  "external_inputs": [
+    {"block_id": "B1", "nominal": 12, "tolerance": 0.10}
+  ],
+  "connections": [
+    {
+      "id": "C1",
+      "kind": "connector",
+      "status": "pending",
+      "evidence": "实际图上可见的连接器配对、引脚对应或跨页引用依据",
+      "from": {
+        "block_id": "B1", "source_id": "S1", "net": "+5V",
+        "ref": "J1", "pin": "1", "bbox": null
+      },
+      "to": {
+        "block_id": "B2", "source_id": "S2", "net": "VIN",
+        "ref": "J2", "pin": "3", "bbox": null
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "id": "B1", "source_id": "S1", "name": "上游电源",
+      "topology": "ldo_fixed", "input_net": "+12V", "output_net": "+5V",
+      "components": [
+        {
+          "ref": "U1", "part": "MIC5209-5.0", "role": "regulator",
+          "source_id": "S1", "bbox": null, "locations": []
+        }
+      ],
+      "test_points": []
+    },
+    {
+      "id": "B2", "source_id": "S2", "name": "下游反相电源",
+      "topology": "charge_pump_inverter", "input_net": "VIN", "output_net": "-5V",
+      "components": [
+        {"ref": "U2", "part": "ADM660", "role": "regulator", "bbox": null}
+      ],
+      "test_points": [{"id": "TP1", "net": "-5V", "source_id": "S2", "bbox": null}]
+    }
+  ]
+}
+```
+
+上面的值仅说明格式,不是可以照抄的图纸内容。实际所有 bbox 按所属原图定位。
+
+- 模块 id 在整套中唯一;每个模块带 `source_id`。器件/TP 默认归属模块所在图,
+  可用自身 `source_id` 指向其他图(例如上游输出 TP 在另一张图上)。
+- 同一物理器件只能建模一次。它在其他图中的重复符号写入
+  `locations: [{"source_id": "...", "bbox": [x,y,w,h]}]`,不重复添加模块或器件。
+  不同物理器件不能因同位号而合并;有歧义时说明并等待核对。
+- `connections` 描述从某模块**输出**到另一模块**输入**的供电边:
+  `from.net` 必须等于上游 `output_net`, `to.net` 必须等于下游 `input_net`。
+  endpoints 的 `source_id`/bbox/ref/pin 用于原图跳转和核对连接依据。
+- kind 为 `net_name` / `connector` / `cross_reference`。
+  连接器连接两端必须含可见 ref 与 pin;跨页引用写明实际引用标识及匹配依据。
+  不要把连接器或页引用新增为不支持的稳压拓扑。
+- **所有提取的跨图连接初始写 pending**,由用户在叠加页确认或拒绝。
+  不能只因跨图网络同名就静默合并;需要明确候选边和图中证据。
+  同一图内唯一同名输出/输入可级联;多个生产者、未确认连接及环路仍被引擎拒绝。
+  输入断开或范围缺失时,引擎在报告中列出缺项并阻断该模块及依赖下游的数值,
+  独立且信息充分的支路继续计算,不会用默认电压或零电压冒充结果。
+- 缺项须区分提取遗漏、所提供资料未包含、器件库参数缺失和引擎拓扑不支持。
+  只有实际核查全部 sources 后才能声明所有提交图纸均未找到;不能仅凭 JSON 缺字段推断。
+  用 analysis_note 记录核查范围、未建模部分和假设,分析报告会保留此说明。
+- `external_inputs` 声明没有上游模块的真实外部电源,包含入口 block_id、
+  标称 nominal 和 tolerance。容差不是图上可见时必须明确告知为待核对假设,
+  不得用全局 vin_nom 为未知的跨图输入兜底。
+- 无 TP 的上游稳压模块仍要提取,引擎会计算其输出供下游使用,但不伪造 TP。
+- 用户修改 JSON 后保留修改;连接确认与模型更改后必须重新运行 Python 引擎。
+
+### 单图请求 (兼容原 schema)
 
 ```json
 {
@@ -125,11 +247,13 @@
 - 电阻 `value` 单位:欧姆(4.99K → 4990)
 - 上述 `bbox` 数字仅为格式示例,实际提取必须按当前原图定位。
 - 每个已识别器件和测试点必须提供 `bbox: [x, y, width, height]`,单位为原图像素,
-  坐标基于档案中的 `original.png` 实际尺寸,不是预览图或缩放后的尺寸。
+  单图坐标基于档案中的 `original.png` 实际尺寸;联合图坐标基于
+  `source_id` 对应的 `sources[].file` 原图实际尺寸,不是预览图或缩放后的尺寸。
   叠加视图只绘制有 `bbox` 的条目;提交前检查坐标非负、宽高为正且边界不超出原图。
   无法定位时填 `null` 并明确告知用户,禁止猜测坐标或静默省略全部边界框。
 - `topology`:可调 buck = `buck_adj`;固定 LDO = `ldo_fixed`;
   电荷泵反相(ADM660 类)= `charge_pump_inverter`
 - 级联顺序:模块 A 的 output_net 是模块 B 的 input_net 时,A 排前面
 - **只提取图中明确可见的内容,禁止推测**;看不清的 value 填 null
-- 处理完成后,把本目录下对应的图片和 request.json 删除
+- 单图处理完成后删除本目录下对应的图片和 request.json。
+  联合任务只删除其 request.json,保留档案内的 task.json 和所有 sources 原图。
