@@ -100,7 +100,7 @@ module.exports = async function verifyPdfJoint(win, root) {
     await evaluate('document.getElementById("pdf-confirm").onclick()');
     assert.equal(requests().length, 0, "The PDF popup only confirms selection");
     assert.equal(await evaluate('document.getElementById("pdf-modal").style.display'), "none");
-    assert.match(await evaluate('document.getElementById("btn-copilot").textContent'), /联合分析（2 页）/);
+    assert.equal(await evaluate('document.getElementById("btn-copilot").textContent'), "开始 WCCA 分析");
     assert.equal(await evaluate('document.getElementById("btn-copilot").disabled'), false);
     await evaluate(`document.getElementById("btn-pdf-pages").onclick();
       document.getElementById("pdf-select-all").onclick();
@@ -222,7 +222,7 @@ module.exports = async function verifyPdfJoint(win, root) {
       document.getElementById("pdf-confirm").onclick()`);
     assert.equal(requests().length, 0);
     assert.equal(await evaluate('document.getElementById("json-path").textContent'), "");
-    assert.match(await evaluate('document.getElementById("btn-copilot").textContent'), /分析本页/);
+    assert.equal(await evaluate('document.getElementById("btn-copilot").textContent'), "开始 WCCA 分析");
     await evaluate('document.getElementById("btn-copilot").onclick()');
     await until(() => evaluate(`document.getElementById("json-path").textContent === ${JSON.stringify(path.join(singleDir, "extraction.json"))}`));
     await until(() => evaluate('overlay.canvas.width === 200 && document.getElementById("image-preview").naturalWidth === 200'));

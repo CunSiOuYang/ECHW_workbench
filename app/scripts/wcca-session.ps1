@@ -1,16 +1,31 @@
 param(
-    [ValidateSet('Prepare', 'Inspect', 'Confirm')][string]$Mode = 'Prepare',
+    [ValidateSet('Prepare', 'Inspect', 'Confirm', 'Watch', 'Claim', 'Progress')][string]$Mode = 'Prepare',
     [Alias('Home')][string]$InstallationRoot,
     [string]$DataRoot,
     [string]$SessionId,
     [switch]$CopilotConfirmed,
-    [ValidateRange(0, 15)][int]$WaitSeconds = 10
+    [ValidateRange(0, 15)][int]$WaitSeconds = 10,
+    [ValidateRange(1, 28800)][int]$WatchSeconds = 28800,
+    [string]$RequestId,
+    [string]$DispatchId,
+    [string]$ClaimId,
+    [ValidateSet('accepted', 'reading_sources', 'source_complete', 'linking_bom', 'building_model', 'publishing', 'error')][string]$Stage = 'accepted',
+    [string]$SourceId,
+    [string]$Message
 )
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $mutex = $null
 $ownsMutex = $false
+
+function Write-Notification($Value) {
+    $json = $Value | ConvertTo-Json -Depth 8 -Compress
+    [regex]::Replace($json, '[^\x00-\x7f]', [Text.RegularExpressions.MatchEvaluator]{
+        param($Match)
+        '\u' + ([int][char]$Match.Value[0]).ToString('x4')
+    })
+}
 
 function Read-TextRecord($Path) {
     $stream = $null
@@ -39,12 +54,17 @@ function Write-Record($Path, $Value) {
     $temporary = "$Path.$PID.tmp"
     [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 8), $utf8)
     try {
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
-        else {
-            try { [IO.File]::Move($temporary, $Path) }
-            catch [IO.IOException] {
-                if (-not [IO.File]::Exists($Path)) { throw }
-                [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
+                else { [IO.File]::Move($temporary, $Path) }
+                return
+            } catch {
+                $cause = $_.Exception
+                while ($cause.InnerException) { $cause = $cause.InnerException }
+                $code = $cause.HResult -band 0xffff
+                if ($attempt -eq 19 -or $code -notin @(5, 32, 33, 80, 183, 1175, 1176)) { throw }
+                [Threading.Thread]::Sleep(10)
             }
         }
     } finally {
@@ -74,6 +94,19 @@ function Get-Session {
     return $request
 }
 
+function Test-TaskLease($Request, $Status) {
+    $lease = $Status.task_lease
+    if (-not $lease -or $Status.session_id -ne $Request.session_id -or
+        $lease.session_id -ne $Request.session_id -or $lease.owner_pid -ne $Request.owner_pid -or
+        $lease.owner_started_at -ne $Request.owner_started_at -or
+        $lease.request_file -notmatch '^[0-9a-f]{12}\.request\.json$' -or
+        ([DateTimeOffset]$lease.updated_at) -lt ([DateTimeOffset]$Request.created_at) -or
+        ([DateTimeOffset]$lease.updated_at) -gt [DateTimeOffset]::UtcNow.AddSeconds(5)) { return $false }
+    if ($lease.lifetime -eq 'session') { return $null -eq $lease.expires_at }
+    return $lease.expires_at -and ([DateTimeOffset]$lease.expires_at) -gt [DateTimeOffset]::UtcNow -and
+        (([DateTimeOffset]$lease.expires_at) - ([DateTimeOffset]$lease.updated_at)).TotalSeconds -le 900
+}
+
 function Get-ConnectionState($Request) {
     $confirmation = Read-Record (Join-Path $inbox '.copilot-confirmation.json')
     $confirmed = $confirmation -and $confirmation.protocol_version -eq 2 -and
@@ -90,13 +123,7 @@ function Get-ConnectionState($Request) {
         ([DateTimeOffset]$ack.responded_at) -lt ([DateTimeOffset]$confirmation.confirmed_at)) { return 'AWAITING_LISTENER' }
     if ($status.system_state -eq 'error' -or $status.system_state -eq 'stopped') { return 'OFFLINE' }
     if ($Request.execution_mode -eq 'app-owned' -and $status.system_state -eq 'extracting') {
-        $lease = $status.task_lease
-        if ($lease -and $lease.session_id -eq $Request.session_id -and
-            $lease.owner_pid -eq $Request.owner_pid -and $lease.owner_started_at -eq $Request.owner_started_at -and
-            ([DateTimeOffset]$lease.updated_at) -ge ([DateTimeOffset]$Request.created_at) -and
-            ([DateTimeOffset]$lease.updated_at) -le [DateTimeOffset]::UtcNow.AddSeconds(5) -and
-            ([DateTimeOffset]$lease.expires_at) -gt [DateTimeOffset]::UtcNow -and
-            (([DateTimeOffset]$lease.expires_at) - ([DateTimeOffset]$lease.updated_at)).TotalSeconds -le 900) {
+        if (Test-TaskLease $Request $status) {
             return 'PROCESSING'
         }
     }
@@ -133,6 +160,7 @@ try {
     $inbox = Join-Path $DataRoot 'copilot_inbox'
     $connectionPath = Join-Path $inbox '.connection.json'
     if ($Mode -eq 'Prepare' -and $SessionId) { throw 'Prepare must not be used for a delayed session event; use Inspect.' }
+    if ($Mode -eq 'Watch' -and -not $SessionId) { throw 'Watch requires an explicit session ID.' }
     $request = Get-Session
     $action = 'REUSED'
     if (-not $request -and $Mode -eq 'Prepare') {
@@ -191,6 +219,107 @@ try {
         return
     }
     if ($request.installation_root -and $request.installation_root -ne $InstallationRoot) { throw 'Application installation does not match the requested installation.' }
+    if ($Mode -eq 'Watch') {
+        if ($request.execution_mode -ne 'app-owned') { throw 'Watch requires an application-owned listener.' }
+        $watchLock = $null
+        $watcher = $null
+        try {
+            try {
+                $watchLock = [IO.File]::Open((Join-Path $inbox '.conversation-watch.lock'),
+                    [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            } catch [IO.IOException] {
+                Write-Notification @{ result = 'ALREADY_WATCHING'; session_id = $SessionId }
+                return
+            }
+            $watcher = New-Object IO.FileSystemWatcher($inbox)
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds($WatchSeconds)
+            do {
+                $current = Get-Session
+                if (-not $current) {
+                    Write-Notification @{ result = 'STOPPED'; session_id = $SessionId }
+                    return
+                }
+                $monitor = Read-Record (Join-Path $inbox '.status.json')
+                $progress = $monitor.task_progress
+                $lease = $monitor.task_lease
+                if ($monitor.session_id -eq $SessionId -and $monitor.system_state -eq 'extracting' -and
+                    $progress.stage -eq 'awaiting_acceptance' -and $progress.request_id -match '^[0-9a-f]{12}$' -and
+                    $progress.dispatch_id -and (Test-TaskLease $current $monitor) -and
+                    $lease.request_file -eq ($progress.request_id + '.request.json')) {
+                    $taskPath = Join-Path $inbox $lease.request_file
+                    $received = Read-Record (Join-Path $inbox ('.' + $progress.request_id + '.progress.json'))
+                    $claimed = $received.session_id -eq $SessionId -and
+                        $received.dispatch_id -eq $progress.dispatch_id -and $received.claim_id
+                    if (-not $claimed -and [IO.File]::Exists($taskPath) -and (Get-Session)) {
+                        Write-Notification @{
+                            result = 'TRIGGER'; session_id = $SessionId; request_id = $progress.request_id
+                            dispatch_id = $progress.dispatch_id; request_file = $taskPath
+                            installation_root = $InstallationRoot; data_root = $DataRoot
+                            total_sources = $progress.total_sources
+                        }
+                        return
+                    }
+                }
+                $remaining = [int][Math]::Max(1, ($deadline - [DateTimeOffset]::UtcNow).TotalMilliseconds)
+                $null = $watcher.WaitForChanged([IO.WatcherChangeTypes]::All, [Math]::Min(500, $remaining))
+            } while ([DateTimeOffset]::UtcNow -lt $deadline)
+            Write-Notification @{ result = 'WAIT_TIMEOUT'; session_id = $SessionId }
+            return
+        } finally {
+            if ($watcher) { $watcher.Dispose() }
+            if ($watchLock) { $watchLock.Dispose() }
+        }
+    }
+    if ($Mode -in @('Claim', 'Progress')) {
+        if (-not $SessionId -or $RequestId -notmatch '^[0-9a-f]{12}$' -or -not $DispatchId) {
+            throw 'Task progress requires explicit session, request and dispatch identities.'
+        }
+        $taskPath = Join-Path $inbox ($RequestId + '.request.json')
+        $monitor = Read-Record (Join-Path $inbox '.status.json')
+        if (-not [IO.File]::Exists($taskPath) -or $monitor.session_id -ne $SessionId -or
+            $monitor.task_progress.request_id -ne $RequestId -or $monitor.task_progress.dispatch_id -ne $DispatchId -or
+            $monitor.system_state -ne 'extracting' -or
+            -not (Test-TaskLease $request $monitor)) {
+            throw 'Task was cancelled, replaced, expired or is not awaiting processing.'
+        }
+        $claimLock = $null
+        try {
+            $claimLock = [IO.File]::Open((Join-Path $inbox '.task-progress.lock'),
+                [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $progressPath = Join-Path $inbox ('.' + $RequestId + '.progress.json')
+            $previous = Read-Record $progressPath
+            if ($Mode -eq 'Claim' -and $previous.dispatch_id -eq $DispatchId -and $previous.claim_id) {
+                [pscustomobject]@{ result = 'ALREADY_CLAIMED'; request_id = $RequestId } | ConvertTo-Json -Compress
+                return
+            }
+            if ($Mode -eq 'Progress' -and (-not $ClaimId -or $previous.dispatch_id -ne $DispatchId -or $previous.claim_id -ne $ClaimId)) {
+                throw 'Progress does not belong to the active task claim.'
+            }
+            $task = Read-Record $taskPath
+            $allowedSources = if ($task.sources) { @($task.sources | ForEach-Object { $_.id }) } else { @('single') }
+            if ($SourceId -and $SourceId -notin $allowedSources) { throw 'Source is not part of this task.' }
+            $completed = @($previous.completed_sources | Where-Object { $_ })
+            if ($Mode -eq 'Claim') { $ClaimId = [guid]::NewGuid().ToString(); $Stage = 'accepted'; $completed = @() }
+            if ($Stage -eq 'source_complete') {
+                if (-not $SourceId) { throw 'Completing a source requires its exact source ID.' }
+                $completed = @($completed + $SourceId | Select-Object -Unique)
+            }
+            if ($Stage -in @('linking_bom', 'building_model', 'publishing') -and $completed.Count -ne $allowedSources.Count) {
+                throw 'All submitted sources must be completed before building or publishing the joint model.'
+            }
+            if (-not (Get-Session) -or -not [IO.File]::Exists($taskPath)) { throw 'Task ended while reporting progress.' }
+            Write-Record $progressPath @{
+                protocol_version = 2; session_id = $SessionId; request_id = $RequestId
+                dispatch_id = $DispatchId; claim_id = $ClaimId; stage = $Stage
+                source_id = $SourceId; completed_sources = @($completed); updated_at = [DateTimeOffset]::UtcNow.ToString('o')
+                message = if ($Message) { $Message.Substring(0, [Math]::Min(500, $Message.Length)) } else { $Stage }
+            }
+            [pscustomobject]@{ result = if ($Mode -eq 'Claim') { 'CLAIMED' } else { 'PROGRESS_RECORDED' }
+                claim_id = $ClaimId; request_id = $RequestId; stage = $Stage; completed = $completed.Count
+                total = $allowedSources.Count } | ConvertTo-Json -Compress
+            return
+        } finally { if ($claimLock) { $claimLock.Dispose() } }
+    }
     $python = Join-Path $InstallationRoot 'python\python.exe'
     $engine = Join-Path $InstallationRoot 'engine\main.py'
     if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $engine)) { throw 'Embedded engine installation is incomplete.' }

@@ -30,7 +30,7 @@
   <div id="app-main" data-backend-ui inert>
   <div class="tabs">
     <button class="tab active" data-tab="flow">📋 分析流程</button>
-    <button class="tab" data-tab="overlay">🖼️ 原理图叠加</button>
+    <button class="tab legacy-control" data-tab="overlay">🖼️ 原理图叠加</button>
     <button class="tab" data-tab="library">🗄️ 图纸柜</button>
   </div>
 
@@ -39,11 +39,12 @@
     <main>
       <!-- 左列:流程 -->
       <section class="left">
-        <div class="card">
-          <h2>① 原理图</h2>
+        <div class="card input-card">
+          <h2>原理图与 BOM</h2>
           <div class="row">
             <button id="btn-pick-image">选择图片…</button>
             <button id="btn-pick-pdf" class="ghost">📕 导入 PDF…</button>
+            <button id="btn-add-bom" class="workflow-control ghost">添加 BOM…</button>
             <button id="btn-pdf-pages" class="ghost hidden">修改 PDF 选页</button>
             <span id="image-path" class="muted ellipsis"></span>
           </div>
@@ -52,19 +53,20 @@
           <p id="source-hint" class="muted"></p>
           <p id="pdf-render-status" class="muted" aria-live="polite"></p>
           <div class="row">
-            <button id="btn-extract" disabled>视觉提取 → JSON</button>
-            <button id="btn-run-full" disabled>一键:提取 + 分析</button>
-            <button id="btn-copilot" class="ghost" disabled>🤖 交给 Copilot 处理</button>
+            <button id="btn-extract" class="legacy-control" disabled>视觉提取 → JSON</button>
+            <button id="btn-run-full" class="legacy-control" disabled>一键:提取 + 分析</button>
+            <button id="btn-copilot" class="ghost" disabled>开始 WCCA 分析</button>
+            <button id="btn-retry-recognition" class="workflow-control ghost hidden">重试识别</button>
           </div>
-          <p class="muted">软件启动时会先连接 Copilot。连接确认后可提交图片或 PDF,
+          <p class="muted legacy-control">软件启动时会先连接 Copilot。连接确认后可提交图片或 PDF,
             处理期间保持主界面,结果自动加载。</p>
-          <div class="row">
+          <div class="row legacy-control">
             <button id="btn-pick-json" class="ghost">打开已有 extraction.json…</button>
             <span id="json-path" class="muted ellipsis"></span>
           </div>
         </div>
 
-        <div class="card">
+        <div class="card legacy-control">
           <h2>② 提取结果(可人工修改后保存)</h2>
           <textarea id="json-text" rows="14" spellcheck="false"
                     placeholder="提取的 JSON 会显示在这里,可直接编辑"></textarea>
@@ -75,7 +77,7 @@
         </div>
 
         <div class="card">
-          <h2>③ WCCA 参数(留空用默认值)</h2>
+          <h2>WCCA 参数</h2>
           <div class="grid">
             <label>温度下限 °C<input id="p-temp-min" placeholder="-40" /></label>
             <label>温度上限 °C<input id="p-temp-max" placeholder="85" /></label>
@@ -84,7 +86,11 @@
             <label>老化<input id="p-aging" placeholder="0.001" /></label>
             <label>负载电流 A<input id="p-load" placeholder="0.02" /></label>
           </div>
-          <div class="row">
+          <div class="row workflow-control">
+            <label>分析模式 <select id="analysis-mode"><option value="strict">正式分析：有据参数</option><option value="exploratory">方案试算：含假设</option></select></label>
+            <label>工况/批量规则依据 <input id="parameter-reference" placeholder="项目规范或已核验资料位置" /></label>
+          </div>
+          <div class="row legacy-control">
             <button id="btn-analyze" disabled>运行 WCCA 分析</button>
           </div>
         </div>
@@ -97,7 +103,17 @@
 
       <!-- 右列:报告 -->
       <section class="right">
-        <div class="card report-card">
+        <div class="workflow-control" id="workflow-results">
+          <div class="workflow-actions">
+            <button id="btn-workflow-inputs" class="ghost">输入与设置</button>
+            <select id="current-round" aria-label="当前分析轮次"></select>
+            <select id="previous-round" aria-label="对比分析轮次"></select>
+            <button id="btn-reanalyze" disabled>再次分析</button>
+            <button id="btn-generate-report" disabled>生成 WCCA 报告</button>
+            <span id="workflow-status" role="status">等待选择电路图</span>
+          </div>
+        </div>
+        <div class="card report-card legacy-control">
           <h2>📋 WCCA 报告</h2>
           <div id="report" class="report">
             <p class="muted">报告生成后显示在这里</p>
@@ -114,6 +130,12 @@
     <div class="overlay-container">
       <div class="overlay-toolbar">
         <span id="overlay-status" class="muted">等待分析流程加载图纸...</span>
+        <fieldset id="overlay-layers" class="overlay-layers" aria-label="叠加图层">
+          <label><input type="checkbox" data-overlay-layer="knowledge" />知识库状态</label>
+          <label><input type="checkbox" data-overlay-layer="unavailable" checked />无法计算</label>
+          <label><input type="checkbox" data-overlay-layer="parameters" checked />参数变化</label>
+          <label><input type="checkbox" data-overlay-layer="results" checked />结果变化</label>
+        </fieldset>
         <span style="flex:1"></span>
         <button id="btn-archive" class="ghost" title="把当前图纸档案移入 library 长期保存">⭐ 归档</button>
         <button id="btn-zoom-in">🔍+</button>
@@ -124,10 +146,21 @@
       </div>
       <nav id="overlay-sheets" class="sheet-list" aria-label="原图及 PDF 页码切换"></nav>
       <div id="overlay-workspace" class="overlay-workspace details-hidden">
+        <svg id="comparison-change-connector" class="comparison-change-connector hidden" aria-hidden="true"><path /></svg>
+        <div id="comparison-change-detail" class="comparison-change-detail hidden" aria-live="polite"></div>
+        <section id="comparison-pane" class="hidden comparison-pane">
+          <h3 id="comparison-title">上一轮结果</h3>
+          <div class="comparison-canvas-wrapper"><canvas id="comparison-canvas"></canvas></div>
+        </section>
         <div class="overlay-canvas-wrapper">
           <canvas id="overlay-canvas"></canvas>
         </div>
         <aside id="overlay-inspector" class="overlay-inspector hidden">
+          <section class="workflow-control component-search">
+            <input id="bom-search" type="search" placeholder="搜索位号、料号、型号或参数" aria-label="搜索器件和 BOM" />
+            <div id="component-search-results"></div>
+          </section>
+          <div id="workflow-supply-inputs" class="workflow-control joint-panel"></div>
           <h3>问题、连接与测试点</h3>
           <div id="joint-issues" class="joint-panel issue-list" aria-label="原理图问题列表"></div>
           <div id="joint-connections" class="joint-panel"></div>
@@ -135,10 +168,12 @@
         </aside>
       </div>
       <div class="overlay-legend">
-        <span class="legend-item"><span class="legend-color" style="background:#10b981"></span> 知识库有数据</span>
-        <span class="legend-item"><span class="legend-color" style="background:#f59e0b"></span> 部分数据</span>
-        <span class="legend-item"><span class="legend-color" style="background:#94a3b8"></span> 无数据</span>
-        <span class="legend-item"><span class="legend-color" style="background:#dc2626"></span> ⚠️ 分析有风险项</span>
+        <span class="legend-item" title="知识库匹配不等于已核验参数或可计算"><span class="legend-color" style="background:#10b981"></span> 知识库命中</span>
+        <span class="legend-item"><span class="legend-color" style="background:#f59e0b"></span> 型号未命中</span>
+        <span class="legend-item"><span class="legend-color" style="background:#94a3b8"></span> 型号未提供</span>
+        <span class="legend-item"><span class="legend-color" style="background:#dc2626"></span> 无法计算/风险</span>
+        <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#2563eb"></span> 参数变化</span>
+        <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#0f766e"></span> 结果变化</span>
       </div>
     </div>
   </div>
@@ -162,6 +197,18 @@
   </div>
   </div><!-- /app-main -->
 
+  <section id="component-popover" class="hidden component-popover workflow-control" role="dialog" aria-labelledby="component-title" data-backend-ui inert>
+    <div class="component-popover-header">
+      <strong id="component-title"></strong><span id="component-round" class="muted"></span>
+      <button id="component-pin" class="icon-button ghost" title="固定到侧边" aria-label="固定属性面板"><i data-lucide="pin"></i></button>
+      <button id="component-close" class="icon-button ghost" title="关闭属性面板" aria-label="关闭属性面板"><i data-lucide="x"></i></button>
+    </div>
+    <div id="component-fields"></div>
+    <p id="component-error" class="issue-warning" role="alert"></p>
+    <div class="row"><button id="component-save">保存调整</button><span id="component-save-status" class="muted"></span></div>
+  </section>
+  <dialog id="generated-report"><div class="row"><strong>WCCA 报告</strong><button id="report-export"><i data-lucide="download"></i> 另存为</button><button id="report-close" class="icon-button ghost" title="关闭报告" aria-label="关闭报告"><i data-lucide="x"></i></button></div><p id="generated-report-path"></p><article id="generated-report-content" class="report"></article></dialog>
+
   <!-- 未就绪视图:整页日志(就绪前唯一可见内容) -->
   <div id="app-waiting" style="padding:12px">
     <div class="card">
@@ -184,12 +231,15 @@
         <button id="pdf-confirm">确定选择</button>
         <button id="pdf-close" class="ghost">取消</button>
       </div>
-      <p class="muted" style="margin:8px 16px">此窗口只确认选页，不提交分析。确定后请在主界面点击“交给 Copilot”按钮；选一页按单页处理，多页作为同一套电路联合处理。已有单页结果的页面仍可参与联合分析。</p>
+      <p class="muted" style="margin:8px 16px">确定选页后，在主界面点击“开始 WCCA 分析”。</p>
       <div id="pdf-grid" style="flex:1;overflow:auto;padding:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;align-content:start"></div>
     </div>
   </div>
 
   <script src="vendor/pdf.min.js"></script>
+  <script src="node_modules/lucide/dist/umd/lucide.min.js"></script>
+  <script src="component-workspace.js"></script>
   <script src="renderer.js"></script>
+  <script src="workflow-ui.js"></script>
 </body>
 </html>

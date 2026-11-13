@@ -104,6 +104,29 @@ test("real Electron owns listener handoffs and releases the child on shutdown", 
     console.log("LIFECYCLE_RESOURCES " + JSON.stringify(results));
   });
 
+test("real Electron edits BOM-bound properties and compares immutable analysis rounds", { timeout: 60000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-parameters-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"),
+    [path.join(__dirname, "..", "test-support", "connection-ui.cjs"), "--parameter-workflow", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+  child.stdout.on("data", chunk => { output += chunk; });
+  child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => {
+    child.once("error", reject); child.once("exit", resolve);
+  });
+  assert.equal(code, 0, output);
+  assert.match(output, /PARAMETER_WORKFLOW_OK/);
+  const listener = JSON.parse(fs.readFileSync(path.join(root, "parameter-listener.json"), "utf8"));
+  assert.equal(isRunning(listener.pid), false, "Closing the parameter workflow must reap its owned listener");
+  assert.equal(fs.existsSync(path.join(root, "copilot_inbox", ".listener_alive")), false);
+});
+
 test("real Electron links analysis issues and schematic flashes", { timeout: 60000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-issue-overlay-"));
   const env = { ...process.env, WCCA_TEST_DATA: root };

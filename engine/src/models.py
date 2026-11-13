@@ -22,6 +22,9 @@ class Component:
     aging: float | None = None
     source_id: str = ""
     locations: list[dict] = field(default_factory=list)
+    parameters: dict = field(default_factory=dict)
+    parameter_sources: dict = field(default_factory=dict)
+    board_id: str = ""
 
 
 @dataclass
@@ -44,6 +47,8 @@ class CircuitBlock:
     components: list[Component] = field(default_factory=list)
     test_points: list[TestPoint] = field(default_factory=list)
     source_id: str = ""
+    board_id: str = ""
+    parameter_sources: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -59,6 +64,8 @@ class Extraction:
     connections: list[dict] = field(default_factory=list)
     external_inputs: list[dict] = field(default_factory=list)
     analysis_note: str = ""
+    input_reference: str = ""
+    parameter_workflow: bool = False
 
     # ---------- 序列化 ----------
     def save(self, path: str | Path) -> None:
@@ -84,6 +91,8 @@ class Extraction:
             connections=data.get("connections", []),
             external_inputs=data.get("external_inputs", []),
             analysis_note=data.get("analysis_note", ""),
+            input_reference=data.get("input_reference", ""),
+            parameter_workflow=data.get("parameter_workflow", False),
         )
 
 
@@ -110,6 +119,16 @@ class AnalysisUnavailable(ValueError):
     def __init__(self, code: str, reason: str):
         super().__init__(reason)
         self.code = code
+
+
+def verified_source(source: dict | None) -> bool:
+    if not isinstance(source, dict) or not source.get("reference") or source.get("verified") is False:
+        return False
+    if source.get("confidence") in {"assumed", "typical", "estimated", "unverified"} or source.get("limit_type") == "typical":
+        return False
+    if source.get("kind") == "manual":
+        return source.get("verified") is True
+    return source.get("kind") in {"schematic", "bom", "datasheet", "project"}
 
 
 @dataclass

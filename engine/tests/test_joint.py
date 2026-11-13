@@ -55,6 +55,46 @@ def load(data):
 
 
 class JointTests(unittest.TestCase):
+    def test_strict_analysis_rejects_unverified_library_estimates(self):
+        results = run(load(model()), WCCADefaults(strict=True))
+        self.assertEqual(results["B1"], [])
+        self.assertEqual(results.issues[0].code, "unverified_parameters")
+        self.assertEqual(results.issues[1].code, "upstream_unavailable")
+
+    def test_verified_device_overrides_change_actual_calculation(self):
+        data = model()
+        data["external_inputs"][0]["reference"] = "validated project supply range"
+        for block in data["blocks"]:
+            if block.get("load_current_a") is not None:
+                block["parameter_sources"] = {"load_current_a": {"kind": "project", "reference": "validated load specification"}}
+            component = block["components"][0]
+            component["parameters"] = ({"vout_nom": 5, "acc_total": 0.01, "dropout_max_v": 0.3}
+                                       if block["id"] == "B1" else {"rout_min_ohm": 0, "rout_max_ohm": 20})
+            component["parameter_sources"] = {key: {"kind": "manual", "verified": True,
+                "reference": "validated device specification, full operating range"}
+                for key in component["parameters"]}
+        first = run(load(data), WCCADefaults(strict=True))
+        self.assertEqual(first.issues, [])
+        self.assertIn("来源:manual", " ".join(first["B2"][0].contributors))
+        data["blocks"][1]["components"][0]["parameters"]["vout_nom"] = 5.2
+        second = run(load(data), WCCADefaults(strict=True))
+        self.assertNotEqual(first["B2"][0].nominal, second["B2"][0].nominal)
+        data["blocks"][1]["components"][0]["parameter_sources"]["acc_total"]["verified"] = False
+        rejected = run(load(data), WCCADefaults(strict=True))
+        self.assertEqual(rejected.issues[0].code, "unverified_parameters")
+        data["blocks"][1]["components"][0]["parameter_sources"]["acc_total"].update(verified=True, confidence="typical")
+        typical = run(load(data), WCCADefaults(strict=True))
+        self.assertEqual(typical.issues[0].code, "unverified_parameters")
+
+    def test_strict_load_cannot_inherit_an_unverified_extraction_value(self):
+        from src.topologies import AnalysisContext
+        from src.wcca_engine import analyze_block
+        data = model()
+        extraction = load(data)
+        context = AnalysisContext(cfg=WCCADefaults(strict=True), kb={})
+        with self.assertRaisesRegex(ValueError, "负载电流"):
+            analyze_block(extraction.blocks[0], context)
+
     def test_pdf_page_provenance_survives_roundtrip_and_report(self):
         data = model()
         for source, page_no in zip(data["sources"], [2, 5]):
@@ -71,6 +111,28 @@ class JointTests(unittest.TestCase):
         self.assertIn("power.pdf · 第 2 页", report)
         self.assertIn("power.pdf · 第 5 页", report)
         self.assertEqual(results["B2"][0].source_id, "S2")
+
+    def test_strict_series_drop_does_not_invent_zero_ohm_resistance(self):
+        from src.models import Component, TestPoint
+        from src.topologies import AnalysisContext, series_zero_ohm
+        context = AnalysisContext(cfg=WCCADefaults(strict=True), kb={})
+        component = Component(ref="R5", value=0, role="series_element")
+        upstream = run(load(model()), WCCADefaults())["B2"][0]
+        with self.assertRaisesRegex(ValueError, "实际直流电阻"):
+            series_zero_ohm([component], [TestPoint(id="TP5", net="OUT")], context, 0.02, upstream)
+        component.parameters["dcr_ohm"] = 0
+        component.parameter_sources["dcr_ohm"] = {"kind": "manual", "verified": True, "reference": "validated model condition"}
+        result = series_zero_ohm([component], [TestPoint(id="TP5", net="OUT")], context, 0.02, upstream)
+        self.assertEqual(result[0].nominal, upstream.nominal)
+
+    def test_invalid_load_and_temperature_do_not_generate_numbers(self):
+        data = model()
+        data["blocks"][0]["load_current_a"] = -0.1
+        results = run(load(data), WCCADefaults())
+        self.assertEqual(results["B2"], [])
+        self.assertEqual(results.issues[0].code, "invalid_parameters")
+        with self.assertRaisesRegex(ValueError, "温度范围"):
+            run(load(model()), WCCADefaults(temp_min=85, temp_max=-40))
 
     def test_upstream_without_tp_cascades_to_another_sheet(self):
         extraction = load(model())
@@ -204,6 +266,21 @@ class JointTests(unittest.TestCase):
             self.assertIn(data["analysis_note"], report)
             self.assertIn("缺项与不可计算项", report)
             self.assertNotIn("| 0.000 |", report)
+
+    def test_results_only_records_actual_settings_without_generating_a_formal_report(self):
+        with tempfile.TemporaryDirectory() as root:
+            extraction = Path(root) / "input.json"
+            output = Path(root) / "results.md"
+            extraction.write_text(json.dumps({"source_image": "inventory-only", "blocks": []}), encoding="utf-8")
+            process = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
+                "analyze", "--json", str(extraction), "--out", str(output), "--results-only", "--strict"],
+                capture_output=True, encoding="utf-8")
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertFalse(output.exists())
+            payload = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["_analysis_status"], "unavailable")
+            self.assertEqual(payload["_settings"]["temp_min"], WCCADefaults().temp_min)
+            self.assertEqual(payload["_settings"]["mode"], "strict")
 
     def test_same_sheet_nets_and_explicit_external_input(self):
         data = model()

@@ -87,3 +87,33 @@ test("identical PDF page images remain separate sheet locations with validated p
   assert.notEqual(result.sources[0].id, result.sources[1].id);
   assert.notEqual(result.sources[0].file, result.sources[1].file);
 });
+
+test("circuit and BOM page purposes are preserved and are part of task identity", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-page-purpose-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const files = ["circuit.png", "bom.png"].map(name => path.join(root, name));
+  files.forEach((file, index) => fs.writeFileSync(file, "page" + index));
+  const size = () => ({ width: 100, height: 80 });
+  const first = submitJointTask(root, files, size, null, ["circuit", "bom"]);
+  assert.deepEqual(first.sources.map(source => source.purpose), ["circuit", "bom"]);
+  const different = submitJointTask(root, files, size, null, ["circuit", "circuit"]);
+  assert.notEqual(different.fingerprint, first.fingerprint);
+  assert.throws(() => submitJointTask(root, files, size, null, ["bom", "bom"]), /电路图/);
+  const request = JSON.parse(fs.readFileSync(path.join(root, "copilot_inbox", first.fingerprint + ".request.json"), "utf8"));
+  assert.match(request.note, /bom\.json/);
+});
+
+test("sources from separate PDF documents keep their own page provenance", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-mixed-docs-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const files = ["diagram.png", "table.png"].map(name => path.join(root, name));
+  files.forEach(file => fs.writeFileSync(file, "same pixels"));
+  const metadata = [
+    { name: "circuit.pdf page 2", pdf: { doc_fp: "111111111111", page_no: 2, name: "circuit.pdf" } },
+    { name: "bom.pdf page 1", pdf: { doc_fp: "222222222222", page_no: 1, name: "bom.pdf" } },
+  ];
+  const result = submitJointTask(root, files, () => ({ width: 100, height: 80 }), null, ["circuit", "bom"], metadata);
+  assert.equal(result.sources.length, 2);
+  assert.notEqual(result.sources[0].id, result.sources[1].id);
+  assert.deepEqual(result.sources.map(source => source.pdf), metadata.map(source => source.pdf));
+});

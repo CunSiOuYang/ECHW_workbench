@@ -16,7 +16,8 @@ process.on("unhandledRejection", error => {
 
 const root = process.env.WCCA_TEST_DATA;
 if (!root) throw new Error("Run this fixture through npm test.");
-if (!process.argv.includes("--app-owned-lifecycle")) process.argv.push("--external-listener");
+if (!process.argv.includes("--app-owned-lifecycle") && !process.argv.includes("--parameter-workflow")) process.argv.push("--external-listener");
+if (!process.argv.includes("--parameter-workflow")) process.argv.push("--legacy-workflow");
 const inbox = path.join(root, "copilot_inbox");
 fs.mkdirSync(inbox);
 fs.mkdirSync(path.join(root, "library"));
@@ -55,16 +56,14 @@ if (process.argv.includes("--startup-publication-failure")) {
 app.setPath("userData", path.join(root, "electron-profile"));
 app.commandLine.appendSwitch("disable-gpu");
 
-// Exercise the activation command without opening another Copilot conversation.
-let activationPrompt = "";
+const chatAttempts = [];
 const engineHold = { enabled: false, callback: null };
 const originalExecFile = childProcess.execFile;
 childProcess.execFile = function (file, args, options, callback) {
-  if (args?.includes("code chat --mode agent --reuse-window -")) {
-    const stdin = new PassThrough();
-    stdin.on("data", (data) => { activationPrompt += data; });
-    stdin.on("finish", () => callback(null, "", ""));
-    return { stdin };
+  const command = args?.find(argument => typeof argument === "string" && argument.includes(" chat --mode agent --reuse-window "));
+  if (command) {
+    chatAttempts.push(command);
+    throw new Error("WCCA must notify this conversation, not create a new chat");
   }
   if (engineHold.enabled && args?.includes("analyze")) {
     engineHold.callback = callback;
@@ -127,11 +126,30 @@ async function run(win) {
   assert.equal((await view()).visibleButtons, 0);
   await evaluate("document.getElementById('pdf-modal').style.display = 'flex'");
   assert.equal((await view()).modalVisible, false);
-  if (process.argv.includes("--app-owned-lifecycle")) {
+  if (process.argv.includes("--parameter-workflow")) {
     const request = JSON.parse(fs.readFileSync(path.join(inbox, ".connection.json"), "utf8"));
     assert.equal(request.execution_mode, "app-owned");
     await until(async () => (await view()).badge.includes("确认中"));
-    assert.equal(activationPrompt, "", "A chat-managed startup must not start another conversation");
+    const confirmed = JSON.parse(childProcess.execFileSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-File", path.join(__dirname, "..", "scripts", "wcca-session.ps1"),
+      "-Mode", "Confirm", "-DataRoot", root, "-SessionId", request.session_id,
+      "-CopilotConfirmed", "-WaitSeconds", "0",
+    ], { encoding: "utf8", timeout: 15000 }).trim());
+    assert.equal(confirmed.engine_health, "PASS");
+    await until(async () => !(await view()).waiting);
+    await evaluate('document.getElementById("pdf-modal").style.display="none"');
+    await require("./parameter-workflow.cjs")(win, root, fixtureImage);
+    await until(async () => (await view()).badge.includes("就绪"));
+    const status = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+    fs.writeFileSync(path.join(root, "parameter-listener.json"), JSON.stringify({ pid: status.vscode_side.listener_pid }));
+    win.close();
+    return;
+  }
+  if (process.argv.includes("--app-owned-lifecycle")) {
+    const request = JSON.parse(fs.readFileSync(path.join(inbox, ".connection.json"), "utf8"));
+    assert.equal(request.execution_mode, "app-owned");
+    await until(async () => (await view()).badge.includes("确认中") && !fs.existsSync(path.join(inbox, ".listener_alive")));
+    assert.deepEqual(chatAttempts, [], "A chat-managed startup must not start another conversation");
     assert.equal(fs.existsSync(path.join(inbox, ".listener_alive")), false);
     const confirmed = JSON.parse(childProcess.execFileSync("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-File",
@@ -153,19 +171,42 @@ async function run(win) {
     const before = await snapshot();
     const rounds = Number(process.env.WCCA_HANDOFF_ROUNDS || 1);
     assert.ok(Number.isInteger(rounds) && rounds >= 1 && rounds <= 20);
+    const notifications = new Set();
     for (let index = 0; index < rounds; index++) {
       const imagePath = path.join(root, `managed-fixture-${index}.png`);
       fs.writeFileSync(imagePath, nativeImage.createFromBitmap(Buffer.alloc(32 * 16 * 4, index + 10),
         { width: 32, height: 16 }).toPNG());
+      const waiter = childProcess.spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+        path.join(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", "Watch",
+        "-DataRoot", root, "-SessionId", request.session_id, "-WatchSeconds", "20"]);
+      workers.push(waiter);
+      let notificationOutput = "";
+      waiter.stdout.on("data", chunk => { notificationOutput += chunk; });
+      waiter.stderr.on("data", chunk => { notificationOutput += chunk; });
+      const notified = new Promise((resolve, reject) => {
+        waiter.once("error", reject);
+        waiter.once("close", code => {
+          if (code !== 0) reject(new Error(notificationOutput));
+          else {
+            try { resolve(JSON.parse(notificationOutput.trim())); }
+            catch (error) { reject(error); }
+          }
+        });
+      });
       const submitted = await evaluate(`window.wcca.sendToCopilot(${JSON.stringify(imagePath)})`);
-      await until(() => activationPrompt.includes(submitted.fingerprint + ".request.json"));
+      const notice = await notified;
+      assert.equal(notice.result, "TRIGGER");
+      assert.equal(notice.request_id, submitted.fingerprint);
+      assert.equal(notifications.has(notice.dispatch_id), false);
+      notifications.add(notice.dispatch_id);
       const handoff = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
       assert.equal(handoff.vscode_side.listener_alive, false);
       assert.ok(handoff.task_lease);
       assert.equal((await view()).waiting, false, "A bounded handoff remains connected");
-      const prompt = activationPrompt;
       await evaluate("window.wcca.readStatus()");
-      assert.equal(activationPrompt, prompt, "Status reads must not duplicate a handoff");
+      assert.deepEqual(chatAttempts, [], "Task submission and status reads must never create a chat");
+      assert.equal(process.exitCode, undefined);
+      assert.equal(win.isDestroyed(), false, "Notifying this conversation must leave WCCA open");
       fs.unlinkSync(path.join(inbox, submitted.fingerprint + ".request.json"));
       fs.unlinkSync(path.join(inbox, submitted.fingerprint + ".png"));
       await until(async () => (await view()).badge.includes("就绪"));
@@ -173,7 +214,7 @@ async function run(win) {
     const after = await snapshot();
     assert.equal(after.watchers, before.watchers, "File watchers must not grow after handoffs");
     assert.ok(after.timeouts <= before.timeouts + 1, "Timers must return to the idle bound");
-    assert.equal((activationPrompt.match(/处理 WCCA 图纸交接/g) || []).length, rounds);
+    assert.equal(notifications.size, rounds);
     const rearmed = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
     fs.writeFileSync(path.join(root, "managed-listener.json"), JSON.stringify({
       pid: rearmed.vscode_side.listener_pid,
@@ -185,9 +226,7 @@ async function run(win) {
   }
   if (process.argv.includes("--bootstrap-only")) {
     await new Promise((resolve) => setTimeout(resolve, 6500));
-    const managed = process.argv.includes("--copilot-managed");
-    assert.equal(activationPrompt.includes("开启WCCA"), !managed,
-      "Only standalone launches should request another Copilot conversation");
+    assert.deepEqual(chatAttempts, [], "Neither standalone nor managed startup may create a chat");
     assert.equal((await view()).waiting, true, "Startup mode must not bypass confirmation");
     assert.equal(fs.existsSync(path.join(inbox, ".copilot-confirmation.json")), false);
     await assertBlankWorkspace();
@@ -195,7 +234,7 @@ async function run(win) {
     win.close();
     return;
   }
-  await until(() => activationPrompt.includes("开启WCCA"));
+  assert.deepEqual(chatAttempts, []);
   assert.equal((await view()).waiting, true, "No ready before acknowledgement");
   await assertBlankWorkspace();
 

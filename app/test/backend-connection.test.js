@@ -19,8 +19,8 @@ function creationTime(pid) {
 
 const ownerCreatedAt = process.platform === "win32" ? creationTime(process.pid) : Date.now();
 
-function fixture(t, { dataLayout = false } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-connection-"));
+function fixture(t, { dataLayout = false, prefix = "wcca-connection-" } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const inbox = dataLayout ? path.join(root, "copilot_inbox") : root;
   if (dataLayout) fs.mkdirSync(inbox);
   const children = [];
@@ -236,7 +236,7 @@ test("app-owned listeners expire promptly without changing external listener com
   assert.equal(f.connection.readStatus().connection_state, "disconnected");
 });
 
-test("app-owned handoffs use a bounded session lease rather than a pretend live listener", (t) => {
+test("app-owned handoffs validate session leases and bounded legacy leases without a pretend listener", (t) => {
   const f = fixture(t);
   f.acknowledge();
   const request = JSON.parse(fs.readFileSync(path.join(f.inbox, ".connection.json"), "utf8"));
@@ -263,6 +263,19 @@ test("app-owned handoffs use a bounded session lease rather than a pretend live 
     { ...lease, owner_started_at: new Date(ownerCreatedAt - 1000).toISOString() },
     { ...lease, expires_at: new Date(Date.now() - 1).toISOString() },
     { ...lease, expires_at: new Date(Date.now() + 3600000).toISOString() },
+  ]) {
+    f.write(".status.json", { ...worker, task_lease: invalid });
+    assert.equal(f.connection.readStatus().connection_state, "disconnected");
+  }
+  const sessionLease = { ...lease, lifetime: "session", expires_at: null };
+  f.write(".status.json", { ...worker, task_lease: sessionLease });
+  assert.equal(f.connection.readStatus().connection_state, "connected");
+  for (const invalid of [
+    { ...sessionLease, session_id: "old-session" },
+    { ...sessionLease, owner_pid: request.owner_pid + 1 },
+    { ...sessionLease, owner_started_at: new Date(ownerCreatedAt - 1000).toISOString() },
+    { ...sessionLease, expires_at: new Date(Date.now() + 60000).toISOString() },
+    { ...sessionLease, updated_at: "invalid" },
   ]) {
     f.write(".status.json", { ...worker, task_lease: invalid });
     assert.equal(f.connection.readStatus().connection_state, "disconnected");
@@ -503,6 +516,99 @@ test("managed listener host owns its process and hands off without a terminal",
     assert.equal(fs.existsSync(path.join(state.inbox, ".listener_alive")), false);
   });
 
+test("managed handoff waits for explicit agent acceptance and reports missing takeover", { skip: process.platform !== "win32" }, async (t) => {
+  const state = fixture(t);
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  state.acknowledge();
+  const errors = [];
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused", acceptanceTimeoutMs: 1000,
+    onEvent: () => {}, onError: failure => errors.push(failure) });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  state.write("abcdef123456.request.json", { type: "joint", sources: [{ id: "S1" }, { id: "S2" }] });
+  host.phase = "processing";
+  host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
+  const monitor = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  assert.equal(monitor.task_progress.stage, "awaiting_acceptance");
+  assert.match(state.connection.readStatus().message, /等待当前 Copilot 对话认领/);
+  monitor.task_progress.started_at = new Date(Date.now() - 1500).toISOString();
+  state.write(".status.json", monitor);
+  host.reconcile();
+  assert.equal(host.phase, "error");
+  assert.match(errors[0].message, /接管/);
+  assert.equal(fs.existsSync(path.join(state.inbox, "abcdef123456.request.json")), true,
+    "A takeover timeout must not delete or silently complete the drawing request");
+  t.after(() => host.stop());
+  host.script = path.resolve(__dirname, "..", "scripts", "listen-copilot.ps1");
+  assert.equal(host.retryTask(), true);
+  assert.throws(() => host.retryTask(), /可重试/);
+  await host.finished;
+  const retried = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  assert.notEqual(retried.task_progress.dispatch_id, monitor.task_progress.dispatch_id);
+  state.write(".abcdef123456.progress.json", {
+    session_id: state.connection.sessionId, request_id: "abcdef123456", dispatch_id: monitor.task_progress.dispatch_id,
+    claim_id: "late-old-claim", stage: "accepted", completed_sources: [], updated_at: new Date().toISOString(),
+  });
+  host.reconcile();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).task_progress.stage,
+    "awaiting_acceptance", "A stale acceptance must not claim the retried task");
+});
+
+test("claimed processing has no time limit while the current application session remains open", { skip: process.platform !== "win32" }, (t) => {
+  const state = fixture(t, { dataLayout: true });
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  state.acknowledge();
+  const errors = [];
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused",
+    onEvent: () => {}, onError: error => errors.push(error) });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  state.write("abcdef123456.request.json", { sources: [{ id: "S1" }] });
+  host.phase = "processing";
+  const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
+  const status = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  assert.equal(status.task_lease.lifetime, "session");
+  assert.equal(status.task_lease.expires_at, null);
+  const command = (mode, extra = []) => JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", mode,
+    "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId, ...extra],
+  { encoding: "utf8", timeout: 10000 }).trim());
+  const claim = command("Claim", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id]);
+  assert.equal(claim.result, "CLAIMED");
+  host.reconcile();
+  const oldNow = Date.now;
+  Date.now = () => oldNow() + 6 * 60 * 60 * 1000;
+  try {
+    host.reconcile();
+    assert.equal(host.phase, "processing");
+    assert.equal(state.connection.readStatus().connection_state, "connected");
+    assert.equal(state.connection.readStatus().task_state, "processing");
+    assert.deepEqual(errors, []);
+  } finally { Date.now = oldNow; }
+  assert.equal(command("Inspect").result, "PROCESSING");
+  assert.equal(command("Progress", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id,
+    "-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", "S1"]).result, "PROGRESS_RECORDED");
+  state.connection.close();
+  assert.equal(command("Progress", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id,
+    "-ClaimId", claim.claim_id, "-Stage", "publishing"]).result, "STOPPED");
+});
+
+test("recognition waiting updates report elapsed time without fabricated completed pages", (t) => {
+  const state = fixture(t);
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" }); state.acknowledge();
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  state.write("abcdef123456.request.json", { sources: [{ id: "S1" }, { id: "S2" }] });
+  host.phase = "processing"; host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
+  const status = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  status.task_progress.started_at = new Date(Date.now() - 45000).toISOString();
+  status.task_progress.updated_at = status.task_progress.started_at;
+  state.write(".status.json", status);
+  host.reconcile();
+  const updated = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  assert.match(updated.message, /已等待 45 秒/);
+  assert.deepEqual(updated.task_progress.completed_sources, []);
+  assert.equal(updated.task_progress.stage, "awaiting_acceptance");
+});
+
 test("managed listener host marks a killed child offline and never rewrites another session",
   { skip: process.platform !== "win32" }, async (t) => {
     const state = fixture(t);
@@ -534,6 +640,112 @@ test("managed listener host marks a killed child offline and never rewrites anot
     assert.equal(JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).message,
       "replacement marker");
   });
+
+test("session watch returns an unclaimed handoff to the current conversation only", { skip: process.platform !== "win32" }, (t) => {
+  const state = fixture(t, { dataLayout: true, prefix: "wcca-中文任务-" });
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  state.write("abcdef123456.request.json", { sources: [{ id: "S1" }] });
+  const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
+  const invoke = (mode, extra = []) => {
+    const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+      path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", mode,
+      "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId, ...extra],
+    { encoding: "utf8", timeout: 10000 });
+    assert.match(output, /^[\x00-\x7f]*$/);
+    return JSON.parse(output.trim());
+  };
+  const notification = invoke("Watch", ["-WatchSeconds", "1"]);
+  assert.equal(notification.result, "TRIGGER");
+  assert.equal(notification.request_id, "abcdef123456");
+  assert.equal(notification.dispatch_id, dispatch.dispatch_id);
+  assert.equal(notification.session_id, state.connection.sessionId);
+  assert.equal(notification.request_file, path.join(state.inbox, "abcdef123456.request.json"));
+  assert.equal(fs.existsSync(path.join(state.inbox, ".abcdef123456.progress.json")), false,
+    "A notification must not pretend the Agent has claimed the task");
+  invoke("Claim", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id]);
+  assert.equal(invoke("Watch", ["-WatchSeconds", "1"]).result, "WAIT_TIMEOUT");
+  state.connection.close();
+  assert.equal(invoke("Watch", ["-WatchSeconds", "1"]).result, "STOPPED");
+});
+
+test("session watch has one bounded waiter and releases its lock when the application closes", { skip: process.platform !== "win32", timeout: 20000 }, async (t) => {
+  const state = fixture(t, { dataLayout: true });
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  const args = ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", "Watch",
+    "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId, "-WatchSeconds", "10"];
+  const active = spawn("powershell.exe", args);
+  state.children.push(active);
+  let output = "";
+  active.stdout.on("data", chunk => { output += chunk; });
+  active.stderr.on("data", chunk => { output += chunk; });
+  const finished = new Promise((resolve, reject) => {
+    active.once("error", reject);
+    active.once("close", resolve);
+  });
+  await until(() => fs.existsSync(path.join(state.inbox, ".conversation-watch.lock")));
+  const duplicate = JSON.parse(execFileSync("powershell.exe", args, { encoding: "utf8", timeout: 10000 }).trim());
+  assert.equal(duplicate.result, "ALREADY_WATCHING");
+  state.connection.close();
+  assert.equal(await finished, 0, output);
+  assert.equal(JSON.parse(output.trim()).result, "STOPPED");
+  fs.rmSync(path.join(state.inbox, ".conversation-watch.lock"));
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  const reusedArgs = args.map(argument => argument === duplicate.session_id ? state.connection.sessionId : argument);
+  reusedArgs[reusedArgs.length - 1] = "1";
+  assert.equal(JSON.parse(execFileSync("powershell.exe", reusedArgs,
+    { encoding: "utf8", timeout: 10000 }).trim()).result, "WAIT_TIMEOUT");
+});
+
+test("session watch stops for a replaced owner without touching the new session", { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
+  const state = fixture(t, { dataLayout: true });
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  const active = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", "Watch",
+    "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId, "-WatchSeconds", "10"]);
+  state.children.push(active);
+  let output = "";
+  active.stdout.on("data", chunk => { output += chunk; });
+  active.stderr.on("data", chunk => { output += chunk; });
+  const finished = new Promise((resolve, reject) => {
+    active.once("error", reject);
+    active.once("close", resolve);
+  });
+  await until(() => fs.existsSync(path.join(state.inbox, ".conversation-watch.lock")));
+  const next = new BackendConnection(state.inbox);
+  next.start(ownerCreatedAt, { executionMode: "app-owned" });
+  state.write(".status.json", { session_id: next.sessionId, message: "replacement marker" });
+  assert.equal(await finished, 0, output);
+  assert.equal(JSON.parse(output.trim()).result, "STOPPED");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).message,
+    "replacement marker");
+});
+
+test("task claim and source progress are explicit, scoped and reject duplicate takeover", { skip: process.platform !== "win32" }, (t) => {
+  const state = fixture(t, { dataLayout: true });
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" }); state.acknowledge();
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  state.write("abcdef123456.request.json", { type: "joint", sources: [{ id: "S1" }, { id: "S2" }] });
+  host.phase = "processing";
+  const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
+  const invoke = (mode, extra = []) => JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", mode,
+    "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId,
+    "-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id, ...extra], { encoding: "utf8", timeout: 15000 }).trim());
+  const claim = invoke("Claim");
+  assert.equal(claim.result, "CLAIMED");
+  assert.equal(invoke("Claim").result, "ALREADY_CLAIMED");
+  invoke("Progress", ["-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", "S1"]);
+  host.reconcile();
+  const status = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
+  assert.equal(status.task_progress.stage, "source_complete");
+  assert.deepEqual(status.task_progress.completed_sources, ["S1"]);
+  state.connection.close();
+  assert.equal(invoke("Progress", ["-ClaimId", claim.claim_id, "-Stage", "building_model"]).result, "STOPPED");
+});
 
 test("session record reads do not block atomic updates", { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
   const state = fixture(t, { dataLayout: true });

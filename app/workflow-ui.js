@@ -1,0 +1,706 @@
+/* global ComponentWorkspace, state, overlay, $, log, drawOverlay, extractComponents, collectOverlayComponents, collectOverlayIssues, blockIssueLocations, renderJointControls, applyResultsJson, jumpToLocation, updateOverlayPanels */
+(function () {
+  const api = ComponentWorkspace;
+  const workflow = { enabled: false, workspace: null, file: null, currentId: null,
+    previousId: null, panelId: null, panelReadonly: false, panelWorkspace: null, pinned: false, busy: false,
+    failure: "", comparison: null, selectedDifference: null };
+  const hints = {
+    "p-temp-min": "分析温度下限。当前影响电阻温漂；不代表所有芯片温度特性均已建模。正式分析需要工况依据。",
+    "p-temp-max": "分析温度上限。与参考温度共同确定电阻温漂范围，当前主要用于 Buck 反馈电阻。",
+    "p-rtol": "电阻容差比例，例如 0.01 表示 1%。仅作为缺少单独容差时的显式批量规则，不覆盖器件已有规格。",
+    "p-tcr": "单位 ppm/°C。当前主要用于 Buck 反馈电阻。没有器件依据时，正式模式不会自动采用经验值。",
+    "p-aging": "电阻老化漂移比例，例如 0.001 表示 0.1%。应对应项目寿命、工况和验证依据。",
+    "p-load": "单位 A。当前主要影响电荷泵和串联元件压降，不会自动重新建模所有稳压器负载特性。",
+  };
+  const icons = () => window.lucide?.createIcons();
+  const currentRun = () => workflow.workspace?.runs.find(run => run.id === workflow.currentId);
+  const latestRun = () => workflow.workspace?.runs.at(-1);
+  function comparison() {
+    let previous = workflow.workspace?.runs.find(run => run.id === workflow.previousId);
+    const current = currentRun();
+    if (!current) { workflow.comparison = null; return null; }
+    const form = settingsFromForm();
+    const pending = current.id === latestRun()?.id && (workflow.workspace.revision !== current.revision ||
+      JSON.stringify(form) !== JSON.stringify(current.settings));
+    if (!previous && pending) previous = current;
+    if (!previous) { workflow.comparison = null; return null; }
+    const signature = JSON.stringify([workflow.workspace.revision, form, pending]);
+    if (workflow.comparison?.previous === previous && workflow.comparison?.savedCurrent === current &&
+        workflow.comparison?.signature === signature) return workflow.comparison;
+    const draft = pending ? { ...api.beginRun(workflow.workspace, form), number: current.number,
+      results: current.results, id: current.id } : current;
+    const changes = api.compareRuns(workflow.workspace, previous, draft);
+    if (pending) changes.results = [];
+    const parameters = new Map(changes.parameters.map(change => [change.id, change]));
+    const results = new Map(changes.results.filter(change => change.tp_id)
+      .map(change => [JSON.stringify([change.block_id, change.tp_id]), change]));
+    const states = new Set(changes.results.filter(change => !change.tp_id || !change.before || !change.after ||
+      JSON.stringify(change.before_issues) !== JSON.stringify(change.after_issues)).map(change => change.block_id));
+    workflow.comparison = { previous, current: draft, savedCurrent: current, signature, pending, changes, parameters, results, states };
+    workflow.selectedDifference = null;
+    return workflow.comparison;
+  }
+  function selectedChange(component) {
+    const difference = comparison();
+    if (!difference) return null;
+    const id = JSON.stringify([component.board_id, api.canonicalRef(component.ref)]);
+    if (overlay.layers?.parameters && difference.parameters.has(id)) return { type: "parameters", id };
+    const resultId = JSON.stringify([component.blockId, component.ref]);
+    if (overlay.layers?.results && difference.results.has(resultId)) return { type: "results", id: resultId };
+    const state = difference.changes.results.find(change => change.block_id === component.blockId && difference.states.has(component.blockId));
+    return overlay.layers?.results && state ? { type: "results", id: state.id } : null;
+  }
+
+  function changeNumber(component) {
+    const selected = selectedChange(component);
+    const difference = comparison();
+    if (!selected || !difference) return 0;
+    const parameters = difference.changes.parameters;
+    return selected.type === "parameters" ? parameters.findIndex(change => change.id === selected.id) + 1
+      : parameters.length + difference.changes.results.findIndex(change => change.id === selected.id) + 1;
+  }
+
+  function changeMarker(model, selected) {
+    return collectOverlayComponents(model, overlay.sourceId).find(component => selected.type === "parameters"
+      ? JSON.stringify([component.board_id, api.canonicalRef(component.ref)]) === selected.id
+      : JSON.stringify([component.blockId, component.ref]) === selected.id);
+  }
+
+  function changeValue(value, unit = "") {
+    if (value === null || value === undefined || value === "") return "未提供";
+    if (typeof value === "boolean") return value ? "是" : "否";
+    if (typeof value === "object") {
+      if (Object.hasOwn(value, "nominal")) return `${value.nominal} V / 容差 ${value.tolerance ?? "未提供"}`;
+      return JSON.stringify(value);
+    }
+    return `${typeof value === "number" ? Number(value.toPrecision(8)) : value}${unit ? " " + unit : ""}`;
+  }
+
+  function drawConnector() {
+    const line = $("comparison-change-connector");
+    const detail = $("comparison-change-detail");
+    if (!line || !detail) return;
+    line.classList.add("hidden"); detail.classList.add("hidden");
+    const difference = comparison();
+    const selected = workflow.selectedDifference;
+    if (!difference || !selected || !overlay.layers?.[selected.type]) return;
+    const change = selected.type === "parameters" ? difference.parameters.get(selected.id)
+      : difference.changes.results.find(item => item.id === selected.id);
+    if (!change) return;
+    const before = changeMarker(difference.previous.extraction, selected);
+    const after = changeMarker(difference.current.extraction, selected);
+    detail.replaceChildren();
+    const title = document.createElement("strong");
+    title.textContent = `${change.ref || change.tp_id || change.block_id} · 第 ${difference.previous.number} 轮 → 第 ${difference.current.number} 轮`;
+    detail.appendChild(title);
+    const actions = document.createElement("div"); actions.className = "comparison-change-actions";
+    for (const [side, marker, icon, label] of [["before", before, "history", "查看旧版属性"], ["after", after, "square-pen", "查看新版属性"]]) {
+      if (!marker || ["testpoint", "connection"].includes(marker.role)) continue;
+      const button = document.createElement("button"); button.type = "button"; button.className = "icon-button ghost";
+      button.title = label; button.setAttribute("aria-label", label); button.dataset.differenceProperties = side;
+      button.innerHTML = `<i data-lucide="${icon}"></i>`;
+      button.onclick = event => openComponent(marker, event, side === "before" ? difference.previous : false);
+      actions.appendChild(button);
+    }
+    detail.appendChild(actions);
+    icons();
+    const addLine = text => { const row = document.createElement("p"); row.textContent = text; detail.appendChild(row); };
+    if (selected.type === "parameters") {
+      for (const field of change.fields) addLine(`${field.label}：${changeValue(field.before, field.unit)} → ${changeValue(field.after, field.unit)}`);
+      const points = change.block_ids.flatMap(id => difference.current.results[id] || []);
+      const issues = (difference.current.results._issues || []).filter(issue => change.block_ids.includes(issue.block_id));
+      if (difference.pending) addLine("参数已修改，待重新分析；没有新的计算结果");
+      else if (!change.fields.some(field => field.engine)) addLine("未参与当前计算模型");
+      else if (!points.length && issues.length) addLine("新轮次仍无法计算：" + issues[0].reason);
+      else if (!difference.changes.results.some(item => change.block_ids.includes(item.block_id))) addLine("计算结果未变化");
+    } else {
+      const interval = (result, issues) => result ? `${changeValue(result.eva_min)} ~ ${changeValue(result.eva_max)} ${result.unit || "V"}`
+        : "无法计算" + (issues[0]?.reason ? "：" + issues[0].reason : "／无数值结果");
+      addLine("旧：" + interval(change.before, change.before_issues));
+      addLine("新：" + interval(change.after, change.after_issues));
+    }
+    detail.classList.remove("hidden");
+    detail.style.left = ""; detail.style.transform = ""; detail.style.maxWidth = "";
+    const surface = $("overlay-workspace").getBoundingClientRect();
+    const panel = $("component-popover");
+    if (!panel.classList.contains("hidden")) {
+      const bounds = panel.getBoundingClientRect();
+      const information = detail.getBoundingClientRect();
+      if (information.right > bounds.left && information.left < bounds.right &&
+          information.bottom > bounds.top && information.top < bounds.bottom) {
+        detail.style.left = "12px"; detail.style.transform = "none";
+        detail.style.maxWidth = Math.max(100, Math.min(390, bounds.left - surface.left - 24)) + "px";
+      }
+    }
+    if (!workflow.previousId) return;
+    if (!before || !after) { addLine(!before ? "旧轮次当前页无对应定位" : "新轮次当前页无对应定位"); return; }
+    const endpoint = (canvas, marker, right) => {
+      const bounds = canvas.getBoundingClientRect();
+      const clip = canvas.parentElement.getBoundingClientRect();
+      const [left, top, width, height] = marker.bbox;
+      const x = bounds.left + (left + (right ? width : 0)) * overlay.scale;
+      const y = bounds.top + (top + height / 2) * overlay.scale;
+      if (x < clip.left || x > clip.right || y < clip.top || y > clip.bottom) return null;
+      return { x: x - surface.left, y: y - surface.top };
+    };
+    const start = endpoint($("comparison-canvas"), before, true);
+    const end = endpoint(overlay.canvas, after, false);
+    if ([start, end].some(point => !point || point.x < 0 || point.y < 0 || point.x > surface.width || point.y > surface.height)) return;
+    const middle = (start.x + end.x) / 2;
+    line.setAttribute("viewBox", `0 0 ${surface.width} ${surface.height}`);
+    line.querySelector("path").setAttribute("d", `M ${start.x} ${start.y} C ${middle} ${start.y}, ${middle} ${end.y}, ${end.x} ${end.y}`);
+    line.classList.remove("hidden");
+  }
+
+  function selectDifference(component) {
+    const selected = selectedChange(component);
+    workflow.selectedDifference = selected;
+    if (selected) {
+      if (window.matchMedia("(max-width: 900px)").matches && overlay.detailsVisible) {
+        overlay.detailsVisible = false; updateOverlayPanels();
+      }
+      const difference = comparison();
+      const marker = changeMarker(difference.current.extraction, selected) || changeMarker(difference.previous.extraction, selected);
+      if (marker) for (const wrapper of document.querySelectorAll(".overlay-canvas-wrapper,.comparison-canvas-wrapper")) {
+        wrapper.scrollLeft = Math.max(0, marker.bbox[0] * overlay.scale - wrapper.clientWidth / 2 + marker.bbox[2] * overlay.scale / 2);
+        wrapper.scrollTop = Math.max(0, marker.bbox[1] * overlay.scale - wrapper.clientHeight / 2 + marker.bbox[3] * overlay.scale / 2);
+      }
+    }
+    drawConnector();
+  }
+
+  async function focusDifference(component) {
+    const selected = selectedChange(component);
+    if (!selected) { selectDifference(component); return false; }
+    if (JSON.stringify(selected) === JSON.stringify(workflow.selectedDifference) &&
+        !$("comparison-change-detail").classList.contains("hidden")) return false;
+    if (!await savePanel()) return true;
+    $("component-popover").classList.add("hidden");
+    selectDifference(component);
+    return true;
+  }
+  const error = value => { $("workflow-status").textContent = value.message || String(value); log(value.message || String(value)); };
+  const setBusy = value => {
+    workflow.busy = value;
+    $("btn-reanalyze").disabled = value || !workflow.workspace;
+    $("component-save").disabled = value || workflow.panelReadonly;
+    for (const input of $("component-fields").querySelectorAll("input,select,button")) input.disabled = value || workflow.panelReadonly;
+    $("current-round").disabled = value;
+    $("previous-round").disabled = value;
+  };
+
+  function settingsFromForm() {
+    return { tempMin: $("p-temp-min").value, tempMax: $("p-temp-max").value,
+      rTol: $("p-rtol").value, tcr: $("p-tcr").value, aging: $("p-aging").value, load: $("p-load").value,
+      mode: $("analysis-mode").value, reference: $("parameter-reference").value.trim() };
+  }
+
+  function applyDraft() {
+    if (!workflow.workspace) return;
+    overlay.data = api.effectiveExtraction(workflow.workspace);
+    $("json-text").value = JSON.stringify(overlay.data, null, 2);
+    extractComponents();
+    renderJointControls();
+    renderSearch();
+    drawOverlay();
+    refreshRounds();
+  }
+
+  function refreshRounds() {
+    const runs = workflow.workspace?.runs || [];
+    for (const [id, selected] of [["current-round", workflow.currentId], ["previous-round", workflow.previousId]]) {
+      const select = $(id);
+      select.replaceChildren();
+      if (id === "previous-round") select.add(new Option("不对比", ""));
+      for (const run of runs) select.add(new Option(`第 ${run.number} 轮 · ${run.settings.mode === "strict" ? "正式" : "试算"}`, run.id));
+      select.value = selected || "";
+      select.disabled = workflow.busy || !runs.length;
+    }
+    $("btn-generate-report").disabled = workflow.busy || !currentRun();
+    const run = currentRun();
+    if (run) $("workflow-status").textContent = workflow.workspace.revision !== run.revision ||
+      JSON.stringify(settingsFromForm()) !== JSON.stringify(run.settings)
+      ? `第 ${run.number} 轮结果 · 参数已修改，待重新分析`
+      : `第 ${run.number} 轮 · ${run.results._analysis_status === "complete" ? "计算完成" : run.results._analysis_status === "unavailable"
+        ? "不可计算：请补充有据参数或受支持的电路模型" : "存在缺项或不可计算项"}`;
+    else $("workflow-status").textContent = "待首次分析";
+    $("btn-reanalyze").disabled = workflow.busy || !workflow.workspace;
+    $("btn-reanalyze").textContent = runs.length ? "再次分析" : "开始分析";
+    const previous = runs.find(item => item.id === workflow.previousId);
+    $("comparison-pane").classList.toggle("hidden", !previous);
+    $("overlay-workspace").classList.toggle("comparing", Boolean(previous));
+    if (previous) {
+      const difference = comparison();
+      const before = Object.values(previous.results).filter(Array.isArray).flat().filter(point => point.tp_id);
+      const after = Object.values(run?.results || {}).filter(Array.isArray).flat().filter(point => point.tp_id);
+      const risksBefore = before.filter(point => point.warnings?.length).length + (previous.results._issues || []).length;
+      const risksAfter = after.filter(point => point.warnings?.length).length + (run?.results._issues || []).length;
+      $("comparison-title").textContent = `第 ${previous.number} 轮 · 只读 · 参数变化 ${difference.changes.parameters.length} · 结果变化 ${difference.changes.results.length} · 问题 ${risksBefore} → ${risksAfter}`;
+    }
+    if (workflow.failure) $("workflow-status").textContent = `本轮失败，上一轮结果保留：${workflow.failure}`;
+    renderSupplyInputs();
+  }
+
+  function showRun(id) {
+    const run = workflow.workspace.runs.find(item => item.id === id);
+    if (!run) return;
+    workflow.currentId = id;
+    overlay.data = run.extraction;
+    applyResultsJson(JSON.stringify(run.results));
+    extractComponents();
+    renderJointControls();
+    renderSearch();
+    drawOverlay();
+    refreshRounds();
+    drawComparison();
+  }
+
+  async function analyze() {
+    if (!workflow.workspace || workflow.busy) return;
+    if (!await savePanel()) return;
+    if ((api.effectiveExtraction(workflow.workspace).connections || []).some(link => link.status === "pending")) {
+      error(new Error("跨图连接仍待确认，请先在连接列表核对"));
+      return;
+    }
+    setBusy(true);
+    workflow.failure = "";
+    $("workflow-status").textContent = "本轮正在计算，上一轮结果保留";
+    const settings = settingsFromForm();
+    const previous = latestRun();
+    log(`[计算] 开始第 ${workflow.workspace.runs.length + 1} 轮${settings.mode === "strict" ? "正式分析" : "方案试算"}；校验参数来源并调用 Python 引擎`);
+    try {
+      const workspace = await window.wcca.analyzeWorkspace(workflow.file, workflow.workspace.revision, settings);
+      if (workflow.file !== state.jsonPath) return;
+      workflow.workspace = workspace;
+      workflow.previousId = previous?.id || null;
+      showRun(workspace.runs.at(-1).id);
+      const completed = workspace.runs.at(-1);
+      const points = Object.entries(completed.results).filter(([id, value]) => !id.startsWith("_") && Array.isArray(value))
+        .reduce((count, [, value]) => count + value.length, 0);
+      log(`[计算] 第 ${completed.number} 轮完成：${points} 个 TP 数值、${completed.results._issues?.length || 0} 项缺项或不可计算项；快照已保存`);
+      $("component-popover").classList.add("hidden");
+    } catch (failure) { workflow.failure = failure.message; log(`[计算] 本轮失败，上一轮结果保留：${failure.message}`); error(failure); }
+    finally { setBusy(false); refreshRounds(); }
+  }
+
+  function sourceText(property) {
+    if (property.conflict) return "来源冲突，待确认";
+    if (property.value === null) return "未提供";
+    const labels = { schematic: "原图", bom: "BOM", user: "工程师调整", manual: "已核实调整", proposal: "方案假设", datasheet: "规格书" };
+    return `${labels[property.source?.kind] || "待核实来源"}${property.source?.reference ? " · " + property.source.reference : ""}`;
+  }
+
+  function renderPanel() {
+    const workspace = workflow.panelWorkspace || workflow.workspace;
+    if (!workspace || !workflow.panelId) return;
+    const device = api.components(workspace).find(item => item.id === workflow.panelId);
+    if (!device) return;
+    $("component-title").textContent = device.ref;
+    $("component-round").textContent = workflow.panelReadonly ? "历史轮次 · 只读" : "当前调整草稿";
+    $("component-fields").replaceChildren();
+    $("component-error").textContent = "";
+    for (const property of api.properties(workspace, device.id)) {
+      const row = document.createElement("div");
+      row.className = "component-property";
+      const label = document.createElement("label");
+      label.textContent = `${property.label}${property.unit ? ` (${property.unit})` : ""}`;
+      const input = ["boolean", "choice"].includes(property.type) ? document.createElement("select") : document.createElement("input");
+      input.dataset.property = property.key;
+      if (property.type === "boolean") {
+        input.add(new Option("未提供", "")); input.add(new Option("是", "true")); input.add(new Option("否", "false"));
+      } else if (property.type === "choice") {
+        for (const [value, label] of Object.entries(property.choices)) input.add(new Option(label, value));
+      } else input.type = property.type === "number" ? "number" : "text";
+      if (property.type === "number") input.step = "any";
+      input.value = property.value === null ? "" : String(property.value);
+      input.placeholder = "未提供";
+      input.disabled = workflow.panelReadonly || workflow.busy;
+      input.dataset.original = input.value;
+      input.dataset.baseline = property.baseline === null ? "" : String(property.baseline);
+      label.appendChild(input);
+      const reset = document.createElement("button");
+      reset.type = "button"; reset.className = "icon-button ghost";
+      reset.dataset.resetFor = property.key;
+      reset.setAttribute("aria-label", `恢复 ${property.label} 最初识别值`);
+      reset.title = "恢复最初识别值";
+      reset.innerHTML = '<i data-lucide="rotate-ccw"></i>';
+      reset.hidden = !property.modified || workflow.panelReadonly;
+      input.oninput = () => { reset.hidden = workflow.panelReadonly || input.value === input.dataset.baseline; };
+      reset.onclick = () => { input.value = input.dataset.baseline; input.dataset.reset = "true"; reset.hidden = true; };
+      const source = document.createElement("small");
+      source.className = property.conflict ? "issue-warning" : "muted";
+      source.textContent = `${property.engine ? "计算输入" : "资料属性"} · ${sourceText(property)}`;
+      row.append(label, reset, source);
+      $("component-fields").appendChild(row);
+    }
+    $("component-save").disabled = workflow.panelReadonly || workflow.busy;
+    icons();
+  }
+
+  async function savePanel() {
+    if (!workflow.enabled || !workflow.panelId || workflow.panelReadonly || $("component-popover").classList.contains("hidden")) return true;
+    const edits = [];
+    try {
+      const definitions = api.properties(workflow.workspace, workflow.panelId);
+      for (const input of $("component-fields").querySelectorAll("[data-property]")) {
+        if (input.value === input.dataset.original && input.dataset.reset !== "true") continue;
+        const definition = definitions.find(item => item.key === input.dataset.property);
+        const reset = input.dataset.reset === "true" && input.value === input.dataset.baseline;
+        const value = input.value === "" ? null : definition.type === "number" ? Number(input.value)
+          : definition.type === "boolean" ? input.value === "true" : input.value;
+        edits.push({ id: workflow.panelId, key: definition.key, reset, value });
+      }
+      if (!edits.length) return true;
+      workflow.workspace = await window.wcca.saveWorkspace(workflow.file, workflow.workspace.revision, edits);
+      applyDraft();
+      renderPanel();
+      $("component-save-status").textContent = "已保存 · 待重新计算";
+      return true;
+    } catch (failure) { $("component-error").textContent = failure.message; return false; }
+  }
+
+  async function openComponent(marker, event, readonly = false) {
+    if (!workflow.enabled || !workflow.workspace || !await savePanel()) return;
+    const run = typeof readonly === "object" ? readonly : currentRun();
+    workflow.panelReadonly = Boolean(readonly) || Boolean(run && run.id !== latestRun()?.id);
+    workflow.panelWorkspace = workflow.panelReadonly && run
+      ? { ...workflow.workspace, overrides: run.overrides || {} } : null;
+    const candidates = api.components(workflow.panelWorkspace || workflow.workspace);
+    const device = candidates.find(item => (!marker.board_id || item.board === marker.board_id) && item.members.some(member => member.component.ref === marker.ref &&
+      (!marker.blockId || member.block_id === marker.blockId))) || candidates.find(item => item.ref === api.canonicalRef(marker.ref));
+    if (!device) return;
+    workflow.panelId = device.id;
+    if (!workflow.panelReadonly && device.locations.length) {
+      const location = device.locations.find(item => item.source_id === overlay.sourceId &&
+        (!marker.bbox || JSON.stringify(item.bbox) === JSON.stringify(marker.bbox))) || device.locations[0];
+      jumpToLocation({ ...location, blockId: marker.blockId || marker.block_id }, JSON.stringify(["device", device.id, location.source_id]));
+    }
+    renderPanel();
+    const panel = $("component-popover");
+    panel.classList.remove("hidden");
+    const width = Math.min(380, window.innerWidth - 24);
+    panel.style.width = width + "px";
+    const height = Math.min(panel.getBoundingClientRect().height, window.innerHeight - 24);
+    panel.style.left = Math.max(12, Math.min(event?.clientX + 16 || window.innerWidth - width - 16, window.innerWidth - width - 12)) + "px";
+    panel.style.top = Math.max(12, Math.min(event?.clientY + 12 || 80, window.innerHeight - height - 12)) + "px";
+    panel.classList.toggle("pinned", workflow.pinned);
+    drawConnector();
+  }
+
+  function constrainPanel() {
+    const panel = $("component-popover");
+    if (panel.classList.contains("hidden")) return;
+    panel.style.width = Math.min(380, window.innerWidth - 24) + "px";
+    if (workflow.pinned) { panel.style.left = ""; return; }
+    const bounds = panel.getBoundingClientRect();
+    panel.style.left = Math.max(12, Math.min(bounds.left, window.innerWidth - bounds.width - 12)) + "px";
+    panel.style.top = Math.max(12, Math.min(bounds.top, window.innerHeight - bounds.height - 12)) + "px";
+  }
+
+  function renderSearch() {
+    if (!workflow.workspace) return;
+    const query = $("bom-search").value.trim().toLowerCase();
+    const matches = api.components(workflow.workspace).filter(device => {
+      const values = api.properties(workflow.workspace, device.id).map(property => property.value).join(" ");
+      return `${device.ref} ${device.members.map(member => member.component.ref).join(" ")} ${values}`.toLowerCase().includes(query);
+    });
+    $("component-search-results").replaceChildren();
+    for (const device of matches.slice(0, 100)) {
+      const button = document.createElement("button");
+      button.className = "ghost component-result";
+      button.dataset.componentId = device.id;
+      const fields = api.properties(workflow.workspace, device.id);
+      button.textContent = `${device.ref} · ${fields.find(property => property.key === "part_number")?.value || fields.find(property => property.key === "part")?.value || "未提供型号"}${device.locations.length ? "" : " · 未定位"}`;
+      button.onclick = async event => {
+        if (!await savePanel()) return;
+        if (device.locations[0]) jumpToLocation(device.locations[0]);
+        await openComponent({ ref: device.ref }, event);
+      };
+      $("component-search-results").appendChild(button);
+    }
+  }
+
+  function renderSupplyInputs() {
+    const container = $("workflow-supply-inputs");
+    container.replaceChildren();
+    if (!workflow.workspace) return;
+    const model = api.effectiveExtraction(workflow.workspace);
+    const unresolved = new Set((currentRun()?.results._issues || []).filter(issue =>
+      ["missing_input", "unverified_parameters"].includes(issue.code)).map(issue => issue.block_id));
+    for (const block of model.blocks || []) {
+      if (!unresolved.has(block.id) && !workflow.workspace.inputChoices?.[block.id]) continue;
+      const connected = (model.connections || []).some(link => link.status === "confirmed" && link.to.block_id === block.id) ||
+        model.blocks.some(parent => parent.id !== block.id && parent.source_id === block.source_id && parent.output_net === block.input_net);
+      if (connected) continue;
+      const previous = model.external_inputs?.find(entry => entry.block_id === block.id) || {
+        nominal: model.vin_nom, tolerance: model.vin_tol, reference: model.input_reference };
+      const form = document.createElement("form"); form.className = "supply-input-form";
+      const title = document.createElement("strong"); title.textContent = `${block.id} · ${block.input_net} 输入依据`;
+      form.appendChild(title);
+      const inputs = {};
+      for (const [key, label, type] of [["nominal", "标称电压 V", "number"], ["tolerance", "容差比例", "number"], ["reference", "输入范围依据", "text"]]) {
+        const row = document.createElement("label"); row.textContent = label;
+        const input = document.createElement("input"); input.type = type; input.step = "any";
+        input.value = previous[key] ?? ""; input.required = true; inputs[key] = input; row.appendChild(input); form.appendChild(row);
+      }
+      const save = document.createElement("button"); save.textContent = "保存输入范围";
+      save.disabled = workflow.busy || Boolean(currentRun() && currentRun().id !== latestRun()?.id);
+      form.appendChild(save);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        await saveChoices({ inputs: { [block.id]: { nominal: Number(inputs.nominal.value),
+          tolerance: Number(inputs.tolerance.value), reference: inputs.reference.value.trim() } } });
+      };
+      container.appendChild(form);
+    }
+  }
+
+  function drawComparison() {
+    if (!workflow.enabled || !workflow.workspace || !overlay.img?.complete) return;
+    const previous = workflow.workspace.runs.find(run => run.id === workflow.previousId);
+    if (!previous) return;
+    const canvas = $("comparison-canvas");
+    canvas.width = overlay.img.naturalWidth; canvas.height = overlay.img.naturalHeight;
+    const issues = Object.fromEntries((previous.results._issues || []).map(issue => [issue.block_id, issue]));
+    const blockIssues = collectOverlayIssues(previous.extraction, issues);
+    const results = {};
+    for (const list of Object.values(previous.results.results || previous.results)) {
+      if (!Array.isArray(list)) continue;
+      for (const point of list) if (point.tp_id) results[point.block_id ? `${point.block_id}:${point.tp_id}` : point.tp_id] = point;
+    }
+    const view = { ...overlay, data: previous.extraction, canvas, ctx: canvas.getContext("2d"),
+      components: collectOverlayComponents(previous.extraction, overlay.sourceId), results, blockIssues,
+      issueFrames: (previous.extraction.blocks || []).filter(block => blockIssues[block.id])
+        .flatMap(block => blockIssueLocations(block, previous.extraction))
+        .filter(location => !previous.extraction.sources?.length || location.source_id === overlay.sourceId),
+      selectedLocation: null, selectedIssueBlockId: "", flashBlockId: "", blinkOn: true };
+    drawOverlay(null, view);
+    canvas.style.width = canvas.width * overlay.scale + "px";
+    canvas.style.height = canvas.height * overlay.scale + "px";
+    drawConnector();
+  }
+
+  async function openArchive(file) {
+    if (!workflow.enabled) return;
+    const workspace = await window.wcca.loadWorkspace(file);
+    if (state.jsonPath !== file) return;
+    workflow.file = file; workflow.workspace = workspace;
+    workflow.failure = "";
+    workflow.panelId = null; workflow.panelWorkspace = null;
+    document.body.classList.add("has-workspace");
+    overlay.data = api.effectiveExtraction(workspace);
+    workflow.currentId = workspace.runs.at(-1)?.id || null;
+    workflow.previousId = workspace.runs.at(-2)?.id || null;
+    const settings = workspace.runs.at(-1)?.settings;
+    if (settings) {
+      for (const [id, key] of [["p-temp-min", "tempMin"], ["p-temp-max", "tempMax"], ["p-rtol", "rTol"],
+        ["p-tcr", "tcr"], ["p-aging", "aging"], ["p-load", "load"], ["analysis-mode", "mode"], ["parameter-reference", "reference"]]) $(id).value = settings[key] || "";
+    }
+    applyDraft();
+    if (workflow.currentId) showRun(workflow.currentId);
+    else if (!(overlay.data.connections || []).some(link => link.status === "pending")) await analyze();
+  }
+
+  async function saveChoices(choices) {
+    try {
+      if (currentRun() && currentRun().id !== latestRun()?.id) throw new Error("历史轮次只读，请切回最新轮次调整");
+      if (!await savePanel()) return;
+      workflow.workspace = await window.wcca.saveWorkspace(workflow.file, workflow.workspace.revision, [], choices);
+      applyDraft();
+    } catch (failure) { error(failure); }
+  }
+
+  async function prepareNavigation() {
+    if (!workflow.enabled) return true;
+    if (workflow.busy) { error(new Error("本轮正在计算，请完成后再切换档案")); return false; }
+    return savePanel();
+  }
+
+  function reset() {
+    if (!workflow.enabled) return;
+    workflow.workspace = null; workflow.file = null; workflow.currentId = null; workflow.previousId = null; workflow.panelId = null;
+    workflow.comparison = null; workflow.selectedDifference = null; drawConnector();
+    $("component-popover").classList.add("hidden");
+    document.body.classList.remove("has-workspace");
+  }
+
+  async function submitSources(sequence) {
+    const base = state.pdfSelection ? state.previewSources : state.imagePaths.map(imagePath => ({
+      imagePath, name: imagePath.split(/[\\/]/).pop() }));
+    const sources = [...base, ...state.additionalSources].map(source => {
+      const key = source.pdf ? `${source.pdf.doc_fp}:${source.pdf.page_no}` : source.imagePath;
+      return { imagePath: source.imagePath, name: source.name, pdf: source.pdf,
+        purpose: state.sourcePurposes[key] || source.purpose || "circuit" };
+    });
+    const result = await window.wcca.sendSourcesToCopilot(sources.filter(source => source.purpose !== "ignore"));
+    if (state.sourceSequence !== sequence) return;
+    state.activeTask = result.fingerprint; state.awaitingSubmit = false;
+    if (result.status) handleStatus(result.status);
+    $("workflow-status").textContent = "识别已提交，等待电路和 BOM 结果";
+    const submitted = sources.filter(source => source.purpose !== "ignore");
+    log(`[识别] 已提交 ${submitted.filter(source => source.purpose === "circuit").length} 张电路图、${submitted.filter(source => source.purpose === "bom").length} 张 BOM；等待实际接管`);
+    if (result.alreadyDone) await loadJson(result.existingJson);
+  }
+
+  async function addBom() {
+    try {
+      if (workflow.workspace) throw new Error("当前任务已有识别基线；请先选择新电路图后再添加 BOM");
+      if (!state.pdfSelection && !state.imagePaths.length) throw new Error("请先选择电路图，再添加关联的 BOM");
+      const file = await window.wcca.pickFile([{ name: "BOM PDF 或图片", extensions: ["pdf", "png", "jpg", "jpeg", "bmp"] }]);
+      if (!file) return;
+      const sequence = state.sourceSequence;
+      if (/\.pdf$/i.test(file)) {
+        const info = await window.wcca.pdfOpen(file);
+        pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
+        const document = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(info.base64), value => value.charCodeAt(0)) }).promise;
+        try {
+          for (let pageNo = 1; pageNo <= document.numPages; pageNo++) {
+            if (sequence !== state.sourceSequence) return;
+            $("workflow-status").textContent = `准备 BOM 第 ${pageNo}/${document.numPages} 页`;
+            const page = await document.getPage(pageNo);
+            const base = page.getViewport({ scale: 1 });
+            const viewport = page.getViewport({ scale: Math.min(2400 / base.width, 2400 / base.height, 3) });
+            const canvas = window.document.createElement("canvas"); canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+            const saved = await window.wcca.pdfSavePage(info.docFp, pageNo, canvas.toDataURL("image/png").split(",")[1], file);
+            state.additionalSources.push({ imagePath: saved.imagePath, name: `${file.split(/[\\/]/).pop()} · 第 ${pageNo} 页`,
+              purpose: "bom", pdf: { doc_fp: info.docFp, page_no: pageNo, name: file.split(/[\\/]/).pop() } });
+            canvas.width = 0; canvas.height = 0; page.cleanup();
+          }
+        } finally { await document.destroy(); }
+      } else state.additionalSources.push({ imagePath: file, name: file.split(/[\\/]/).pop(), purpose: "bom" });
+      state.awaitingSubmit = true;
+      renderSourceList();
+      $("workflow-status").textContent = `已添加 ${state.additionalSources.length} 张 BOM 来源`;
+    } catch (failure) { error(failure); }
+  }
+
+  window.WorkflowUI = { get enabled() { return workflow.enabled; }, get state() { return workflow; }, comparison,
+    selectDifference, focusDifference, drawConnector, changeNumber,
+    openArchive, openComponent, saveChoices, drawComparison, reset, analyze, submitSources, prepareNavigation };
+  window.wcca.workflowInfo().then(info => {
+    workflow.enabled = !info.legacy;
+    document.body.classList.toggle("legacy-workflow", info.legacy);
+    if (!workflow.enabled) return;
+    $("workflow-results").appendChild(document.querySelector("#tab-overlay .overlay-container"));
+    overlay.layers = { knowledge: false, unavailable: true, parameters: true, results: true };
+    try {
+      const saved = JSON.parse(localStorage.getItem("wcca-overlay-layers") || "null");
+      for (const key of Object.keys(overlay.layers)) if (typeof saved?.[key] === "boolean") overlay.layers[key] = saved[key];
+    } catch {}
+    for (const input of document.querySelectorAll("[data-overlay-layer]")) {
+      input.checked = overlay.layers[input.dataset.overlayLayer];
+      input.onchange = () => {
+        overlay.layers[input.dataset.overlayLayer] = input.checked;
+        try { localStorage.setItem("wcca-overlay-layers", JSON.stringify(overlay.layers)); } catch {}
+        overlay.hoverComp = null;
+        workflow.selectedDifference = null;
+        drawConnector();
+        drawOverlay(); drawComparison();
+      };
+    }
+    $("btn-copilot").textContent = "开始 WCCA 分析";
+    for (const [id, hint] of Object.entries(hints)) {
+      const label = $(id).parentElement;
+      const help = document.createElement("button");
+      help.type = "button"; help.className = "parameter-help icon-button ghost";
+      help.setAttribute("aria-label", "参数用途说明");
+      help.innerHTML = '<i data-lucide="circle-help"></i>';
+      const tooltip = document.createElement("span");
+      tooltip.className = "parameter-tooltip"; tooltip.setAttribute("role", "tooltip"); tooltip.textContent = hint;
+      tooltip.id = `${id}-help`;
+      help.setAttribute("aria-describedby", tooltip.id);
+      const position = () => {
+        const bounds = help.getBoundingClientRect(); tooltip.style.position = "fixed"; tooltip.style.right = "auto";
+        tooltip.style.left = Math.max(12, Math.min(bounds.left, window.innerWidth - 272)) + "px";
+        tooltip.style.top = Math.max(12, Math.min(bounds.bottom + 5, window.innerHeight - Math.max(120, tooltip.offsetHeight) - 12)) + "px";
+      };
+      help.addEventListener("mouseenter", position);
+      help.appendChild(tooltip); label.appendChild(help);
+    }
+    $("btn-reanalyze").onclick = analyze;
+    $("btn-retry-recognition").onclick = async () => {
+      try {
+        $("btn-retry-recognition").disabled = true;
+        handleStatus(await window.wcca.retryRecognition());
+        log("[识别] 已按用户操作重新发送识别请求，等待新的接管确认");
+      } catch (failure) { error(failure); }
+      finally { $("btn-retry-recognition").disabled = false; }
+    };
+    window.wcca.onStatusUpdate(status => {
+      const progress = status.progress;
+      $("btn-retry-recognition").classList.toggle("hidden", !(status.task_state === "error" && progress?.request_id));
+      if (progress && !workflow.busy && !workflow.workspace?.runs.length) {
+        $("workflow-status").textContent = status.message || progress.message;
+      }
+    });
+    $("btn-add-bom").onclick = addBom;
+    $("component-save").onclick = savePanel;
+    $("component-close").onclick = async () => { if (await savePanel()) $("component-popover").classList.add("hidden"); };
+    $("component-pin").onclick = () => {
+      workflow.pinned = !workflow.pinned; $("component-popover").classList.toggle("pinned", workflow.pinned);
+      $("component-pin").setAttribute("aria-pressed", String(workflow.pinned));
+      $("component-pin").title = workflow.pinned ? "取消固定" : "固定到侧边";
+    };
+    $("bom-search").oninput = renderSearch;
+    $("current-round").onchange = async () => {
+      if (!await savePanel()) { $("current-round").value = workflow.currentId; return; }
+      $("component-popover").classList.add("hidden");
+      showRun($("current-round").value);
+    };
+    $("previous-round").onchange = () => { workflow.previousId = $("previous-round").value; refreshRounds(); drawOverlay(); drawComparison(); };
+    $("btn-workflow-inputs").onclick = () => document.body.classList.toggle("show-workflow-inputs");
+    $("btn-generate-report").onclick = async () => {
+      try {
+        if (!await savePanel()) return;
+        const report = await window.wcca.reportWorkspace(workflow.file, workflow.currentId);
+        $("generated-report-path").textContent = report.path;
+        $("generated-report-content").innerHTML = mdToHtml(report.content);
+        $("generated-report").showModal();
+      } catch (failure) { error(failure); }
+    };
+    $("report-close").onclick = () => $("generated-report").close();
+    $("report-export").onclick = async () => {
+      try {
+        const file = await window.wcca.exportWorkspaceReport(workflow.file, workflow.currentId);
+        if (file) $("generated-report-path").textContent = file;
+      } catch (failure) { error(failure); }
+    };
+    for (const id of [...Object.keys(hints), "analysis-mode", "parameter-reference"]) $(id).addEventListener("input", () => {
+      refreshRounds(); drawOverlay(); drawComparison();
+    });
+    let synchronizing = false;
+    const currentView = document.querySelector(".overlay-canvas-wrapper");
+    const previousView = document.querySelector(".comparison-canvas-wrapper");
+    for (const [source, target] of [[currentView, previousView], [previousView, currentView]]) {
+      source.addEventListener("scroll", () => {
+        if (synchronizing || !workflow.previousId) return;
+        synchronizing = true; target.scrollLeft = source.scrollLeft; target.scrollTop = source.scrollTop;
+        requestAnimationFrame(() => { synchronizing = false; drawConnector(); });
+      });
+    }
+    $("comparison-canvas").onclick = async event => {
+      const run = workflow.workspace?.runs.find(item => item.id === workflow.previousId);
+      if (!run) return;
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const pointX = (event.clientX - bounds.left) / overlay.scale;
+      const pointY = (event.clientY - bounds.top) / overlay.scale;
+      for (const component of collectOverlayComponents(run.extraction, overlay.sourceId)) {
+        if (component.role === "connection") continue;
+        if (!overlayMarkerVisible(component, { ...overlay, data: run.extraction,
+          blockIssues: collectOverlayIssues(run.extraction, Object.fromEntries((run.results._issues || []).map(issue => [issue.block_id, issue]))) })) continue;
+        const [left, top, width, height] = component.bbox;
+        if (pointX >= left && pointX <= left + width && pointY >= top && pointY <= top + height) {
+          if (await focusDifference(component)) return;
+          await openComponent(component, event, run); return;
+        }
+      }
+    };
+    window.addEventListener("resize", () => { constrainPanel(); drawComparison(); });
+    window.addEventListener("keydown", async event => {
+      if (event.key !== "Escape" || $("generated-report").open) return;
+      if (!$("component-popover").classList.contains("hidden") && await savePanel()) $("component-popover").classList.add("hidden");
+    });
+    icons();
+  }).catch(error);
+})();

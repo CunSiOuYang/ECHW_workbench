@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from .config import WCCADefaults
-from .models import AnalysisUnavailable, Component
+from .models import AnalysisUnavailable, Component, verified_source
 
 
 @dataclass
@@ -24,9 +24,20 @@ class ResistorExtremes:
 def resistor_extremes(comp: Component, cfg: WCCADefaults) -> ResistorExtremes:
     if comp.value is None:
         raise AnalysisUnavailable("missing_parameters", f"电阻 {comp.ref} 缺少阻值")
+    if cfg.strict:
+        for key, fallback in [("value", None), ("tol", "r_tol"), ("tcr_ppm", "r_tcr_ppm"), ("aging", "r_aging")]:
+            value = getattr(comp, key)
+            if value is None and fallback and fallback in cfg.explicit_parameters and cfg.parameter_reference:
+                continue
+            if value is None or not verified_source(comp.parameter_sources.get(key)):
+                raise AnalysisUnavailable("unverified_parameters", f"电阻 {comp.ref} 的 {key} 缺少有依据的参数；不使用经验默认值")
+        if not cfg.parameter_reference:
+            raise AnalysisUnavailable("unverified_parameters", "分析温度工况缺少项目依据")
     tol = comp.tol if comp.tol is not None else cfg.r_tol
     tcr = comp.tcr_ppm if comp.tcr_ppm is not None else cfg.r_tcr_ppm
     aging = comp.aging if comp.aging is not None else cfg.r_aging
+    if not all(math.isfinite(value) for value in [comp.value, tol, tcr, aging]) or comp.value <= 0 or not 0 <= tol < 1 or tcr < 0 or not 0 <= aging < 1:
+        raise AnalysisUnavailable("invalid_parameters", f"电阻 {comp.ref} 参数范围无效")
 
     temp_shift = tcr * cfg.delta_t / 1e6  # ppm → 相对值
     shifts = {"初始误差": tol, "温漂": temp_shift, "老化": aging}

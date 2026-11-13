@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 
 const HEARTBEAT_TTL_MS = 10 * 60 * 1000;
 const MANAGED_HEARTBEAT_TTL_MS = 15000;
-const MAX_TASK_LEASE_MS = 15 * 60 * 1000;
+const MAX_LEGACY_TASK_LEASE_MS = 15 * 60 * 1000;
 
 function readJson(file) {
   try {
@@ -183,7 +183,7 @@ class BackendConnection {
         startup_dispatched: true,
         message: confirmed
           ? "Copilot 已确认本次启动,正在等待监听器重新挂载..."
-          : "本次启动请求已交给 Copilot,等待其实际检查并确认...",
+          : "本次启动请求已发送，等待分析助手实际检查并确认...",
       };
     }
     // Both Copilot's per-launch confirmation and a subsequently armed listener are required.
@@ -193,6 +193,11 @@ class BackendConnection {
 
     const worker = readJson(path.join(this.inbox, ".status.json"));
     if (!worker || worker.vscode_side?.listener_id !== ack.listener_id) return waiting;
+    if (request.execution_mode === "app-owned" && worker.session_id === this.sessionId &&
+        worker.system_state === "error" && worker.task_progress?.stage === "error") {
+      return { connection_state: "connected", system_state: "error", task_state: "error",
+        backlog_count: pending, progress: worker.task_progress, message: `识别未完成：${worker.message}` };
+    }
     let heartbeat;
     try {
       heartbeat = Date.parse(fs.readFileSync(
@@ -205,13 +210,15 @@ class BackendConnection {
     const lease = worker.task_lease;
     const leaseUpdatedAt = Date.parse(lease?.updated_at);
     const leaseExpiresAt = Date.parse(lease?.expires_at);
+    const leaseLifetimeValid = lease?.lifetime === "session" && lease.expires_at === null ||
+      lease?.lifetime !== "session" && Number.isFinite(leaseExpiresAt) &&
+      leaseExpiresAt > now && leaseExpiresAt - leaseUpdatedAt <= MAX_LEGACY_TASK_LEASE_MS;
     const processingLease = managed && worker.session_id === this.sessionId &&
       worker.system_state === "extracting" && lease?.session_id === this.sessionId &&
       lease.owner_pid === request.owner_pid &&
       lease.owner_started_at === request.owner_started_at &&
       Number.isFinite(leaseUpdatedAt) && leaseUpdatedAt >= this.startedAt &&
-      leaseUpdatedAt <= now + 5000 && Number.isFinite(leaseExpiresAt) &&
-      leaseExpiresAt > now && leaseExpiresAt - leaseUpdatedAt <= MAX_TASK_LEASE_MS;
+      leaseUpdatedAt <= now + 5000 && leaseLifetimeValid;
     const listenerAlive = worker.vscode_side.listener_alive === true &&
       Number.isFinite(age) && age >= -5000 &&
       age < (managed ? MANAGED_HEARTBEAT_TTL_MS : HEARTBEAT_TTL_MS);
@@ -236,9 +243,10 @@ class BackendConnection {
       task_state: worker.system_state === "error" ? "error" : processing ? "processing"
         : pending ? "queued" : "idle",
       backlog_count: pending,
+      progress: worker.task_progress || null,
       message: processing
         ? `已连接,正在处理任务${pending ? ` (待完成 ${pending} 项)` : ""}。${worker.message || ""}`
-        : pending ? `已连接,已提交 ${pending} 项任务,等待 Copilot 处理...`
+        : pending ? `已连接，已提交 ${pending} 项分析任务，等待识别服务接管...`
         : worker.message || "本次连接已确认,可以开始操作",
     };
   }

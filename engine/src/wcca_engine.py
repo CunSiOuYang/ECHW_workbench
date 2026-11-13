@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import topologies as topo
 from .config import WCCADefaults
-from .models import AnalysisIssue, AnalysisResults, AnalysisUnavailable, CircuitBlock, Extraction, RailRange, TPResult, TestPoint
+from .models import AnalysisIssue, AnalysisResults, AnalysisUnavailable, CircuitBlock, Extraction, RailRange, TPResult, TestPoint, verified_source
 
 KB_PATH = Path(__file__).resolve().parent / "kb.json"
 
@@ -27,8 +27,20 @@ def _has_role(block: CircuitBlock, role: str) -> bool:
 
 def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResult]:
     cfg = ctx.cfg
-    load_a = block.load_current_a or cfg.load_current_a
+    load_a = block.load_current_a if block.load_current_a is not None else cfg.load_current_a
+    if isinstance(load_a, bool) or not isinstance(load_a, (int, float)) or not math.isfinite(load_a) or load_a < 0:
+        raise AnalysisUnavailable("invalid_parameters", f"模块 {block.id} 的负载电流必须是非负有限数值")
+    if cfg.strict and (block.topology == "charge_pump_inverter" or _has_role(block, "series_element")):
+        if block.load_current_a is not None and verified_source(block.parameter_sources.get("load_current_a")):
+            load_a = block.load_current_a
+        elif "load_current_a" in cfg.explicit_parameters and cfg.parameter_reference:
+            load_a = cfg.load_current_a
+        else:
+            raise AnalysisUnavailable("unverified_parameters", f"模块 {block.id} 缺少有依据的负载电流，请补充模块依据或显式项目负载规则")
     input_rail = ctx.input_range(block.input_net)
+    for component in block.components:
+        if component.role == "regulator" and component.parameters.get("device_kind") not in {None, block.topology}:
+            raise AnalysisUnavailable("unsupported_model", f"器件 {component.ref} 类型与模块拓扑不符，请重新核对电路模型")
 
     # 输出网络上的 TP 走主拓扑;其余 TP 按附属元件(二极管/串阻)处理
     out_tps = [t for t in block.test_points if t.net == block.output_net]
@@ -92,12 +104,21 @@ def _prepare_single(extraction: Extraction):
         if matches:
             parents[block.id] = matches[0]
     external = {}
+    for entry in extraction.external_inputs if extraction.parameter_workflow else []:
+        if entry.get("block_id") not in originals or not isinstance(entry.get("nominal"), (int, float)) or entry["nominal"] == 0 or not math.isfinite(entry["nominal"]):
+            raise ValueError("Invalid external input voltage")
+        tolerance = entry.get("tolerance")
+        if not isinstance(tolerance, (int, float)) or not 0 <= tolerance < 1:
+            raise ValueError("Invalid external input tolerance")
+        nominal = entry["nominal"]
+        margin = abs(nominal) * tolerance
+        external[entry["block_id"]] = RailRange(f"input:{entry['block_id']}", nominal, nominal - margin, nominal + margin)
     if extraction.vin_nom is not None:
         if (isinstance(extraction.vin_nom, bool) or not math.isfinite(extraction.vin_nom)
                 or extraction.vin_nom == 0 or not 0 <= extraction.vin_tol < 1):
             raise ValueError("Invalid external input voltage or tolerance")
         for block in extraction.blocks:
-            if block.id not in parents:
+            if block.id not in parents and block.id not in external:
                 margin = abs(extraction.vin_nom) * extraction.vin_tol
                 external[block.id] = RailRange(f"input:{block.id}", extraction.vin_nom,
                                              extraction.vin_nom - margin, extraction.vin_nom + margin)
@@ -121,6 +142,8 @@ def _prepare_single(extraction: Extraction):
 
 def run(extraction: Extraction, cfg: WCCADefaults,
         kb: dict | None = None) -> AnalysisResults:
+    if not all(math.isfinite(value) for value in [cfg.temp_min, cfg.temp_max, cfg.ref_temp]) or cfg.temp_min > cfg.temp_max:
+        raise ValueError("分析温度范围无效")
     ctx = topo.AnalysisContext(
         cfg=cfg,
         kb=kb or load_kb(),
@@ -144,6 +167,11 @@ def run(extraction: Extraction, cfg: WCCADefaults,
                 raise AnalysisUnavailable("upstream_unavailable", f"上游模块 {upstream} 无有效输出，当前模块及其下游无法计算")
             if not upstream and block.id not in external:
                 raise AnalysisUnavailable("missing_input", f"输入 {original.input_net} 缺少已确认的上游连接或有依据的外部电压范围；当前提取模型信息不足，不能据此断言全部原图均未包含")
+            if cfg.strict and not upstream:
+                supplied = next((entry for entry in extraction.external_inputs if entry.get("block_id") == block.id), None)
+                reference = supplied.get("reference") if supplied else extraction.input_reference
+                if not reference:
+                    raise AnalysisUnavailable("unverified_parameters", f"模块 {block.id} 的外部电源范围缺少原图、项目或验证依据")
             tp_results = analyze_block(block, ctx)
         except (AnalysisUnavailable, KeyError) as error:
             code = error.code if isinstance(error, AnalysisUnavailable) else "missing_parameters"

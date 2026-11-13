@@ -29,24 +29,29 @@ from src.wcca_engine import run as wcca_run
 
 
 def _apply_overrides(cfg, args) -> None:
+    cfg.strict = getattr(args, "strict", False)
+    cfg.parameter_reference = getattr(args, "parameter_reference", "") or ""
     for arg_name, attr in [("temp_min", "temp_min"), ("temp_max", "temp_max"),
                            ("r_tol", "r_tol"), ("tcr", "r_tcr_ppm"),
                            ("aging", "r_aging"), ("load", "load_current_a")]:
         val = getattr(args, arg_name, None)
         if val is not None:
             setattr(cfg, attr, val)
+            cfg.explicit_parameters.add(attr)
 
 
-def _write_results_json(report_path: str, results: dict, model: dict | None = None) -> str:
+def _write_results_json(report_path: str, results: dict, model: dict | None = None, settings: dict | None = None) -> str:
     """在报告旁输出机器可读 .wcca.json,供 Electron 叠加视图消费
     (TP 电压范围 / 误差来源 / 警告)。"""
     p = Path(report_path).with_suffix(".json")
     payload = {bid: [asdict(r) for r in tp_list] for bid, tp_list in results.items()}
     issues = getattr(results, "issues", [])
     payload["_issues"] = [asdict(issue) for issue in issues]
-    payload["_analysis_status"] = ("partial" if any(results.values()) else "unavailable") if issues else "complete"
+    payload["_analysis_status"] = "unavailable" if not any(results.values()) else "partial" if issues else "complete"
     if model is not None:
         payload["_model"] = model
+    if settings is not None:
+        payload["_settings"] = settings
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(p)
 
@@ -56,11 +61,22 @@ def cmd_analyze(args) -> None:
     _apply_overrides(settings.wcca, args)
     extraction = Extraction.load(args.json)
     results = wcca_run(extraction, settings.wcca)
-    report = render(extraction, results, settings.wcca)
     out = args.out or str(Path(args.json).parent / "wcca.md")
+    model = json.loads(Path(args.json).read_text(encoding="utf-8"))
+    _write_results_json(out, results, model, {
+        "mode": "strict" if settings.wcca.strict else "exploratory",
+        "temp_min": settings.wcca.temp_min, "temp_max": settings.wcca.temp_max,
+        "r_tol": settings.wcca.r_tol, "tcr_ppm": settings.wcca.r_tcr_ppm,
+        "aging": settings.wcca.r_aging, "load_current_a": settings.wcca.load_current_a,
+        "reference": settings.wcca.parameter_reference,
+        "explicit": sorted(settings.wcca.explicit_parameters),
+    })
+    if getattr(args, "results_only", False):
+        print(json.dumps({"result": "complete", "mode": "strict" if settings.wcca.strict else "exploratory",
+                          "issues": len(results.issues)}, ensure_ascii=False))
+        return
+    report = render(extraction, results, settings.wcca)
     Path(out).write_text(report, encoding="utf-8")
-    model = json.loads(Path(args.json).read_text(encoding="utf-8")) if extraction.sources else None
-    _write_results_json(out, results, model)
     print(report)
     print(f"报告已保存: {out}")
 
@@ -114,6 +130,9 @@ def main() -> None:
         p.add_argument("--tcr", type=float, help="电阻 TCR,ppm/°C")
         p.add_argument("--aging", type=float, help="电阻老化,如 0.001")
         p.add_argument("--load", type=float, help="负载电流(A)")
+        p.add_argument("--strict", action="store_true", help="拒绝缺少来源的器件估值")
+        p.add_argument("--parameter-reference", default="", help="工况与批量参数的项目依据")
+        p.add_argument("--results-only", action="store_true", help="只保存本轮计算数据，不生成正式报告")
         p.add_argument("--out")
 
     p_an = sub.add_parser("analyze", help="对已提取的 JSON 做 WCCA")

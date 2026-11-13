@@ -1,9 +1,18 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("wcca", {
+  workflowInfo: () => ipcRenderer.invoke("workflow-info"),
+  retryRecognition: () => ipcRenderer.invoke("retry-recognition"),
+  sendSourcesToCopilot: (sources) => ipcRenderer.invoke("send-sources-to-copilot", sources),
+  loadWorkspace: (file) => ipcRenderer.invoke("workspace-load", file),
+  saveWorkspace: (file, revision, edits, choices) => ipcRenderer.invoke("workspace-save", file, revision, edits, choices),
+  importWorkspaceBom: (file, bom) => ipcRenderer.invoke("workspace-import-bom", file, bom),
+  analyzeWorkspace: (file, revision, settings) => ipcRenderer.invoke("workspace-analyze", file, revision, settings),
+  reportWorkspace: (file, runId) => ipcRenderer.invoke("workspace-report", file, runId),
+  exportWorkspaceReport: (file, runId) => ipcRenderer.invoke("workspace-export-report", file, runId),
   pickFile: (filters) => ipcRenderer.invoke("pick-file", filters),
   pickImages: () => ipcRenderer.invoke("pick-images"),
-  sendJointToCopilot: (paths) => ipcRenderer.invoke("send-joint-to-copilot", paths),
+  sendJointToCopilot: (paths, purposes) => ipcRenderer.invoke("send-joint-to-copilot", paths, purposes),
   confirmDiscard: () => ipcRenderer.invoke("confirm-discard"),
   readFile: (p) => ipcRenderer.invoke("read-file", p),
   fileExists: (p) => ipcRenderer.invoke("file-exists", p),
@@ -19,7 +28,7 @@ contextBridge.exposeInMainWorld("wcca", {
   pdfOpen: (p) => ipcRenderer.invoke("pdf-open", p),
   pdfSavePage: (docFp, pageNo, b64, pdfPath) =>
     ipcRenderer.invoke("pdf-save-page", docFp, pageNo, b64, pdfPath),
-  pdfSendPages: (docFp, pageNos) => ipcRenderer.invoke("pdf-send-pages", docFp, pageNos),
+  pdfSendPages: (docFp, pageNos, purposes) => ipcRenderer.invoke("pdf-send-pages", docFp, pageNos, purposes),
   writeFile: (p, c) => ipcRenderer.invoke("write-file", p, c),
   extract: (img) => ipcRenderer.invoke("extract", img),
   analyze: (json, params) => ipcRenderer.invoke("analyze", json, params),

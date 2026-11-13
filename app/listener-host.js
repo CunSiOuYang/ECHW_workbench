@@ -1,9 +1,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 
 const MAX_OUTPUT = 16384;
-const MAX_LEASE_MS = 15 * 60 * 1000;
 
 function readJson(file) {
   try {
@@ -22,15 +22,16 @@ function writeJson(file, value) {
 
 class ListenerHost {
   constructor({ inbox, script, onEvent, onError = () => {},
-    pollMilliseconds = 2000, maxSeconds = 28800, taskLeaseMs = 10 * 60 * 1000 }) {
-    if (taskLeaseMs <= 0 || taskLeaseMs > MAX_LEASE_MS) throw new Error("Invalid task lease duration");
+    pollMilliseconds = 2000, maxSeconds = 28800,
+    acceptanceTimeoutMs = 120000 }) {
     this.inbox = inbox;
     this.script = script;
     this.onEvent = onEvent;
     this.onError = onError;
     this.pollMilliseconds = pollMilliseconds;
     this.maxSeconds = maxSeconds;
-    this.taskLeaseMs = taskLeaseMs;
+    this.acceptanceTimeoutMs = acceptanceTimeoutMs;
+    this.lastWaitNotice = 0;
     this.request = null;
     this.child = null;
     this.finished = null;
@@ -111,8 +112,12 @@ class ListenerHost {
           }
           this.phase = kind === "STARTUP" ? "awaiting_copilot" : "processing";
           this.consumeControl();
-          this.publishHandoff(kind, file);
-          Promise.resolve(this.onEvent({ kind, file, sessionId: session })).catch((error) => this.fail(error));
+          const progress = this.publishHandoff(kind, file);
+          Promise.resolve(this.onEvent({ kind, file, sessionId: session, dispatchId: progress?.dispatch_id }))
+            .catch((error) => {
+              if (progress && readJson(path.join(this.inbox, ".status.json"))?.task_progress?.dispatch_id !== progress.dispatch_id) return;
+              this.fail(error);
+            });
         } catch (error) {
           this.fail(error);
         } finally {
@@ -128,12 +133,19 @@ class ListenerHost {
     const statusFile = path.join(this.inbox, ".status.json");
     const status = readJson(statusFile) || {};
     const now = Date.now();
+    const request = kind === "TRIGGER" ? readJson(file) : null;
+    const progress = kind === "TRIGGER" ? {
+      request_id: path.basename(file).slice(0, 12), dispatch_id: crypto.randomUUID(),
+      stage: "awaiting_acceptance", started_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(),
+      total_sources: request?.sources?.length || 1, completed_sources: [], message: "识别任务已排队，等待当前 Copilot 对话认领",
+    } : null;
+    this.lastWaitNotice = 0;
     writeJson(statusFile, {
       ...status,
       session_id: this.request.session_id,
       system_state: kind === "TRIGGER" ? "extracting" : "starting_up",
-      message: kind === "TRIGGER" ? "Copilot handoff is pending or processing."
-        : "Waiting for explicit Copilot confirmation.",
+      message: progress?.message || "等待本次启动的显式确认",
+      task_progress: progress,
       vscode_side: { ...status.vscode_side, listener_alive: false },
       task_lease: kind === "TRIGGER" ? {
         session_id: this.request.session_id,
@@ -141,10 +153,12 @@ class ListenerHost {
         owner_started_at: this.request.owner_started_at,
         request_file: path.basename(file),
         updated_at: new Date(now).toISOString(),
-        expires_at: new Date(now + this.taskLeaseMs).toISOString(),
+        lifetime: "session",
+        expires_at: null,
       } : null,
     });
     fs.rmSync(path.join(this.inbox, ".listener_alive"), { force: true });
+    return progress;
   }
 
   fail(error) {
@@ -168,6 +182,8 @@ class ListenerHost {
       writeJson(statusFile, {
         ...previous, session_id: this.request.session_id, system_state: "error",
         message: String(error.message || error).slice(-4096), task_lease: null,
+        task_progress: previous.task_progress ? { ...previous.task_progress, stage: "error",
+          updated_at: new Date().toISOString(), message: String(error.message || error).slice(-4096) } : null,
         vscode_side: { ...previous.vscode_side, listener_alive: false },
       });
       fs.rmSync(path.join(this.inbox, ".listener_alive"), { force: true });
@@ -203,9 +219,64 @@ class ListenerHost {
     if (requestFile && /^[0-9a-f]{12}\.request\.json$/.test(requestFile) &&
         !fs.existsSync(path.join(this.inbox, requestFile))) {
       this.start();
-    } else if (Date.parse(status?.task_lease?.expires_at) <= Date.now()) {
-      this.fail(new Error("Copilot handoff lease expired; explicitly reconnect to continue."));
+    } else if (status?.task_lease?.lifetime !== "session" && Date.parse(status?.task_lease?.expires_at) <= Date.now()) {
+      this.fail(new Error("本次识别已超时，尚未收到完整识别结果；原请求仍保留，请查看最后进度并显式重试识别"));
+    } else if (status?.task_progress) {
+      const progress = status.task_progress;
+      const received = readJson(path.join(this.inbox, `.${progress.request_id}.progress.json`));
+      if (received?.session_id === this.request.session_id && received.dispatch_id === progress.dispatch_id &&
+          received.request_id === progress.request_id && received.claim_id) {
+        const stages = ["accepted", "reading_sources", "source_complete", "linking_bom", "building_model", "publishing", "error"];
+        if (!stages.includes(received.stage) || !Array.isArray(received.completed_sources)) {
+          this.fail(new Error("识别进度回执格式无效")); return;
+        }
+        if (progress.claim_id && received.claim_id !== progress.claim_id) {
+          this.fail(new Error("识别回执不属于已认领该任务的助手")); return;
+        }
+        if (received.stage === "error") { this.fail(new Error(received.message || "分析助手报告识别失败")); return; }
+        if (received.updated_at !== progress.agent_updated_at) {
+          const task = readJson(path.join(this.inbox, requestFile));
+          const allowed = task.sources?.map(source => source.id) || ["single"];
+            if (received.completed_sources.some(id => !allowed.includes(id)) || new Set(received.completed_sources).size !== received.completed_sources.length ||
+              !Number.isFinite(Date.parse(received.updated_at)) || Date.parse(received.updated_at) < Date.parse(progress.started_at) ||
+              Date.parse(received.updated_at) > Date.now() + 5000) {
+            this.fail(new Error("识别回执含不属于当前任务的来源或无效时间")); return;
+          }
+          const labels = { accepted: "分析助手已接管，准备读取资料", reading_sources: "正在读取资料",
+            source_complete: "已完成来源核查", linking_bom: "正在关联 BOM 与物理器件",
+            building_model: "正在建立电路连接和计算模型", publishing: "正在保存 BOM 与识别模型" };
+          const source = task.sources?.find(item => item.id === received.source_id);
+          const message = `${labels[received.stage]}${source ? `：${source.name || source.id}` : ""}；已读取 ${received.completed_sources.length}/${progress.total_sources} 个来源`;
+          const next = { ...progress, ...received, message, started_at: progress.started_at, agent_updated_at: received.updated_at };
+          writeJson(path.join(this.inbox, ".status.json"), { ...status, message, task_progress: next });
+          this.lastWaitNotice = Date.now();
+          return;
+        }
+      }
+      const now = Date.now();
+      const elapsed = now - Date.parse(progress.started_at);
+      if (progress.stage === "awaiting_acceptance" && elapsed >= this.acceptanceTimeoutMs) {
+        this.fail(new Error("识别请求已发送，但两分钟内未收到分析助手接管确认；当前没有证据表明识别正在运行，请检查 VS Code 对话与工具审批后显式重试识别"));
+        return;
+      }
+      if (now - Math.max(Date.parse(progress.updated_at), this.lastWaitNotice) >= 30000) {
+        const seconds = Math.floor(elapsed / 1000);
+        const message = progress.stage === "awaiting_acceptance" ? `等待分析助手接管，已等待 ${seconds} 秒；尚未收到接管确认`
+          : `识别仍在等待下一条实际进度，已用时 ${seconds} 秒；已读取 ${progress.completed_sources.length}/${progress.total_sources} 个来源`;
+        writeJson(path.join(this.inbox, ".status.json"), { ...status, message });
+        this.lastWaitNotice = now;
+      }
     }
+  }
+
+  retryTask() {
+    if (this.closed || !this.current() || this.phase !== "error") throw new Error("当前没有可重试的失败识别任务");
+    const status = readJson(path.join(this.inbox, ".status.json"));
+    const id = status?.task_progress?.request_id;
+    if (!id || !/^[0-9a-f]{12}$/.test(id) || !fs.existsSync(path.join(this.inbox, `${id}.request.json`))) {
+      throw new Error("原识别请求已结束或取消，请重新选择资料并开始分析");
+    }
+    return this.start();
   }
 
   async stop() {

@@ -1,5 +1,5 @@
 // Electron 主进程:窗口管理 + 调用 Python WCCA 引擎
-const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeImage } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, nativeImage } = require("electron");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const { BackendConnection } = require("./backend-connection");
 const { submitJointTask } = require("./joint-task");
 const { ListenerHost } = require("./listener-host");
+const { WorkspaceStore } = require("./workspace-store");
 const { resolveRuntime, registerRuntime, seedComponentLibrary, appendRuntimeLog } = require("./runtime-layout");
 
 // 交付布局:软件根/ engine/ python/ data/;兼容开发期平铺布局(自动探测)
@@ -19,6 +20,7 @@ const runtime = resolveRuntime({
   registrationOverride: process.env.WCCA_REGISTRY_ROOT,
 });
 const DATA_ROOT = runtime.dataRoot;
+const workspaceStore = new WorkspaceStore(DATA_ROOT);
 const EMBEDDED_PYTHON = path.join(ROOT, "python", "python.exe");
 const PYTHON = process.env.WCCA_PYTHON ||
   (fs.existsSync(EMBEDDED_PYTHON) ? EMBEDDED_PYTHON : "python");
@@ -28,7 +30,6 @@ const LIBRARY = path.join(DATA_ROOT, "library"); // 归档库(长期资产)
 const connection = new BackendConnection(INBOX);
 let listenerHost = null;
 let shuttingDown = false;
-const activationRequests = new Set();
 
 // ---------- 全局图纸索引(data/index.json) ----------
 // 每张见过的图一条:{source_path, status: indexed|analyzed, archive: workbench|library|null, first_seen, last_seen}
@@ -90,6 +91,19 @@ function watchOutbox(win) {
   const watcher = fs.watch(OUTBOX, { recursive: true }, (_evt, filename) => {
     if (!filename) return;
     const norm = filename.replace(/\\/g, "/");
+    if (/^[0-9a-f]{12}\/bom\.json$/.test(norm)) {
+      clearTimeout(timers.get(norm));
+      timers.set(norm, setTimeout(() => {
+        timers.delete(norm);
+        const full = path.join(OUTBOX, norm);
+        if (!fs.existsSync(full) || win.isDestroyed()) return;
+        try {
+          const bom = JSON.parse(fs.readFileSync(full, "utf8"));
+          win.webContents.send("log", `[识别] 已收到 BOM：${bom.rows?.length || 0} 条物料记录；等待完整电路模型\n`);
+        } catch (error) { win.webContents.send("log", `[识别] BOM 产物暂无法读取：${error.message}\n`); }
+      }, 300));
+      return;
+    }
     // 分析结果文件:外部跑完 WCCA 也推给界面自动叠回图上
     if (/^[0-9a-f]{12}\/wcca\.json$/.test(norm)) {
       clearTimeout(timers.get(norm));
@@ -116,7 +130,13 @@ function watchOutbox(win) {
       }
 
       indexTouch(fp, { status: "analyzed", archive: "workbench" });
-      if (!win.isDestroyed()) win.webContents.send("outbox-json", full);
+      if (!win.isDestroyed()) {
+        try {
+          const model = JSON.parse(fs.readFileSync(full, "utf8"));
+          win.webContents.send("log", `[识别] 已收到电路模型：${model.blocks?.length || 0} 个计算模块、${model.inventory?.length || 0} 个独立器件；正在加载首次分析\n`);
+        } catch (error) { win.webContents.send("log", `[识别] 电路模型无法读取：${error.message}\n`); }
+        win.webContents.send("outbox-json", full);
+      }
     }, 300)); // 等文件写完
   });
   win.once("closed", () => {
@@ -167,12 +187,17 @@ function createWindow() {
     listenerHost = new ListenerHost({
       inbox: INBOX,
       script: path.join(__dirname, "scripts", "listen-copilot.ps1"),
-      onEvent: async (event) => {
-        if (event.kind === "STARTUP" && process.argv.includes("--copilot-managed")) return;
-        const prompt = event.kind === "STARTUP"
-          ? `开启WCCA。软件已经启动,不要重复打开软件。`
-          : `处理 WCCA 图纸交接。请求文件: ${event.file}。不要启动其他软件实例。`;
-        await requestCopilot(win, `${prompt} 安装目录: ${ROOT}。数据目录: ${DATA_ROOT}。本次启动编号: ${event.sessionId}。使用 circuit-wcca-loop skill,通过 app/scripts/wcca-session.ps1 核验本次会话。启动确认必须由你显式执行 Confirm;图纸任务按 data/copilot_inbox/README.md 读取全部来源并写结果。监听由软件托管,不要另挂后台监听或手动写 ready。若会话已关闭、被替换或 owner_pid/owner_started_at 不匹配,直接结束,不要重开软件。`);
+      onEvent: (event) => {
+        if (event.kind === "TRIGGER") {
+          const task = JSON.parse(fs.readFileSync(event.file, "utf8"));
+          const sources = task.sources || [];
+          const message = `识别任务 ${path.basename(event.file).slice(0, 12)}：${sources.length || 1} 个来源，BOM ${sources.filter(source => source.purpose === "bom").length} 页；等待当前 Copilot 对话的通知接管，不创建新对话`;
+          win.webContents.send("log", `[识别] ${message}\n`);
+          appendRuntimeLog(runtime, message);
+        } else if (!process.argv.includes("--copilot-managed")) {
+          connection.bootstrapMessage = "软件已启动，请在当前 Copilot 对话发送「开启WCCA」完成本次连接确认；不会自动另开对话。";
+          win.webContents.send("status-update", readStatus());
+        }
       },
       onError: (error) => {
         console.error("WCCA listener host:", error.message);
@@ -186,11 +211,6 @@ function createWindow() {
     });
     listenerHost.start();
   }
-
-  // 启动仅做连接确认,历史档案由用户主动打开。
-  win.webContents.once("did-finish-load", () => {
-    void startBootstrap(win);
-  });
 
   // 演示模式:npm start -- --demo <extraction.json 路径>
   // 自动加载 JSON 并跑 WCCA,窗口打开即见报告
@@ -208,40 +228,6 @@ function createWindow() {
       }
     });
   }
-}
-
-// An existing listener dispatches STARTUP to Copilot; it cannot confirm the launch itself.
-async function startBootstrap(win) {
-  if (listenerHost || process.argv.includes("--copilot-managed")) return;
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-  const status = readStatus();
-  if (win.isDestroyed() || status.connection_state === "connected" || status.startup_dispatched) return;
-  connection.bootstrapMessage = "已请求 VS Code 激活 WCCA skill,正在等待本次连接确认...";
-  // Use VS Code's supported chat command. Tool approvals remain under VS Code control.
-  try {
-    await requestCopilot(win, `开启WCCA。软件已经启动,不要重复打开软件。安装目录: ${ROOT}。数据目录: ${DATA_ROOT}。本次启动编号: ${connection.sessionId}。使用 circuit-wcca-loop skill 核验本次会话,会话已关闭或身份变化则停止。`);
-  } catch (error) {
-    if (win.isDestroyed()) return;
-    clipboard.writeText("开启WCCA");
-    connection.bootstrapMessage = `自动启动 Copilot 失败: ${error.message}。请在 VS Code 发送「开启WCCA」。`;
-    win.webContents.send("status-update", readStatus());
-  }
-}
-
-function requestCopilot(win, prompt) {
-  if (win.isDestroyed() || shuttingDown) return Promise.reject(new Error("Application is closing"));
-  return new Promise((resolve, reject) => {
-    const child = execFile(process.env.ComSpec || "cmd.exe",
-      ["/d", "/s", "/c", "code chat --mode agent --reuse-window -"],
-      { cwd: ROOT, windowsHide: true, timeout: 60000, maxBuffer: 65536 }, (error) => {
-        activationRequests.delete(child);
-        if (error) reject(error);
-        else resolve();
-      });
-    activationRequests.add(child);
-    child.stdin.once("error", reject);
-    child.stdin.end(prompt);
-  });
 }
 
 let runningEngineJobs = 0;
@@ -294,6 +280,41 @@ ipcMain.handle("confirm-discard", async (event) => {
 });
 
 ipcMain.handle("read-status", () => readStatus());
+ipcMain.handle("workflow-info", () => ({ legacy: !app.isPackaged && process.argv.includes("--legacy-workflow") }));
+ipcMain.handle("retry-recognition", () => {
+  if (!listenerHost) throw new Error("当前不是应用托管识别模式");
+  listenerHost.retryTask();
+  return readStatus();
+});
+ipcMain.handle("workspace-load", (_event, jsonPath) => workspaceStore.load(jsonPath));
+ipcMain.handle("workspace-save", (_event, jsonPath, revision, edits, choices) => workspaceStore.save(jsonPath, revision, edits, choices));
+ipcMain.handle("workspace-import-bom", (_event, jsonPath, bom) => workspaceStore.importBom(jsonPath, bom));
+ipcMain.handle("workspace-report", (_event, jsonPath, runId) => workspaceStore.report(jsonPath, runId));
+ipcMain.handle("workspace-export-report", async (event, jsonPath, runId) => {
+  const report = workspaceStore.report(jsonPath, runId);
+  const selected = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
+    title: `导出第 ${report.number} 轮 WCCA 报告`, defaultPath: `WCCA-round-${report.number}.md`,
+    filters: [{ name: "Markdown 报告", extensions: ["md"] }],
+  });
+  if (selected.canceled || !selected.filePath) return null;
+  fs.writeFileSync(selected.filePath, report.content, "utf8");
+  return selected.filePath;
+});
+ipcMain.handle("workspace-analyze", async (event, jsonPath, revision, settings) => {
+  const extraction = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+  if (extraction.schema_version === 2) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(jsonPath), "task.json"), "utf8"));
+    if (JSON.stringify(extraction.sources) !== JSON.stringify(manifest.sources)) throw new Error("联合任务原图清单发生变化");
+  }
+  return workspaceStore.analyze(jsonPath, revision, settings, async ({ inputPath, outputPath }) => {
+    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(settings)];
+    if (settings.mode === "strict") args.push("--strict");
+    if (settings.reference) args.push("--parameter-reference", String(settings.reference));
+    const result = await runPython(args, event.sender, "log");
+    if (result.code !== 0) throw new Error(result.stderr || "本轮计算失败，上一轮结果保留");
+    return JSON.parse(fs.readFileSync(outputPath.replace(/\.md$/, ".json"), "utf8"));
+  });
+});
 
 ipcMain.handle("read-file", (_e, p) => fs.readFileSync(p, "utf-8"));
 ipcMain.handle("file-exists", (_e, p) => fs.existsSync(p));
@@ -424,9 +445,9 @@ ipcMain.handle("send-to-copilot", (_e, imagePath) => {
   return result;
 });
 
-function publishJointTask(event, imagePaths, pdf = null) {
+function publishJointTask(event, imagePaths, pdf = null, purposes = null, provenance = null) {
   const result = submitJointTask(DATA_ROOT, imagePaths,
-    (_p, bytes) => nativeImage.createFromBuffer(bytes).getSize(), pdf);
+    (_p, bytes) => nativeImage.createFromBuffer(bytes).getSize(), pdf, purposes, provenance);
   indexTouch(result.fingerprint, {
     source_path: pdf ? `${pdf.path}#pages=${pdf.page_nos.join(",")}` : imagePaths.join("\n"), joint: true,
     source_count: result.sources.length });
@@ -435,9 +456,31 @@ function publishJointTask(event, imagePaths, pdf = null) {
   return { ...result, status };
 }
 
-ipcMain.handle("send-joint-to-copilot", (event, imagePaths) => {
+ipcMain.handle("send-joint-to-copilot", (event, imagePaths, purposes) => {
   connection.assertConnected();
-  return publishJointTask(event, imagePaths);
+  return publishJointTask(event, imagePaths, null, purposes);
+});
+
+ipcMain.handle("send-sources-to-copilot", (event, sources) => {
+  connection.assertConnected();
+  if (!Array.isArray(sources) || !sources.length || sources.length > 500 || !sources.some(source => source.purpose === "circuit")) {
+    throw new Error("请选择至少一张电路图");
+  }
+  for (const source of sources) {
+    if (!["circuit", "bom"].includes(source.purpose)) throw new Error("来源用途无效");
+    if (source.pdf) {
+      validatePdfPage(source.pdf.doc_fp, source.pdf.page_no);
+      if (path.resolve(source.imagePath) !== path.resolve(PDF_PAGES, source.pdf.doc_fp, `page-${source.pdf.page_no}.png`)) throw new Error("PDF 来源路径与页身份不一致");
+    }
+  }
+  if (sources.length === 1) {
+    const source = sources[0];
+    const result = submitImageTask(source.imagePath, source.pdf ? { doc_fp: source.pdf.doc_fp, page_no: source.pdf.page_no } : {});
+    event.sender.send("status-update", result.status);
+    return result;
+  }
+  return publishJointTask(event, sources.map(source => source.imagePath), null,
+    sources.map(source => source.purpose), sources.map(source => ({ name: source.name, pdf: source.pdf })));
 });
 
 // 归档:工作台 → library(长期资产,同盘 rename)
@@ -446,6 +489,7 @@ ipcMain.handle("archive-to-library", (_e, fp) => {
   const dst = path.join(LIBRARY, fp);
   if (!/^[0-9a-f]{12}$/.test(fp)) return { ok: false, msg: "非法指纹" };
   if (!fs.existsSync(src)) return { ok: false, msg: "工作台无此档案" };
+  if (runningEngineJobs || workspaceStore.busy.size) return { ok: false, msg: "本轮正在计算，请完成后再归档" };
   if (fs.existsSync(dst)) return { ok: false, msg: "library 已收录此图" };
   fs.mkdirSync(LIBRARY, { recursive: true });
   fs.renameSync(src, dst);
@@ -698,7 +742,7 @@ ipcMain.handle("pdf-save-page", (_e, docFp, pageNo, pngB64, pdfPath) => {
 });
 
 // 多页始终作为一套电路提交,不能用已有的单页档案替代联合识别。
-ipcMain.handle("pdf-send-pages", (event, docFp, pageNos) => {
+ipcMain.handle("pdf-send-pages", (event, docFp, pageNos, purposes) => {
   connection.assertConnected();
   if (!Array.isArray(pageNos) || !pageNos.length || new Set(pageNos).size !== pageNos.length) {
     throw new Error("请选择有效且不重复的 PDF 页码");
@@ -707,6 +751,7 @@ ipcMain.handle("pdf-send-pages", (event, docFp, pageNos) => {
   const document = pdfDocuments.get(docFp);
   if (!document) throw new Error("找不到 PDF 来源信息,请重新导入文档");
   const nos = [...pageNos].sort((a, b) => a - b);
+  const sortedPurposes = purposes ? nos.map(no => purposes[pageNos.indexOf(no)]) : null;
   const imagePaths = nos.map(no => {
     const p = path.join(PDF_PAGES, docFp, `page-${no}.png`);
     if (!fs.existsSync(p)) throw new Error(`PDF 第 ${no} 页尚未渲染完成或缓存已丢失,请重新导入`);
@@ -714,8 +759,9 @@ ipcMain.handle("pdf-send-pages", (event, docFp, pageNos) => {
   });
   if (nos.length > 1) {
     return { ...publishJointTask(event, imagePaths,
-      { doc_fp: docFp, name: document.name, path: document.path, page_nos: nos }), mode: "joint" };
+        { doc_fp: docFp, name: document.name, path: document.path, page_nos: nos }, sortedPurposes), mode: "joint" };
   }
+      if (purposes && (purposes.length !== 1 || purposes[0] !== "circuit")) throw new Error("单页分析必须包含电路图，BOM 需与电路页一起提交");
   const result = submitImageTask(imagePaths[0], {
     doc_fp: docFp, page_no: nos[0], source_path: `${document.path}#page=${nos[0]}`,
   });
@@ -743,8 +789,6 @@ if (app.requestSingleInstanceLock()) {
     } catch (error) {
       console.error("WCCA listener shutdown signalling failed:", error);
     }
-    for (const child of activationRequests) child.kill?.();
-    activationRequests.clear();
     if (listenerHost) {
       event.preventDefault();
       void listenerHost.stop().catch((error) => console.error(error.message))

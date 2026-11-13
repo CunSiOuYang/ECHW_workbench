@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 
 from .config import WCCADefaults
-from .models import AnalysisUnavailable, Component, RailRange, TPResult
+from .models import AnalysisUnavailable, Component, RailRange, TPResult, verified_source
 from .resistor import resistor_extremes
 
 
@@ -35,16 +35,52 @@ class AnalysisContext:
         return RailRange(net, nom, nom * (1 - self.vin_tol), nom * (1 + self.vin_tol))
 
 
-def _kb_entry(ctx: AnalysisContext, part: str) -> dict:
+def _kb_entry(ctx: AnalysisContext, component: Component, required: tuple[str, ...]) -> dict:
+    entry = None
     for key, entry in ctx.kb.items():
-        if key.upper() in part.upper():
-            return entry
-    raise AnalysisUnavailable("missing_parameters", f"知识库中找不到器件参数: {part}(请在 kb.json 中补充)")
+        if key.startswith("_"):
+            continue
+        if key.upper() in component.part.upper():
+            break
+    else:
+        entry = None
+    if entry is None and not all(component.parameters.get(key) is not None for key in required):
+        raise AnalysisUnavailable("missing_parameters", f"知识库中找不到器件参数: {component.part}(请补充有依据的器件参数)")
+    result = dict(entry or {})
+    result["confidence"] = dict(result.get("confidence", {}))
+    for key in required:
+        overridden = component.parameters.get(key) is not None
+        value = component.parameters[key] if overridden else result.get(key)
+        source = component.parameter_sources.get(key) if overridden else result.get("sources", {}).get(key)
+        if ctx.cfg.strict and (value is None or not verified_source(source)):
+            raise AnalysisUnavailable("unverified_parameters", f"器件 {component.ref} 的 {key} 缺少已核实参数及来源；不采用库中的估值")
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的 {key} 必须是有限数值")
+            if key not in {"vout_nom", "vf_min", "vf_max"} and value < 0:
+                raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的 {key} 不得为负数")
+            if key in {"vref_nom", "vref_min", "vref_max"} and value <= 0 or key == "vout_nom" and value == 0:
+                raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的 {key} 范围无效")
+            result[key] = value
+            if overridden:
+                result["confidence"][key] = source.get("kind", "verified") if verified_source(source) else "assumed"
+    if any(key.startswith("vref_") and component.parameters.get(key) is not None for key in required):
+        result["confidence"]["vref"] = "verified_inputs" if all(verified_source(
+            component.parameter_sources.get(key) if component.parameters.get(key) is not None
+            else result.get("sources", {}).get(key)) for key in required if key.startswith("vref_")) else "assumed"
+    for low, high in [("vref_min", "vref_max"), ("rout_min_ohm", "rout_max_ohm"), ("vf_min", "vf_max")]:
+        if low in result and high in result and result[low] > result[high]:
+            raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的上下限顺序无效")
+    if "acc_total" in result and not 0 <= result["acc_total"] < 1:
+        raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的精度范围无效")
+    return result
 
 
 def _find(block_components: list[Component], role: str) -> Component:
     for c in block_components:
         if c.role == role:
+            if c.parameters.get("fitted") is False:
+                raise AnalysisUnavailable("not_fitted", f"必需器件 {c.ref} 标为不装，当前拓扑不完整")
             return c
     raise AnalysisUnavailable("missing_parameters", f"拓扑缺少角色为 '{role}' 的器件")
 
@@ -57,7 +93,7 @@ def _fmt_pct(x: float) -> str:
 
 def buck_adj(components: list[Component], tps, ctx: AnalysisContext,
              load_a: float) -> list[TPResult]:
-    ic = _kb_entry(ctx, _find(components, "regulator").part)
+    ic = _kb_entry(ctx, _find(components, "regulator"), ("vref_nom", "vref_min", "vref_max", "ifb_max_a"))
     r_top = resistor_extremes(_find(components, "fb_top"), ctx.cfg)
     r_bot = resistor_extremes(_find(components, "fb_bottom"), ctx.cfg)
     ifb = ic.get("ifb_max_a", 0.0)
@@ -99,7 +135,7 @@ def buck_adj(components: list[Component], tps, ctx: AnalysisContext,
 
 def ldo_fixed(components: list[Component], tps, ctx: AnalysisContext,
               load_a: float, input_rail: RailRange) -> list[TPResult]:
-    ic = _kb_entry(ctx, _find(components, "regulator").part)
+    ic = _kb_entry(ctx, _find(components, "regulator"), ("vout_nom", "acc_total", "dropout_max_v"))
     v_nom = ic["vout_nom"]
     acc = ic["acc_total"]
 
@@ -137,7 +173,7 @@ def ldo_fixed(components: list[Component], tps, ctx: AnalysisContext,
 
 def charge_pump_inverter(components: list[Component], tps, ctx: AnalysisContext,
                          load_a: float, input_rail: RailRange) -> list[TPResult]:
-    ic = _kb_entry(ctx, _find(components, "regulator").part)
+    ic = _kb_entry(ctx, _find(components, "regulator"), ("rout_min_ohm", "rout_max_ohm"))
     rout_max = ic.get("rout_max_ohm", 0.0)
     rout_min = ic.get("rout_min_ohm", 0.0)
 
@@ -167,7 +203,7 @@ def charge_pump_inverter(components: list[Component], tps, ctx: AnalysisContext,
 
 def diode_drop(components: list[Component], tps, ctx: AnalysisContext,
                load_a: float, input_rail: RailRange) -> list[TPResult]:
-    d = _kb_entry(ctx, _find(components, "input_diode").part)
+    d = _kb_entry(ctx, _find(components, "input_diode"), ("vf_min", "vf_max"))
     vf_min, vf_max = d.get("vf_min", 0.3), d.get("vf_max", 0.9)
     vf_nom = (vf_min + vf_max) / 2
     results = []
@@ -190,7 +226,11 @@ def diode_drop(components: list[Component], tps, ctx: AnalysisContext,
 def series_zero_ohm(components: list[Component], tps, ctx: AnalysisContext,
                     load_a: float, upstream: TPResult) -> list[TPResult]:
     r = _find(components, "series_element")
-    r_actual = r.value if r.value else 0.05  # 0Ω 电阻实际最大约 50mΩ
+    if ctx.cfg.strict and (r.parameters.get("dcr_ohm") is None or not verified_source(r.parameter_sources.get("dcr_ohm"))):
+        raise AnalysisUnavailable("unverified_parameters", f"串联器件 {r.ref} 缺少有依据的实际直流电阻；不自动假定 50mΩ")
+    r_actual = r.parameters.get("dcr_ohm", r.value if r.value else 0.05)
+    if not isinstance(r_actual, (int, float)) or not math.isfinite(r_actual) or r_actual < 0:
+        raise AnalysisUnavailable("invalid_parameters", f"串联器件 {r.ref} 的实际电阻无效")
     drop = load_a * r_actual
     results = []
     for tp in tps:

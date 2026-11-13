@@ -14,6 +14,7 @@
     "electron-builder": "26.0.12"
   },
   "dependencies": {
+    "lucide": "0.468.0",
     "pdfjs-dist": "^3.11.174"
   },
   "build": {
@@ -33,27 +34,44 @@
       {
         "from": "../engine",
         "to": "wcca/engine",
-        "filter": ["main.py", "src/**", "samples/example_extraction.json", "!**/__pycache__/**", "!**/*.pyc"]
+        "filter": [
+          "main.py",
+          "src/**",
+          "samples/example_extraction.json",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
       },
       {
         "from": "../python",
         "to": "wcca/python",
-        "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
       },
       {
         "from": "scripts",
         "to": "wcca/app/scripts",
-        "filter": ["*.ps1"]
+        "filter": [
+          "*.ps1"
+        ]
       },
       {
         "from": "../skill-dist",
         "to": "wcca/skill-dist",
-        "filter": ["circuit-wcca-loop/SKILL.md"]
+        "filter": [
+          "circuit-wcca-loop/SKILL.md"
+        ]
       },
       {
         "from": "../data",
         "to": "wcca/data",
-        "filter": ["components_db.json", "copilot_inbox/README.md"]
+        "filter": [
+          "components_db.json",
+          "copilot_inbox/README.md"
+        ]
       }
     ],
     "win": {

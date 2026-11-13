@@ -22,7 +22,8 @@
 ## 流程
 
 1. Electron 应用把待识别原理图以 `<fp>.png` 复制到本目录,并生成 `<fp>.request.json`
-2. Electron 托管的非交互 PS1 子进程发现新请求后退出,软件通过 `code chat` 交给 Copilot
+2. Electron 托管的非交互 PS1 子进程发现新请求后退出并发布本次交接编号;
+  当前 Copilot 对话的 `wcca-session.ps1 -Mode Watch` 返回通知,唤醒同一对话认领,不创建新聊天
 3. Copilot 读取图片,按下面的 schema 输出提取结果到
    `copilot_outbox/<fp>/extraction.json`(**先创建目录**),删除已处理的
   inbox 文件(`<fp>.png` 和 `<fp>.request.json`),然后由软件自动重新挂监听器
@@ -39,11 +40,12 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
   请求同时包含 `state: open`、`owner_pid` 和 `owner_started_at`。
   PID 与进程创建时间必须同时匹配,不能把 PID 被复用后的其他进程当成软件。
 - 默认由 Electron 启动并回收软件附带的 `app/scripts/listen-copilot.ps1`,
-  不创建 VS Code 后台终端。`.connection.json` 的 `execution_mode: app-owned`
+  不在 VS Code 中另挂该监听器。当前对话只挂一个有界的只读 Watch 通知等待器。
+  `.connection.json` 的 `execution_mode: app-owned`
   标明该模式,并记录实际 `installation_root`/`data_root`。
   `--external-listener` 仅保留给兼容诊断和旧协议测试,不作为交付默认入口。
   脚本发现未经 Copilot 确认的新启动时,只写 `stage: awaiting_copilot` 的
-  接收回执,输出 `STARTUP: <.connection.json 路径>` 并退出唤醒 Copilot。
+  接收回执,输出 `STARTUP: <.connection.json 路径>` 并退出,提示用户在现有对话连接。
   **这个自动回执绝不代表就绪。**
 - 正常启动由 Copilot 同步调用 `app/scripts/wcca-session.ps1 -Mode Prepare`,
   入口核对本次请求、安装/数据路径、进程身份并实际验证嵌入式引擎可运行。
@@ -65,21 +67,30 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
   主界面。只有确认记录但未重新挂载监听器也不能解锁。
   应用托管监听的心跳有效期为 15 秒,同时记录监听 PID 和创建时间。
   图纸交接后监听进程已退出,`listener_alive: false`,不伪造心跳;
-  由绑定本次会话和应用身份的 `task_lease` 保持处理状态,默认有效期 10 分钟,
-  最多接受 15 分钟的有界租期。过期明确离线,不能用旧 ready 掩盖失败。
+  由绑定本次会话和应用身份的 `task_lease` 保持处理状态,
+  新任务使用 `lifetime: session`、`expires_at: null`,与当前软件会话同寿命。
+  已接管任务没有处理时长上限,不因十分钟到期中断;关闭、取消或会话替换仍立即停止。
+  旧版本有限租期记录只做兼容验证,不能用过期旧记录冒充新任务的会话租期。
   外部兼容监听模式仍使用原 10 分钟心跳,不得与托管模式混用。
-- 独立打开软件时,托管监听器输出 `STARTUP` 后由 Electron 通过
-  `code chat --mode agent --reuse-window -` 请求 Copilot 确认。
-  已有 VS Code 和登录 Copilot、企业策略一致为交付前提。命令不绕过工具审批;
-  发出请求本身不代表连接成功。失败明确记录,不会无限重复唤起。
+- 独立打开软件时只显示在当前 Copilot 对话发送“开启WCCA”的提示,不自动唤起新对话。
+  正常启动确认后,当前对话用异步终端运行
+  `wcca-session.ps1 -Mode Watch -SessionId <本次编号>`。
+  Watch 不写心跳、不代替认领、不续租、不启动软件,同一 inbox 只允许一个等待器;
+  `ALREADY_WATCHING` 不重复挂载,每次 `TRIGGER` 返回后等待器自行退出。
+  完成当前任务并验证原会话仍有效后,当前对话再挂一次 Watch 等待下一项。
+  Watch 使用文件变化等待,最长 8 小时,软件正常关闭、异常退出或会话替换即结束;
+  输出使用 ASCII 安全 JSON,中文目录以 Unicode 转义传输,不经 CLI 标准输入转码。
+  当前对话读取通知后必须关闭本次 Watch 终端,再处理任务或重新挂载,不积累空终端。
+  只按保存的通知终端 ID 清理,不终止启动软件的终端或其他用户终端。
+  已有 VS Code 和登录 Copilot、企业策略一致为交付前提。工具审批仍由 VS Code 控制。
   从现有 Copilot 对话启动时必须传入 `--copilot-managed`,由当前对话完成握手,
-  不再触发上述 5 秒自动激活。该参数不代替启动确认、监听器回执或心跳检查。
+  该参数不代替启动确认、监听器回执或心跳检查。
 - **连接状态与任务状态独立**:任务提交后,连接仍是 `connected`,任务变成
   `queued/processing`,主界面保持可见,顶部显示“已连接 · 处理中”。
   只有未握手/连接中断/连接检查失败才隐藏主界面,连 API 配置和 PDF 模态
   也一并隐藏并禁止键盘交互。
 - 完成批次并删除仍有效的请求后,软件自动重新运行监听脚本,由脚本写 `ready`
-  并完成应答。Copilot 不再另挂后台监听,也不手动写 `ready`。
+  并完成应答。Copilot 只恢复单个 Watch 通知等待器,不另挂心跳监听或手动写 `ready`。
   同一次软件运行中的后续分析任务无需重复启动
   确认;每次重开软件则必须由 Copilot 再处理一次启动请求。
   多个软件实例或监听器不得同时操作此协议目录。
@@ -107,13 +118,66 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
 ## 监听器激活口令
 
 用户在 Copilot 聊天中说「**开始监听**」或「**开启WCCA**」时,按精简 Skill
-同步调用会话入口,正常只需 Prepare 和显式 Confirm 两次调用。
+同步调用会话入口 Prepare 和显式 Confirm,就绪后在当前对话异步挂一个 Watch。
 自动交接消息必须使用 Inspect 并携带原 session_id;旧会话只返回 STOPPED,
 不得通过 Prepare 意外重开软件。图纸处理时才读取本协议的完整 Schema。
 监听器默认轮询间隔 2 秒、总超时 8 小时;异常退出由宿主立即清除心跳并记录错误,
 不会无限重启。需要时由用户显式 Confirm 同次会话重连。
 
 ## 输出 schema(与 engine/src/models.py 的 Extraction 一致)
+
+### 实际接管与任务进度
+
+- 交接发送成功不等于助手已经接管。宿主首先记录 awaiting_acceptance,
+  当前对话必须使用通知中的 session_id、request_id 和 dispatch_id 运行会话入口 Claim。
+  只有返回 CLAIMED 才开始识别,保存 claim_id;重复消息返回 ALREADY_CLAIMED,不得再领取。
+- 认领和每次 Progress 都检查当前会话、进程身份、任务仍存在及交接编号;
+  新任务的会话租期不检查处理时长,旧版本有限租期仅按旧格式兼容验证。
+  Progress 还必须提供认领得到的 ClaimId。不得直接改 .status.json 或伪造 listener_alive。
+- Stage 依次反映实际动作:accepted、reading_sources、source_complete、linking_bom、building_model、publishing、error。
+  每实际核查一页后报告 source_complete 和准确 SourceId;单图使用 single。
+- 两分钟没有接管确认时明确报错,原请求保留,由用户点击“重试识别”触发新交接编号;
+  不调用 code chat 或新开对话。接管后只要会话和请求有效即可持续处理,无需续租或伪造心跳。
+- 等待阶段最多每 30 秒报告等待时长和已读来源数量,不编造进展。BOM/模型文件到达以及
+  本地计算的开始/完成由软件自行记录。无接管或模型产物时不能把状态称为识别完成。
+
+### 参数工作流与 BOM
+
+- `sources[].purpose` 为 `circuit` 或 `bom`。只对 circuit 页建立待分析电路,
+  BOM 页提供器件资料,但仍保留在完整 sources 中。不同 PDF 的 doc_fp/page_no 不得混淆。
+- 先发布 `copilot_outbox/<fp>/bom.json`,再原子发布 `extraction.json` 作为识别完成标记。
+  无 BOM 时可以不生成 bom.json;不能把通用经验参数冒充原图或 BOM 数据。
+- extraction 除原 blocks 外可有顶层 `inventory`,保存选中电路页内所有已识别器件框,
+  不受当前支持的 WCCA 拓扑限制。inventory 项使用 ref、part、source_id、bbox、locations、
+  board_id 和识别出的资料字段;未定位则 bbox=null,不虚构框。blocks.components 只放计算所需器件,
+  新的器件级计算覆盖放 parameters,参数来源放 parameter_sources。
+- 同一物理器件的 U5A/U5B 等单元归属于同一板卡的 U5。不同板卡必须使用不同 board_id,
+  不因位号相同合并。没有依据的型号、容差、温漂、寿命、负载、芯片精度等保持缺失。
+- BOM 数值使用 SI 数字,容差使用比例(1% 为 0.01);保留原始 description,不要把内部料号当作型号。
+  BOM 一行的 refs 展开或列为数组,不装位号放 dnp_refs,保留 source_id/page_no/bbox/reference。
+- 原图与 BOM 规格冲突时保留两个来源,由工程师确认。typical/assumed 不得标成保证极限;
+  未核验的库参数不能自动成为正式分析依据。输入电源范围需带 reference,
+  单图 vin_nom/vin_tol 的依据使用 input_reference。
+  模块 load_current_a 的依据写入模块 parameter_sources.load_current_a;
+  没有依据的旧负载数值在正式模式不会自动沿用,可以由显式且有项目依据的全局负载规则补充。
+
+```json
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "id": "bom-6-29", "refs": ["R1", "R3"], "part_number": "780988",
+      "manufacturer_part": "", "quantity": 26,
+      "description": "原始 BOM 描述", "properties": {"value": 4990, "tol": 0.01, "tcr_ppm": 100},
+      "dnp_refs": [], "source": {"source_id": "实际BOM页ID", "page_no": 6, "bbox": null, "reference": "文档版本及BOM行"}
+    }
+  ]
+}
+```
+
+以上只说明格式,实际值必须来自提交资料。原始识别基线不被调参覆盖;
+软件在 workspace.json 内保存器件覆盖与不可变分析轮次,正常用户不编辑 JSON。
+完成有效请求后由 Electron 自动恢复监听,不要另建 VS Code 后台终端。
 
 ### 联合图片请求 (schema_version: 2)
 

@@ -54,6 +54,9 @@ class WCCADefaults:
     r_tcr_ppm: float = 100.0      # 电阻温度系数 ppm/°C
     r_aging: float = 0.001        # 电阻老化漂移 ±0.1%
     load_current_a: float = 0.02  # 默认负载电流(电荷泵/走线压降估算用)
+    strict: bool = False
+    parameter_reference: str = ""
+    explicit_parameters: set[str] = field(default_factory=set)
 
     @property
     def delta_t(self) -> float:
