@@ -76,20 +76,31 @@
           </div>
         </div>
 
-        <div class="card">
-          <h2>WCCA 参数</h2>
+        <div class="card" id="project-conditions">
+          <h2>分析条件</h2>
+          <h3>分析温度</h3>
           <div class="grid">
             <label>温度下限 °C<input id="p-temp-min" placeholder="-40" /></label>
             <label>温度上限 °C<input id="p-temp-max" placeholder="85" /></label>
+          </div>
+          <div class="condition-settings-actions workflow-control"><span id="temperature-source-status" class="muted">待确认</span><button id="btn-temperature-config" class="ghost"><i data-lucide="square-pen"></i>修改温度</button></div>
+          <h3>电阻共用规格</h3>
+          <div class="grid">
             <label>电阻初始误差<input id="p-rtol" placeholder="0.01" /></label>
             <label>TCR ppm/°C<input id="p-tcr" placeholder="100" /></label>
             <label>老化<input id="p-aging" placeholder="0.001" /></label>
+          </div>
+          <div class="condition-settings-actions workflow-control"><span id="resistor-source-status" class="muted">待确认</span><button id="btn-resistor-config" class="ghost"><i data-lucide="square-pen"></i>修改共用规格</button></div>
+          <h3>共用负载</h3>
+          <div class="grid">
             <label>负载电流 A<input id="p-load" placeholder="0.02" /></label>
           </div>
+          <div class="condition-settings-actions workflow-control"><span id="load-source-status" class="muted">待确认</span><button id="btn-load-config" class="ghost"><i data-lucide="square-pen"></i>修改共用负载</button></div>
           <div class="row workflow-control">
             <label>分析模式 <select id="analysis-mode"><option value="strict">正式分析：有据参数</option><option value="exploratory">方案试算：含假设</option></select></label>
-            <label>工况/批量规则依据 <input id="parameter-reference" placeholder="项目规范或已核验资料位置" /></label>
           </div>
+          <label class="legacy-control">工况/批量规则依据 <input id="parameter-reference" placeholder="项目规范或已核验资料位置" /></label>
+          <details id="legacy-condition-note" class="workflow-control" hidden><summary>旧版共用备注（未分配）</summary><p id="legacy-condition-note-text"></p></details>
           <div class="row legacy-control">
             <button id="btn-analyze" disabled>运行 WCCA 分析</button>
           </div>
@@ -106,12 +117,14 @@
         <div class="workflow-control" id="workflow-results">
           <div class="workflow-actions">
             <button id="btn-workflow-inputs" class="ghost">输入与设置</button>
+            <button id="btn-module-conditions" class="ghost" disabled><i data-lucide="settings-2"></i>分析条件</button>
             <select id="current-round" aria-label="当前分析轮次"></select>
             <select id="previous-round" aria-label="对比分析轮次"></select>
             <button id="btn-reanalyze" disabled>再次分析</button>
             <button id="btn-generate-report" disabled>生成 WCCA 报告</button>
             <span id="workflow-status" role="status">等待选择电路图</span>
           </div>
+          <div id="condition-overview" aria-live="polite"></div>
         </div>
         <div class="card report-card legacy-control">
           <h2>📋 WCCA 报告</h2>
@@ -130,6 +143,8 @@
     <div class="overlay-container">
       <div class="overlay-toolbar">
         <span id="overlay-status" class="muted">等待分析流程加载图纸...</span>
+        <button id="btn-parameter-research" class="workflow-control ghost" title="查询当前模型所需的缺参"><i data-lucide="search"></i>联网补参</button>
+        <span id="parameter-research-status" class="muted workflow-control" aria-live="polite"></span>
         <fieldset id="overlay-layers" class="overlay-layers" aria-label="叠加图层">
           <label><input type="checkbox" data-overlay-layer="knowledge" />知识库状态</label>
           <label><input type="checkbox" data-overlay-layer="unavailable" checked />无法计算</label>
@@ -160,9 +175,9 @@
             <input id="bom-search" type="search" placeholder="搜索位号、料号、型号或参数" aria-label="搜索器件和 BOM" />
             <div id="component-search-results"></div>
           </section>
-          <div id="workflow-supply-inputs" class="workflow-control joint-panel"></div>
           <h3>问题、连接与测试点</h3>
           <div id="joint-issues" class="joint-panel issue-list" aria-label="原理图问题列表"></div>
+          <div id="workflow-supply-inputs" class="workflow-control joint-panel"></div>
           <div id="joint-connections" class="joint-panel"></div>
           <div id="joint-tps" class="joint-panel"></div>
         </aside>
@@ -171,7 +186,9 @@
         <span class="legend-item" title="知识库匹配不等于已核验参数或可计算"><span class="legend-color" style="background:#10b981"></span> 知识库命中</span>
         <span class="legend-item"><span class="legend-color" style="background:#f59e0b"></span> 型号未命中</span>
         <span class="legend-item"><span class="legend-color" style="background:#94a3b8"></span> 型号未提供</span>
-        <span class="legend-item"><span class="legend-color" style="background:#dc2626"></span> 无法计算/风险</span>
+        <span class="legend-item workflow-control"><span class="legend-color" style="background:#b45309"></span> 待补条件/模型</span>
+        <span class="legend-item workflow-control"><span class="legend-color" style="background:#64748b"></span> 上游阻塞</span>
+        <span class="legend-item"><span class="legend-color" style="background:#dc2626"></span> 计算风险</span>
         <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#2563eb"></span> 参数变化</span>
         <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#0f766e"></span> 结果变化</span>
       </div>
@@ -197,6 +214,18 @@
   </div>
   </div><!-- /app-main -->
 
+  <dialog id="analysis-conditions-dialog">
+    <div class="row"><h2>分析条件</h2><span style="flex:1"></span><button id="analysis-conditions-close" class="icon-button ghost" title="关闭分析条件" aria-label="关闭分析条件"><i data-lucide="x"></i></button></div>
+    <form id="analysis-conditions-form"></form>
+  </dialog>
+  <section id="module-diagnostic" class="hidden component-popover module-diagnostic workflow-control" role="dialog" aria-labelledby="module-diagnostic-title" data-backend-ui inert>
+    <div class="component-popover-header">
+      <strong id="module-diagnostic-title" tabindex="-1"></strong>
+      <button id="module-diagnostic-close" class="icon-button ghost" title="关闭模块诊断" aria-label="关闭模块诊断"><i data-lucide="x"></i></button>
+    </div>
+    <p id="module-diagnostic-round" class="muted"></p>
+    <div id="module-diagnostic-body"></div>
+  </section>
   <section id="component-popover" class="hidden component-popover workflow-control" role="dialog" aria-labelledby="component-title" data-backend-ui inert>
     <div class="component-popover-header">
       <strong id="component-title"></strong><span id="component-round" class="muted"></span>
@@ -238,6 +267,15 @@
 
   <script src="vendor/pdf.min.js"></script>
   <script src="node_modules/lucide/dist/umd/lucide.min.js"></script>
+  <dialog id="parameter-research-dialog">
+    <div class="row"><h2>联网补参建议</h2><span style="flex:1"></span><button id="research-close" class="icon-button ghost" aria-label="关闭补参建议"><i data-lucide="x"></i></button></div>
+    <p id="research-job-status" class="muted" aria-live="polite"></p>
+    <div id="research-focus" class="research-focus hidden"></div>
+    <div id="research-documents" aria-live="polite"></div>
+    <div id="research-groups"></div>
+    <div class="row"><button id="research-adopt"><i data-lucide="check"></i>采用已确认的候选</button><button id="research-retry" class="ghost"><i data-lucide="refresh-cw"></i>重新查找缺项</button></div>
+    <p id="research-error" class="issue-warning" role="alert"></p>
+  </dialog>
   <script src="component-workspace.js"></script>
   <script src="renderer.js"></script>
   <script src="workflow-ui.js"></script>

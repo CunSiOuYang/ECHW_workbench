@@ -143,12 +143,15 @@ module.exports = async function verifyOverlayViewport(win, root) {
     const zoomed = await dimensions();
     assert.ok(Math.abs(zoomed.canvasWidth - 3366 * 1.2) <= 1);
     assertBottomRight(zoomed);
+    const savedViews = [await evaluate('({ sourceId: overlay.sourceId, scale: overlay.scale, fit: overlay.fit, views: structuredClone(overlay.views) })')];
     await evaluate('document.getElementById("overlay-sheets").children[1].click()');
     await until(() => evaluate('overlay.sourceId === "S2" && overlay.img?.complete'));
+    savedViews.push(await evaluate('({ sourceId: overlay.sourceId, scale: overlay.scale, fit: overlay.fit, views: structuredClone(overlay.views) })'));
     await evaluate('document.getElementById("overlay-sheets").children[0].click()');
     await until(() => evaluate('overlay.sourceId === "S1" && overlay.img?.complete'));
     const restored = await dimensions();
-    assert.equal(restored.scale, 1.2);
+    savedViews.push(await evaluate('({ sourceId: overlay.sourceId, scale: overlay.scale, fit: overlay.fit, views: structuredClone(overlay.views) })'));
+    assert.equal(restored.scale, 1.2, JSON.stringify(savedViews));
     assert.ok(Math.abs(restored.scrollLeft - zoomed.scrollLeft) <= 1);
     assert.ok(Math.abs(restored.scrollTop - zoomed.scrollTop) <= 1);
     const beforeCollapse = restored.viewportWidth;

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Prepare', 'Inspect', 'Confirm', 'Watch', 'Claim', 'Progress')][string]$Mode = 'Prepare',
+    [ValidateSet('Prepare', 'Inspect', 'Confirm', 'Watch', 'Claim', 'Progress', 'Document')][string]$Mode = 'Prepare',
     [Alias('Home')][string]$InstallationRoot,
     [string]$DataRoot,
     [string]$SessionId,
@@ -11,7 +11,11 @@ param(
     [string]$ClaimId,
     [ValidateSet('accepted', 'reading_sources', 'source_complete', 'linking_bom', 'building_model', 'publishing', 'error')][string]$Stage = 'accepted',
     [string]$SourceId,
-    [string]$Message
+    [string]$Message,
+    [string]$Url,
+    [string]$AlternateUrl,
+    [string]$Pages,
+    [string]$Search
 )
 
 $ErrorActionPreference = 'Stop'
@@ -255,7 +259,7 @@ try {
                             result = 'TRIGGER'; session_id = $SessionId; request_id = $progress.request_id
                             dispatch_id = $progress.dispatch_id; request_file = $taskPath
                             installation_root = $InstallationRoot; data_root = $DataRoot
-                            total_sources = $progress.total_sources
+                            total_sources = $progress.total_sources; task_type = (Read-Record $taskPath).type
                         }
                         return
                     }
@@ -269,6 +273,70 @@ try {
             if ($watcher) { $watcher.Dispose() }
             if ($watchLock) { $watchLock.Dispose() }
         }
+    }
+    if ($Mode -eq 'Document') {
+        if (-not $SessionId -or $RequestId -notmatch '^[0-9a-f]{12}$' -or -not $DispatchId -or -not $ClaimId -or -not $SourceId) {
+            throw 'Document reading requires the active session, request, dispatch, claim and source IDs.'
+        }
+        $taskPath = Join-Path $inbox ($RequestId + '.request.json')
+        $task = Read-Record $taskPath
+        $monitor = Read-Record (Join-Path $inbox '.status.json')
+        $claim = Read-Record (Join-Path $inbox ('.' + $RequestId + '.progress.json'))
+        if ($task.type -ne 'parameter_lookup' -or $task.session_id -ne $SessionId -or
+            $monitor.session_id -ne $SessionId -or $monitor.system_state -ne 'extracting' -or
+            $monitor.task_progress.request_id -ne $RequestId -or $monitor.task_progress.dispatch_id -ne $DispatchId -or
+            $claim.session_id -ne $SessionId -or $claim.dispatch_id -ne $DispatchId -or $claim.claim_id -ne $ClaimId -or
+            $claim.stage -in @('error', 'publishing', 'building_model') -or
+            $SourceId -notin @($task.sources | ForEach-Object { $_.id }) -or -not (Test-TaskLease $request $monitor)) {
+            throw 'Document request does not belong to the current claimed lookup.'
+        }
+        $urls = @($Url, $AlternateUrl | Where-Object { $_ })
+        if ($urls.Count -lt 1 -or $Search.Length -gt 200) { throw 'Document URL or search terms are invalid.' }
+        foreach ($candidate in $urls) {
+            $address = [uri]$candidate
+            if ($address.Scheme -ne 'https' -or $address.UserInfo -or $address.Port -ne 443 -or $candidate.Length -gt 4096) { throw 'Only public HTTPS document URLs are allowed.' }
+        }
+        $pageNumbers = @()
+        if ($Pages) {
+            $pageNumbers = @($Pages.Split(',') | ForEach-Object {
+                $number = 0
+                if (-not [int]::TryParse($_.Trim(), [ref]$number) -or $number -lt 1 -or $number -gt 200) { throw 'Document page must be in 1..200.' }
+                $number
+            } | Select-Object -Unique)
+        }
+        if ($pageNumbers.Count -gt 8) { throw 'Read at most eight document pages per request.' }
+        $directory = Join-Path $DataRoot ('parameter_lookup\' + $RequestId + '\documents')
+        $null = [IO.Directory]::CreateDirectory($directory)
+        $documentId = [guid]::NewGuid().ToString('N')
+        $resultPath = Join-Path $directory ($documentId + '.result.json')
+        Write-Record (Join-Path $directory ($documentId + '.request.json')) @{
+            document_id = $documentId; session_id = $SessionId; request_id = $RequestId
+            dispatch_id = $DispatchId; claim_id = $ClaimId; source_id = $SourceId
+            urls = @($urls); pages = @($pageNumbers); search = [string]$Search
+        }
+        $watcher = New-Object IO.FileSystemWatcher($directory)
+        $finished = $false
+        try {
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(85)
+            do {
+                if (-not (Get-Session) -or -not [IO.File]::Exists($taskPath)) {
+                    Write-Notification @{ result = 'STOPPED'; session_id = $SessionId; document_id = $documentId }; return
+                }
+                $received = Read-Record $resultPath
+                if ($received -and $received.session_id -eq $SessionId -and $received.request_id -eq $RequestId -and $received.document_id -eq $documentId) {
+                    $finished = $true; Write-Notification $received; return
+                }
+                $null = $watcher.WaitForChanged([IO.WatcherChangeTypes]::All, 250)
+            } while ([DateTimeOffset]::UtcNow -lt $deadline)
+            Write-Notification @{ result = 'DOCUMENT_FAILED'; code = 'DOCUMENT_WAIT_TIMEOUT'; document_id = $documentId
+                message = 'Document operation did not finish within its bounded wait; continue with other sources.' }
+        } finally {
+            $watcher.Dispose()
+            if (-not $finished -and (Get-Session) -and [IO.File]::Exists($taskPath)) {
+                Write-Record (Join-Path $directory ($documentId + '.cancel.json')) @{ session_id = $SessionId; document_id = $documentId }
+            }
+        }
+        return
     }
     if ($Mode -in @('Claim', 'Progress')) {
         if (-not $SessionId -or $RequestId -notmatch '^[0-9a-f]{12}$' -or -not $DispatchId) {

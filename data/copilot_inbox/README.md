@@ -124,6 +124,83 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
 监听器默认轮询间隔 2 秒、总超时 8 小时;异常退出由宿主立即清除心跳并记录错误,
 不会无限重启。需要时由用户显式 Confirm 同次会话重连。
 
+## 联网补参请求
+
+`type: parameter_lookup` 是当前档案计算所需的参数查询,不是图纸识别任务。
+软件在首次识别后自动提交一次缺参查询,也可由“联网补参”明确发起;
+仍用本次 session_id/request_id/dispatch_id 运行 Claim,只有 CLAIMED 才处理。
+`sources` 只是查询组及 ID,没有 image,不要重新读图或向用户索要逐项手填。
+
+- `groups` 含稳定组 ID、targets、已知型号/厂家/封装、公开 search_terms、模型 required 字段及 missing。
+  只将公开型号/厂家/电气规格用于搜索,不上传 BOM/图纸,不查询板卡名、内部料号和位号。
+- 优先厂家规格书。型号完整时核对完整型号、输出版本、封装和温度等级;
+  没有完整型号/厂家时也搜索候选,但 match 只能标 family/unknown,不得当成已确认实物。
+- 只查模型需要的 missing 字段。同规格器件一组处理,值保留原始单位;
+  每个参数注明 guaranteed/typical、URL、版本、页码、短引用(10~300字符)及适用温度/输入/负载范围。
+- `condition_scope: full_operating_range` 只能用于确实覆盖所述完整包络的保证值。
+  仅25度测试、典型曲线、指定某个负载点的值不能冒充全工况保证值。
+  项目 conditions 未提供的负载、温度或寿命不能从经验补造,未找到字段留在 missing 中。
+- 查询每一组及发布前核验原会话/请求;每实际查完一组报告 source_complete 和该组 SourceId。
+  全部完成后报告 building_model 和 publishing,原子写入 request.output 指定位置。
+  你不要删除该查询 request,也不写 workspace.json 或修改原始 BOM/extraction。
+  软件校验匹配认领回执后自动采用可靠项、保留待确认候选并结束请求。
+- 自动采用要求已知型号与厂家精确匹配、封装无歧义、官方保证参数和项目工况适用。
+  多个候选、典型值或条件不明的组由工程师集中确认;确认不会把典型值升级为保证值。
+  所有手动覆盖优先。Reset 删除本档案补充值并回到最初识别值,不会默默再自动补回。
+  正式 Python 计算会重新核对在线参数的型号、温度、输入/负载包络,工况改变后旧值不能被误用。
+
+结果格式如下,所有数据必须来自实际查询,不能照抄示例数字:
+
+```json
+{
+  "session_id": "本次会话", "request_id": "本次请求", "dispatch_id": "本次交接", "claim_id": "认领回执",
+  "groups": [{
+    "id": "实际查询组ID", "missing": [], "notes": "真实查询范围与未解决问题",
+    "candidates": [{
+      "manufacturer": "实际厂家", "part": "完整制造商型号", "package": "实际封装", "match": "exact",
+      "parameters": {
+        "acc_total": {
+          "value": 1, "unit": "%", "limit_type": "guaranteed",
+          "source": {
+            "url": "https://实际厂家域名/规格书.pdf", "revision": "实际版本", "page": 3,
+            "quote": "实际表格中简短参数引用", "condition_scope": "full_operating_range",
+            "temp_min": -40, "temp_max": 125, "vin_min_v": 6, "vin_max_v": 26,
+            "load_min_a": 0, "load_max_a": 0.5
+          }
+        }
+      }
+    }]
+  }]
+}
+```
+
+参数单位应使用 `V/mV/uV`、`A/mA/uA/nA`、`ohm/kohm/mohm`、`%/ratio/比例` 或 `ppm/C`,
+软件按模型字段校验并转 SI。不支持的字段、反向上下限、非法数值、缺证据或过时回执不会被采用。
+参数与来源按查询条件缓存,重复同规格查询可复用;历史轮次冻结本轮实际采用值和来源。
+
+### 官方 PDF 的有界读取
+
+取得官网实际 PDF 链接后,使用安装目录内 `app/scripts/wcca-session.ps1` 的 `Document` 模式,
+不要用 HTML 网页提取失败代替 PDF 读取,也不要为同一手册反复执行临时整份下载。
+
+```powershell
+& '<installation_root>\app\scripts\wcca-session.ps1' -Mode Document `
+  -SessionId '<session>' -RequestId '<request>' -DispatchId '<dispatch>' -ClaimId '<claim>' `
+  -SourceId '<group.id>' -Url 'https://真实官网地址/实际规格书.pdf' -Pages '5,27'
+```
+
+- 页码未知时改用 `-Search 'Electrical Characteristics Dropout'`,按返回的实际页码继续读取;每次最多返回 8 页。
+- 仅在确有另一个可靠 PDF 链接时提供 `-AlternateUrl`;最多两个不同链接,不无限重试或猜测资料编号。
+- `datasheet_cache/` 独立于项目温度/负载及参数建议缓存;同一 PDF 下载并建立全文索引一次,并发相同链接合并传输。
+  缓存只说明文档可读,不证明其中参数适用;仍保留原始 URL、版本、页码、保证/典型类型和工况核对。
+- 每个链接连接最多 5 秒、连续无新增数据最多 10 秒、下载总计最多 30 秒;解析最多 10 秒。
+  `Document` 整次等待最多 85 秒用于两个链接及收尾,这不是整个已接管任务的时限。
+- `DOCUMENT_READY` 返回完整校验后的缓存 PDF 信息及指定页正文;未完成文件使用 `.part`,失败/取消不当作有效资料。
+- `DOCUMENT_FAILED` 返回明确错误码,在该组 notes 记录真实原因并保留 missing,继续其他查询组。
+  文档读取不会自动报告 source_complete,实际查完一组后仍由助手显式 Progress。
+- 界面显示实际字节数、总大小(未知时不造百分比)、耗时、失败和缓存状态,可取消单份下载或在原认领仍有效时显式重试。
+- 会话关闭、替换或任务取消会中止对应网络和解析工作,不向已结束请求发布结果,不重开软件。
+
 ## 输出 schema(与 engine/src/models.py 的 Extraction 一致)
 
 ### 实际接管与任务进度

@@ -5,7 +5,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { WorkspaceStore } = require("../workspace-store");
 const { createWorkspace, components, properties, editProperty, effectiveExtraction,
-  beginRun, completeRun, compareRuns } = require("../component-workspace");
+  beginRun, completeRun, compareRuns, calculationProperties, issueScope, moduleDiagnostics,
+  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary } = require("../component-workspace");
 
 function extraction() {
   return { source_image: "board", blocks: [{ id: "B1", topology: "buck_adj", source_id: "S1",
@@ -140,6 +141,248 @@ test("only properties consumed by a supported block advertise a calculation bind
   const unmodeled = components(workspace).find(component => component.ref === "R99");
   assert.equal(properties(workspace, feedback.id).find(property => property.key === "tol").engine, true);
   assert.equal(properties(workspace, unmodeled.id).find(property => property.key === "tol").engine, false);
+});
+
+test("calculation panel keeps numerical and feasibility inputs but hides unrelated properties", () => {
+  const model = extraction();
+  model.inventory.push({ ref: "R99", value: 1000 }, { ref: "C99", value: 1e-6 });
+  const workspace = createWorkspace(model);
+  const resistor = components(workspace).find(device => device.ref === "R2");
+  const fields = calculationProperties(workspace, resistor.id);
+  assert.ok(fields.some(field => field.key === "value"));
+  assert.ok(fields.some(field => field.key === "tol"));
+  assert.ok(fields.some(field => field.key === "aging"));
+  assert.ok(fields.some(field => field.key === "fitted"));
+  assert.ok(fields.some(field => field.key === "reference"));
+  assert.equal(fields.some(field => ["part_number", "package", "notes", "rated_power_w"].includes(field.key)), false);
+  for (const ref of ["R99", "C99", "U5"]) {
+    const device = components(workspace).find(device => device.ref === ref);
+    assert.deepEqual(calculationProperties(workspace, device.id), []);
+  }
+  assert.equal(properties(workspace, components(workspace).find(device => device.ref === "R99").id)
+    .find(field => field.key === "value").value, 1000, "Hiding fields must not erase the original data");
+});
+
+test("project conditions preserve separate evidence and never promote legacy text or assumptions", () => {
+  const original = createWorkspace(extraction());
+  assert.deepEqual(conditionSettings(original, { reference: "legacy shared note" }).conditionSources, {});
+  const temperature = editCondition(original, "temperature", { tempMin: -20, tempMax: 70 },
+    { kind: "manual", verified: true, reference: "engineer specified range" });
+  const settings = conditionSettings(temperature, { tempMin: "-20", tempMax: "70", reference: "legacy shared note" });
+  assert.equal(settings.conditionSources.temperature.verified, true);
+  assert.equal(settings.conditionSources.load, undefined);
+  assert.equal(settings.conditionSources.resistors, undefined);
+  const assumed = editCondition(temperature, "load", { load: 0.02 }, { kind: "proposal", verified: true });
+  assert.equal(assumed.conditions.load.source.verified, false);
+  assert.equal(temperature.conditions.load, undefined);
+  assert.deepEqual(original.conditions, {});
+  assert.throws(() => editCondition(original, "temperature", { tempMin: 85, tempMax: -40 }, { kind: "manual" }), /温度/);
+  assert.throws(() => editCondition(original, "temperature", { tempMin: -40 }, { kind: "manual" }), /温度/);
+  assert.throws(() => editCondition(original, "load", { load: NaN }, { kind: "manual" }), /有限数值/);
+  assert.throws(() => editCondition(original, "load", { load: 0.02 }, { kind: "project" }), /文档/);
+  const run = beginRun(temperature, settings);
+  const changed = editCondition(temperature, "temperature", { tempMin: 0, tempMax: 50 }, { kind: "manual", verified: true });
+  assert.equal(run.conditions.temperature.values.tempMin, -20);
+  assert.equal(changed.conditions.temperature.values.tempMin, 0);
+});
+
+test("condition checks list independent missing inputs and preserve network-name conflicts without inferring voltages", () => {
+  const model = extraction();
+  model.blocks[0].input_net = "+24V";
+  model.external_inputs = [{ block_id: "B1", nominal: 6.3, tolerance: 0, reference: "24" }];
+  const workspace = createWorkspace(model);
+  const configuration = inputConfiguration(effectiveExtraction(workspace), "B1");
+  assert.equal(configuration.mismatch, true);
+  assert.equal(configuration.nominal, 6.3);
+  assert.equal(configuration.source, null);
+  const todos = conditionTodos(workspace, { mode: "strict", tempMin: "", tempMax: "", reference: "legacy" });
+  assert.deepEqual(todos.map(todo => todo.type), ["temperature", "input"]);
+  const source = { kind: "manual", reference: "engineer", verified: true, values: { nominal: 6.3, tolerance: 0 } };
+  assert.equal(conditionConfirmed(source, { nominal: 6.3, tolerance: 0 }), true);
+  assert.equal(conditionConfirmed(source, {}), false);
+  assert.equal(conditionConfirmed({ ...source, confidence: "typical" }, { nominal: 6.3, tolerance: 0 }), false);
+  assert.equal(conditionConfirmed(source, { nominal: 24, tolerance: 0 }), false);
+  assert.equal(conditionConfirmed({ ...source, kind: "proposal" }, { nominal: 6.3, tolerance: 0 }), false);
+  assert.equal(JSON.stringify(workspace.baseline), JSON.stringify(model));
+});
+
+test("archive condition saves isolate temperature, module load and supply evidence from original data", context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-conditions-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "123456abcdef");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "extraction.json");
+  fs.writeFileSync(file, JSON.stringify(extraction()));
+  const store = new WorkspaceStore(root);
+  const source = { kind: "manual", verified: true };
+  const next = store.save(file, 0, [], { conditions: { temperature: { values: { tempMin: -40, tempMax: 85 }, source } },
+    inputs: { B1: { nominal: 6.3, tolerance: 0, reference: "24" } }, loads: { B1: { value: 0.05, source } } });
+  const effective = effectiveExtraction(next);
+  assert.equal(effective.external_inputs[0].nominal, 6.3, "Legacy user values must not be silently corrected");
+  assert.equal(effective.external_inputs[0].source, undefined, "Legacy source text is not structured confirmation");
+  assert.equal(effective.blocks[0].load_current_a, 0.05);
+  assert.equal(effective.blocks[0].parameter_sources.load_current_a.kind, "manual");
+  assert.equal(next.conditions.load, undefined, "A module load does not define the global load rule");
+  assert.equal(next.baseline.blocks[0].load_current_a, undefined);
+  assert.throws(() => store.save(file, next.revision, [], { loads: { B1: { value: -1, source } } }), /负载/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).blocks[0].load_current_a, undefined);
+  const shared = store.save(file, next.revision, [], { loads: { B1: null }, conditions: { load: { values: { load: 0.02 }, source } } });
+  assert.equal(effectiveExtraction(shared).blocks[0].load_current_a, null);
+  assert.equal(effectiveExtraction(shared).blocks[0].parameter_sources.load_current_a, undefined);
+  assert.equal(shared.conditions.load.values.load, 0.02);
+  assert.equal(next.loadChoices.B1.value, 0.05, "Choosing the common rule cannot rewrite an older workspace object");
+});
+
+test("switching a confirmed supply source removes only that module's external input without changing the baseline", context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-supply-choice-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "123456abcdef");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "extraction.json");
+  const model = extraction();
+  model.blocks.push({ id: "B2", topology: "ldo_fixed", input_net: "VIN2", output_net: "UPSTREAM", components: [], test_points: [] });
+  model.connections = [{ id: "C1", status: "pending", from: { block_id: "B2", net: "UPSTREAM" }, to: { block_id: "B1" } }];
+  model.external_inputs = [{ block_id: "B1", nominal: 6.3, tolerance: 0, reference: "legacy" },
+    { block_id: "B2", nominal: 24, tolerance: 0.1, reference: "upstream supply" }];
+  fs.writeFileSync(file, JSON.stringify(model));
+  const store = new WorkspaceStore(root);
+  const next = store.save(file, 0, [], { connections: { C1: "confirmed" }, inputs: { B1: null } });
+  const effective = effectiveExtraction(next);
+  assert.equal(effective.external_inputs.length, 1);
+  assert.equal(effective.external_inputs[0].block_id, "B2");
+  assert.equal(inputConfiguration(effective, "B1").upstream, "B2");
+  assert.equal(next.baseline.external_inputs.length, 2);
+  assert.equal(next.baseline.connections[0].status, "pending");
+});
+
+test("diagnostic scopes distinguish project conditions, supply inputs and component evidence in old and new rounds", () => {
+  assert.equal(issueScope({ code: "missing_project_conditions" }), "project");
+  assert.equal(issueScope({ code: "unverified_parameters", reason: "分析温度工况缺少项目依据" }), "project");
+  assert.equal(issueScope({ code: "unverified_parameters", reason: "模块 B1 的外部电源范围缺少原图、项目或验证依据" }), "input");
+  assert.equal(issueScope({ code: "unverified_parameters", reason: "电阻 R2 的 tol 缺少有依据的参数" }), "component");
+  assert.equal(issueScope({ code: "unverified_parameters", reason: "Unknown missing evidence" }), "component");
+  assert.equal(issueScope({ code: "unverified_input" }), "input");
+  assert.equal(issueScope({ code: "upstream_unavailable" }), "upstream");
+  assert.equal(issueScope({ code: "unsupported_topology" }), "model");
+  assert.equal(issueScope({ code: "unsupported_model" }), "model");
+  assert.equal(issueScope({ code: "missing_parameters", reason: "拓扑缺少角色为 'regulator' 的器件" }), "model");
+  assert.equal(issueScope({ code: "unverified_parameters", reason: "模块 B2 缺少有依据的负载电流，请补充模块依据或显式项目负载规则" }), "module");
+  assert.equal(issueScope({ code: "missing_load" }), "module");
+  assert.equal(issueScope({ code: "missing_parameters", scope: "model" }), "model");
+});
+
+test("parameter actions distinguish filling a value from verifying an existing value and support old saved issues", () => {
+  const model = extraction();
+  model.blocks[0].components[1].tcr_ppm = 100;
+  const workspace = createWorkspace(model);
+  const issue = { block_id: "B1", scope: "component", code: "unverified_parameters", component_ref: "R4", parameter_keys: ["tcr_ppm"],
+    parameter_diagnostics: [{ key: "tcr_ppm", value: 100, state: "source_unverified", source: null,
+      checks: [{ code: "source_missing", message: "未记录该数值的资料来源" }] }] };
+  const original = JSON.stringify(workspace);
+  const detail = parameterDiagnostics(workspace, issue)[0];
+  assert.equal(detail.value, 100);
+  assert.equal(detail.action, "source");
+  assert.match(detail.summary, /R4.*温漂系数.*数值已填写.*来源待核实/);
+  assert.doesNotMatch(detail.summary, /tcr_ppm|缺项|缺少数值/);
+  assert.match(detail.action_label, /^核实/);
+  const missing = parameterDiagnostics(workspace, { ...issue, code: "missing_parameters", parameter_diagnostics: [
+    { key: "tcr_ppm", value: null, state: "value_missing", checks: [] }] })[0];
+  assert.equal(missing.action, "value");
+  assert.match(missing.action_label, /^补充/);
+  const old = parameterDiagnostics(workspace, { block_id: "B1", code: "unverified_parameters",
+    reason: "电阻 R4 的 tcr_ppm 缺少有依据的参数；不使用经验默认值" })[0];
+  assert.equal(old.value, 100);
+  assert.equal(old.action, "source");
+  assert.equal(old.legacy, true);
+  assert.equal(old.checks[0].code, "legacy_detail_missing");
+  assert.deepEqual(parameterDiagnostics(workspace, { block_id: "B1", code: "not_fitted", component_ref: "R4", parameter_keys: ["fitted"] }), []);
+  const unknownOldValue = parameterDiagnostics(workspace, { block_id: "B1", code: "unverified_parameters", component_ref: "R2", parameter_keys: ["tcr_ppm"] })[0];
+  assert.match(unknownOldValue.summary, /旧轮次未记录/);
+  assert.doesNotMatch(unknownOldValue.summary, /数值已填写|尚未填写/);
+  assert.equal(JSON.stringify(workspace), original);
+});
+
+test("reviewing one existing value updates only its evidence and binds it to the diagnosed value, part and conditions", () => {
+  const model = extraction(); model.blocks[0].components[1].tcr_ppm = 100;
+  let workspace = createWorkspace(model);
+  const run = beginRun(workspace, { mode: "strict" });
+  workspace = completeRun(workspace, run, { B1: [], _issues: [{ block_id: "B1", component_ref: "R4", parameter_diagnostics: [
+    { key: "tcr_ppm", value: 100, state: "source_unverified", checks: [{ code: "confirmation_missing" }],
+      conditions: { temp_min: -40, temp_max: 85, load_a: null, input_min_v: null, input_max_v: null } },
+  ] }] });
+  const device = components(workspace).find(device => device.ref === "R4");
+  const review = { run_id: run.id, device_id: device.id, key: "tcr_ppm", reference: "validated fixture datasheet p3", guaranteed: true };
+  const original = JSON.stringify(workspace);
+  const next = reviewParameter(workspace, review);
+  const effective = effectiveExtraction(next).blocks[0].components;
+  assert.equal(effective[1].tcr_ppm, 100);
+  assert.equal(effective[1].parameter_sources.tcr_ppm.origin, "review");
+  assert.equal(effective[1].parameter_sources.tcr_ppm.temp_min, -40);
+  assert.deepEqual(effective[0].parameter_sources.tcr_ppm, effectiveExtraction(workspace).blocks[0].components[0].parameter_sources.tcr_ppm);
+  assert.equal(JSON.stringify(workspace), original);
+  assert.throws(() => reviewParameter(next, review), /变化/);
+  assert.throws(() => reviewParameter(workspace, { ...review, guaranteed: false }), /保证/);
+  const changed = editProperty(next, device.id, "tcr_ppm", 75);
+  assert.notEqual(effectiveExtraction(changed).blocks[0].components[1].parameter_sources.tcr_ppm.origin, "review");
+});
+
+test("analysis tasks keep confirmed project values separate from system-owned datasheet gaps", () => {
+  let workspace = createWorkspace(extraction());
+  workspace = editCondition(workspace, "temperature", { tempMin: 1, tempMax: 10 }, { kind: "manual", verified: true });
+  const run = { ...beginRun(workspace, { mode: "strict", tempMin: "1", tempMax: "10", load: "" }), results: { B1: [], _issues: [
+    { block_id: "B1", scope: "component", code: "unverified_parameters", component_ref: "R4", parameter_keys: ["tcr_ppm"],
+      parameter_diagnostics: [{ key: "tcr_ppm", value: 100, state: "source_inapplicable", checks: [
+        { code: "confirmation_missing", message: "confirmation missing" },
+        { code: "load_uncovered", message: "source does not cover load", actual: 2, documented: [0.5, 0.5], unit: "A" },
+      ] }] },
+  ] } };
+  const original = JSON.stringify(workspace);
+  const summary = analysisSummary(workspace, run, run.settings);
+  assert.equal(summary.groups[0].owner, "system");
+  assert.match(summary.groups[0].title, /资料不足/);
+  assert.equal(summary.groups[0].checks.length, 1);
+  assert.equal(summary.groups[0].checks[0].actual, 2);
+  assert.equal(JSON.stringify(workspace), original);
+});
+
+test("module diagnostics group shared root causes and trace actual upstream identifiers without changing a round", () => {
+  const model = { blocks: ["B3", "B2", "B1", "B4", "B5", "B6"].map(id => ({ id })) };
+  const results = { B1: [], B2: [], B3: [], B4: [], B5: [], B6: [{ warnings: ["dropout"] }], _issues: [
+    { block_id: "B1", scope: "project", code: "unverified_parameters", reason: "分析温度工况缺少项目依据" },
+    { block_id: "B2", code: "upstream_unavailable", upstream_block_id: "B1", reason: "B1 unavailable" },
+    { block_id: "B3", code: "upstream_unavailable", upstream_block_id: "B2", reason: "B2 unavailable" },
+    { block_id: "B4", code: "unverified_parameters", reason: "分析温度工况缺少项目依据" },
+    { block_id: "B5", code: "missing_parameters", component_ref: "U5", reason: "device specification missing" },
+  ] };
+  const original = JSON.stringify([model, results]);
+  const diagnosis = moduleDiagnostics(model, results);
+  assert.equal(diagnosis.groups.length, 2);
+  const project = diagnosis.groups.find(group => group.scope === "project");
+  assert.deepEqual(new Set(project.affected_block_ids), new Set(["B1", "B2", "B3", "B4"]));
+  assert.deepEqual(new Set(project.root_block_ids), new Set(["B1", "B4"]));
+  assert.deepEqual(diagnosis.byBlock.B3.chain, ["B1", "B2", "B3"]);
+  assert.equal(diagnosis.byBlock.B3.root_block_id, "B1");
+  assert.equal(diagnosis.byBlock.B3.root_resolved, true);
+  assert.equal(diagnosis.byBlock.B3.status, "blocked");
+  assert.equal(diagnosis.byBlock.B6.status, "risk");
+  assert.equal(diagnosis.byBlock.B1.status, "unavailable");
+  assert.equal(JSON.stringify([model, results]), original);
+  const next = moduleDiagnostics(model, { B1: [], B2: [], B3: [], B4: [], B5: [], B6: [] });
+  assert.equal(next.groups.length, 0);
+  assert.equal(next.byBlock.B3.status, "ready");
+  assert.equal(diagnosis.byBlock.B3.status, "blocked", "Later rounds cannot rewrite historical diagnoses");
+});
+
+test("unresolved or cyclic upstream metadata remains bounded and is not reported as a verified root", () => {
+  const model = { blocks: [{ id: "B1" }, { id: "B2" }] };
+  const missing = moduleDiagnostics(model, { _issues: [{ block_id: "B1", code: "upstream_unavailable", upstream_block_id: "UNKNOWN" }] });
+  assert.equal(missing.byBlock.B1.root_resolved, false);
+  const cyclic = moduleDiagnostics(model, { _issues: [
+    { block_id: "B1", code: "upstream_unavailable", upstream_block_id: "B2" },
+    { block_id: "B2", code: "upstream_unavailable", upstream_block_id: "B1" },
+  ] });
+  assert.equal(cyclic.byBlock.B1.root_resolved, false);
+  assert.deepEqual(cyclic.byBlock.B1.chain, ["B2", "B1"]);
 });
 
 test("round differences separate parameter edits from unavailable or changed results", () => {

@@ -57,6 +57,7 @@ class WCCADefaults:
     strict: bool = False
     parameter_reference: str = ""
     explicit_parameters: set[str] = field(default_factory=set)
+    condition_sources: dict | None = None
 
     @property
     def delta_t(self) -> float:

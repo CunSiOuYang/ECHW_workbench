@@ -55,10 +55,125 @@ def load(data):
 
 
 class JointTests(unittest.TestCase):
+    def test_existing_resistor_values_are_distinct_from_missing_values_and_inapplicable_sources(self):
+        from src.models import AnalysisUnavailable, Component
+        from src.resistor import resistor_extremes
+        verified = {"kind": "manual", "verified": True, "reference": "validated fixture resistor"}
+        component = Component(ref="R4", part="FIXTURE-R", value=1000, tol=0.01, tcr_ppm=100, aging=0.001,
+            parameter_sources={key: dict(verified) for key in ["value", "tol", "tcr_ppm", "aging"]})
+        cfg = WCCADefaults(strict=True, parameter_reference="validated fixture temperature")
+        component.parameter_sources["tcr_ppm"]["verified"] = False
+        with self.assertRaises(AnalysisUnavailable) as existing:
+            resistor_extremes(component, cfg)
+        diagnostic = existing.exception.parameter_diagnostics[0]
+        self.assertEqual(diagnostic["state"], "source_unverified")
+        self.assertEqual(diagnostic["value"], 100)
+        self.assertEqual(diagnostic["checks"][0]["code"], "confirmation_missing")
+        self.assertNotIn("缺少", str(existing.exception))
+        self.assertEqual(component.tcr_ppm, 100)
+        component.tcr_ppm = None
+        with self.assertRaises(AnalysisUnavailable) as missing:
+            resistor_extremes(component, cfg)
+        self.assertEqual(missing.exception.parameter_diagnostics[0]["state"], "value_missing")
+        component.tcr_ppm = 100
+        component.parameter_sources["tcr_ppm"] = {**verified, "origin": "online", "limit_type": "guaranteed",
+            "condition_scope": "full_operating_range", "matched_part": "FIXTURE-R", "temp_min": 0, "temp_max": 50}
+        with self.assertRaises(AnalysisUnavailable) as outside:
+            resistor_extremes(component, cfg)
+        diagnostic = outside.exception.parameter_diagnostics[0]
+        self.assertEqual(diagnostic["state"], "source_inapplicable")
+        self.assertEqual(diagnostic["checks"][0]["code"], "temperature_uncovered")
+        self.assertEqual(diagnostic["checks"][0]["documented"], [0, 50])
+        self.assertEqual(component.tcr_ppm, 100)
+        component.parameter_sources["tcr_ppm"].update(origin="review", condition_scope="project_conditions", temp_min=-40, temp_max=85)
+        reviewed = resistor_extremes(component, cfg)
+        self.assertEqual(reviewed.nominal, 1000)
+        with self.assertRaises(AnalysisUnavailable) as changed_conditions:
+            resistor_extremes(component, WCCADefaults(strict=True, temp_min=-50, parameter_reference="new temperature"))
+        self.assertEqual(changed_conditions.exception.parameter_diagnostics[0]["state"], "source_inapplicable")
+
+    def test_scoped_conditions_require_matching_explicit_values_and_do_not_reuse_legacy_notes(self):
+        data = model()
+        for block in data["blocks"]:
+            block.pop("load_current_a", None)
+            component = block["components"][0]
+            component["parameters"] = ({"vout_nom": 5, "acc_total": 0.01, "dropout_max_v": 0.3}
+                if block["id"] == "B1" else {"rout_min_ohm": 0, "rout_max_ohm": 20})
+            component["parameter_sources"] = {key: {"kind": "manual", "verified": True, "reference": "fixture device"}
+                for key in component["parameters"]}
+        source = lambda values: {"kind": "manual", "verified": True, "reference": "engineer specified", "values": values}
+        data["external_inputs"][0].update(reference="fixture supply", source=source({"nominal": 12, "tolerance": 0.1}))
+        explicit = {"temp_min", "temp_max", "load_current_a"}
+        missing = run(load(data), WCCADefaults(strict=True, condition_sources={}, parameter_reference="old note", explicit_parameters=explicit))
+        self.assertEqual(missing.issues[0].scope, "project")
+        sources = {"temperature": source({"tempMin": -40, "tempMax": 85})}
+        missing_load = run(load(data), WCCADefaults(strict=True, condition_sources=sources, parameter_reference="old note", explicit_parameters=explicit))
+        self.assertEqual(missing_load.issues[0].scope, "module")
+        sources["load"] = source({"load": 0.02})
+        complete = run(load(data), WCCADefaults(strict=True, condition_sources=sources, explicit_parameters=explicit))
+        self.assertEqual(complete.issues, [])
+        data["blocks"][0]["load_current_a"] = 0.03
+        data["blocks"][0]["parameter_sources"] = {"load_current_a": source({"load": 0.02})}
+        shared = run(load(data), WCCADefaults(strict=True, condition_sources=sources, explicit_parameters=explicit))
+        self.assertEqual(shared["B2"][0].nominal, complete["B2"][0].nominal,
+                 "A stale independent load must use the separately confirmed common rule")
+        without_shared = {"temperature": sources["temperature"]}
+        stale_load = run(load(data), WCCADefaults(strict=True, condition_sources=without_shared, explicit_parameters=explicit))
+        self.assertEqual(stale_load.issues[0].scope, "module")
+        data["blocks"][0]["parameter_sources"]["load_current_a"] = source({"load": 0.03})
+        independent = run(load(data), WCCADefaults(strict=True, condition_sources=without_shared, explicit_parameters=explicit))
+        self.assertEqual(independent.issues, [])
+        changed = run(load(data), WCCADefaults(strict=True, condition_sources=sources, temp_min=0, explicit_parameters=explicit))
+        self.assertEqual(changed.issues[0].scope, "project")
+        sources["temperature"]["kind"] = "proposal"
+        assumed = run(load(data), WCCADefaults(strict=True, condition_sources=sources, explicit_parameters=explicit))
+        self.assertEqual(assumed.issues[0].scope, "project")
+        sources["temperature"]["kind"] = "manual"
+        no_explicit = run(load(data), WCCADefaults(strict=True, condition_sources=sources))
+        self.assertEqual(no_explicit.issues[0].scope, "project")
+        data["external_inputs"][0]["nominal"] = 6.3
+        changed_input = run(load(data), WCCADefaults(strict=True, condition_sources=sources, explicit_parameters=explicit))
+        self.assertEqual(changed_input.issues[0].scope, "input")
+
+    def test_diagnostics_separate_project_conditions_from_component_parameters(self):
+        data = model()
+        data["external_inputs"][0]["reference"] = "validated project supply"
+        buck = data["blocks"][1]
+        buck["topology"] = "buck_adj"
+        buck["components"] = [
+            {"ref": "U1", "part": "FIXTURE-BUCK", "role": "regulator",
+             "parameters": {"vref_nom": 1.2, "vref_min": 1.18, "vref_max": 1.22, "ifb_max_a": 0}},
+            {"ref": "R2", "role": "fb_top", "value": 4220, "tol": 0.01, "tcr_ppm": 100, "aging": 0.001},
+            {"ref": "R4", "role": "fb_bottom", "value": 1000, "tol": 0.01, "tcr_ppm": 100, "aging": 0.001},
+        ]
+        for component in buck["components"]:
+            keys = component.get("parameters", {}) or ["value", "tol", "tcr_ppm", "aging"]
+            component["parameter_sources"] = {key: {"kind": "manual", "verified": True,
+                "reference": "validated fixture component specification"} for key in keys}
+        inverter = data["blocks"][0]
+        inverter["parameter_sources"] = {"load_current_a": {"kind": "project", "reference": "fixture load"}}
+        inverter["components"][0]["parameters"] = {"rout_min_ohm": 0, "rout_max_ohm": 20}
+        inverter["components"][0]["parameter_sources"] = {key: {"kind": "manual", "verified": True,
+            "reference": "fixture inverter specification"} for key in ["rout_min_ohm", "rout_max_ohm"]}
+        blocked = run(load(data), WCCADefaults(strict=True))
+        self.assertEqual([(issue.block_id, issue.scope) for issue in blocked.issues],
+                         [("B1", "project"), ("B2", "upstream")])
+        self.assertEqual(blocked.issues[0].component_ref, "")
+        self.assertIn("parameter_reference", blocked.issues[0].parameter_keys)
+        complete = run(load(data), WCCADefaults(strict=True, parameter_reference="validated temperature specification"))
+        self.assertEqual(complete.issues, [])
+        buck["components"][1]["parameter_sources"]["tol"]["verified"] = False
+        missing_component = run(load(data), WCCADefaults(strict=True, parameter_reference="validated temperature specification"))
+        self.assertEqual(missing_component.issues[0].scope, "component")
+        self.assertEqual(missing_component.issues[0].component_ref, "R2")
+        self.assertEqual(missing_component.issues[0].parameter_keys, ["tol"])
+        self.assertEqual(missing_component.issues[1].scope, "upstream")
+
     def test_strict_analysis_rejects_unverified_library_estimates(self):
         results = run(load(model()), WCCADefaults(strict=True))
         self.assertEqual(results["B1"], [])
         self.assertEqual(results.issues[0].code, "unverified_parameters")
+        self.assertEqual(results.issues[0].scope, "input")
         self.assertEqual(results.issues[1].code, "upstream_unavailable")
 
     def test_verified_device_overrides_change_actual_calculation(self):
@@ -86,14 +201,44 @@ class JointTests(unittest.TestCase):
         typical = run(load(data), WCCADefaults(strict=True))
         self.assertEqual(typical.issues[0].code, "unverified_parameters")
 
+    def test_online_parameters_must_cover_the_current_part_and_temperature(self):
+        data = model()
+        data["blocks"] = [data["blocks"][1]]
+        data["connections"] = []
+        data["external_inputs"][0]["reference"] = "validated supply range"
+        component = data["blocks"][0]["components"][0]
+        component["parameters"] = {"vout_nom": 5, "acc_total": 0.01, "dropout_max_v": 0.3}
+        component["parameter_sources"] = {key: {"kind": "datasheet", "verified": True,
+            "reference": "official fixture datasheet p3", "origin": "online", "matched_part": "MIC5209-5.0",
+            "limit_type": "guaranteed", "condition_scope": "full_operating_range", "temp_min": 0, "temp_max": 50,
+            "vin_min_v": 6, "vin_max_v": 26, "load_min_a": 0, "load_max_a": 0.05}
+            for key in component["parameters"]}
+        valid = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))
+        self.assertEqual(valid.issues, [])
+        outside = run(load(data), WCCADefaults(strict=True, temp_min=-40, temp_max=85))
+        self.assertEqual(outside.issues[0].code, "unverified_parameters")
+        self.assertEqual(outside.issues[0].parameter_diagnostics[0]["state"], "source_inapplicable")
+        self.assertIn("temperature_uncovered", [check["code"] for check in outside.issues[0].parameter_diagnostics[0]["checks"]])
+        component["part"] = "ANOTHER-LDO"
+        wrong_part = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))
+        self.assertEqual(wrong_part.issues[0].code, "unverified_parameters")
+        component["part"] = "MIC5209-5.0"
+        wrong_load = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50, load_current_a=0.1))
+        self.assertEqual(wrong_load.issues[0].code, "unverified_parameters")
+        data["external_inputs"][0]["nominal"] = 3
+        wrong_input = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))
+        self.assertEqual(wrong_input.issues[0].code, "unverified_parameters")
+
     def test_strict_load_cannot_inherit_an_unverified_extraction_value(self):
         from src.topologies import AnalysisContext
         from src.wcca_engine import analyze_block
         data = model()
         extraction = load(data)
         context = AnalysisContext(cfg=WCCADefaults(strict=True), kb={})
-        with self.assertRaisesRegex(ValueError, "负载电流"):
+        with self.assertRaisesRegex(ValueError, "负载电流") as raised:
             analyze_block(extraction.blocks[0], context)
+        self.assertEqual(raised.exception.scope, "module")
+        self.assertEqual(raised.exception.parameter_keys, ["load_current_a"])
 
     def test_pdf_page_provenance_survives_roundtrip_and_report(self):
         data = model()

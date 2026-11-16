@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -107,6 +108,10 @@ class AnalysisIssue:
     input_net: str
     test_points: list[str] = field(default_factory=list)
     upstream_block_id: str = ""
+    scope: str = "component"
+    component_ref: str = ""
+    parameter_keys: list[str] = field(default_factory=list)
+    parameter_diagnostics: list[dict] = field(default_factory=list)
 
 
 class AnalysisResults(dict[str, list["TPResult"]]):
@@ -116,9 +121,15 @@ class AnalysisResults(dict[str, list["TPResult"]]):
 
 
 class AnalysisUnavailable(ValueError):
-    def __init__(self, code: str, reason: str):
+    def __init__(self, code: str, reason: str, *, scope: str = "component",
+                 component_ref: str = "", parameter_keys: list[str] | None = None,
+                 parameter_diagnostics: list[dict] | None = None):
         super().__init__(reason)
         self.code = code
+        self.scope = scope
+        self.component_ref = component_ref
+        self.parameter_keys = list(parameter_keys or [])
+        self.parameter_diagnostics = list(parameter_diagnostics or [])
 
 
 def verified_source(source: dict | None) -> bool:
@@ -129,6 +140,92 @@ def verified_source(source: dict | None) -> bool:
     if source.get("kind") == "manual":
         return source.get("verified") is True
     return source.get("kind") in {"schematic", "bom", "datasheet", "project"}
+
+
+def verified_condition(source: dict | None, values: dict) -> bool:
+    if not verified_source(source) or source.get("verified") is not True or not isinstance(source.get("values"), dict):
+        return False
+    for key, value in values.items():
+        saved = source["values"].get(key)
+        if any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
+               for item in [saved, value]) or saved != value:
+            return False
+    return True
+
+
+def source_validation_issues(source: dict | None, part: str, temp_min: float, temp_max: float,
+                            load_a: float | None = None, input_rail=None,
+                            requires_load: bool = False, requires_input: bool = False) -> list[dict]:
+    if not isinstance(source, dict):
+        return [{"code": "source_missing", "message": "未记录该数值的资料来源"}]
+    issues = []
+    if not source.get("reference"):
+        issues.append({"code": "reference_missing", "message": "未记录资料名称或引用位置"})
+    if source.get("verified") is False or source.get("kind") == "manual" and source.get("verified") is not True:
+        issues.append({"code": "confirmation_missing", "message": "该数值的来源尚未确认"})
+    if source.get("kind") not in {"manual", "schematic", "bom", "datasheet", "project"}:
+        issues.append({"code": "source_unverified", "message": "来源仍是候选、假设或未识别的来源类型"})
+    if source.get("confidence") in {"assumed", "typical", "estimated", "unverified"} or source.get("limit_type") == "typical":
+        issues.append({"code": "not_guaranteed", "message": "资料中的数值为典型值、估计值或未核实值，不是已确认保证值"})
+    if source.get("origin") not in {"online", "review"}:
+        return issues
+    if source.get("limit_type") != "guaranteed":
+        issues.append({"code": "guarantee_missing", "message": "所记录资料未提供已核实的保证值"})
+    if (source.get("origin") == "online" and source.get("condition_scope") != "full_operating_range" or
+            source.get("origin") == "review" and source.get("condition_scope") != "project_conditions"):
+        issues.append({"code": "envelope_unverified", "message": "资料尚未核实为覆盖当前全部工况的保证规格"})
+    if str(source.get("matched_part", "")).strip().upper() != part.strip().upper():
+        issues.append({"code": "part_mismatch", "message": "资料对应型号与当前器件型号不一致",
+                       "actual": part, "documented": source.get("matched_part", "")})
+    finite = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    minimum, maximum = source.get("temp_min"), source.get("temp_max")
+    if not all(finite(value) for value in [minimum, maximum, temp_min, temp_max]) or not minimum <= temp_min <= temp_max <= maximum:
+        issues.append({"code": "temperature_uncovered", "message": "资料未覆盖当前分析温度范围",
+                       "actual": [temp_min, temp_max], "documented": [minimum, maximum], "unit": "C"})
+    if requires_load:
+        low, high = source.get("load_min_a"), source.get("load_max_a")
+        if not all(finite(value) for value in [low, high, load_a]) or not low <= load_a <= high:
+            issues.append({"code": "load_uncovered", "message": "资料未覆盖当前负载电流",
+                           "actual": load_a, "documented": [low, high], "unit": "A"})
+    if requires_input:
+        low, high = source.get("vin_min_v"), source.get("vin_max_v")
+        if input_rail is None or not all(finite(value) for value in [low, high, input_rail.v_min, input_rail.v_max]) or not low <= input_rail.v_min <= input_rail.v_max <= high:
+            issues.append({"code": "input_uncovered", "message": "资料未覆盖当前输入电压范围",
+                           "actual": [input_rail.v_min, input_rail.v_max] if input_rail else None,
+                           "documented": [low, high], "unit": "V"})
+    return issues
+
+
+def source_covers_conditions(source: dict | None, part: str, temp_min: float, temp_max: float,
+                             load_a: float | None = None, input_rail=None,
+                             requires_load: bool = False, requires_input: bool = False) -> bool:
+    return not source_validation_issues(source, part, temp_min, temp_max, load_a, input_rail, requires_load, requires_input)
+
+
+def parameter_unavailable(component: Component, key: str, value, temp_min: float, temp_max: float,
+                          load_a: float | None = None, input_rail=None,
+                          requires_load: bool = False, requires_input: bool = False,
+                          source: dict | None = None) -> AnalysisUnavailable:
+    checks = []
+    name = "实际直流电阻" if key == "dcr_ohm" else key
+    if value is None:
+        state = "value_missing"
+        reason = f"器件 {component.ref} 的 {name} 尚未填写数值"
+    elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        state = "value_invalid"
+        reason = f"器件 {component.ref} 的 {name} 不是有效的有限数值"
+    else:
+        checks = source_validation_issues(source, component.part, temp_min, temp_max,
+                                          load_a, input_rail, requires_load, requires_input)
+        applicability = {"part_mismatch", "temperature_uncovered", "load_uncovered", "input_uncovered"}
+        state = "source_inapplicable" if any(check["code"] in applicability for check in checks) else "source_unverified"
+        reason = f"器件 {component.ref} 的 {name} 已填写 {value}，" + ("资料适用性待核对" if state == "source_inapplicable" else "来源待核实")
+    diagnostic = {"key": key, "state": state, "value": value if state != "value_invalid" else None,
+                  "source": source, "checks": checks, "conditions": {"temp_min": temp_min, "temp_max": temp_max,
+                  "load_a": load_a, "input_min_v": input_rail.v_min if input_rail else None,
+                  "input_max_v": input_rail.v_max if input_rail else None}}
+    return AnalysisUnavailable("missing_parameters" if state == "value_missing" else "invalid_parameters" if state == "value_invalid" else "unverified_parameters",
+        reason, component_ref=component.ref, parameter_keys=[key], parameter_diagnostics=[diagnostic])
 
 
 @dataclass

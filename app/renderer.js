@@ -576,7 +576,7 @@ function applyZoom() {
 }
 
 function fitOverlay() {
-  if (!overlay.img?.complete || !overlay.img.naturalWidth) return;
+  if (!overlay.fit || !overlay.img?.complete || !overlay.img.naturalWidth) return;
   const wrapper = document.querySelector(".overlay-canvas-wrapper");
   if (!wrapper.clientWidth || !wrapper.clientHeight) return;
   const style = getComputedStyle(wrapper);
@@ -830,23 +830,26 @@ async function initOverlay() {
   resizeObserver.observe(document.querySelector(".overlay-canvas-wrapper"));
   overlay.canvas.addEventListener("mousemove", onOverlayHover);
   overlay.canvas.addEventListener("click", async event => {
+    const bounds = overlay.canvas.getBoundingClientRect();
+    const pointX = (event.clientX - bounds.left) / overlay.scale;
+    const pointY = (event.clientY - bounds.top) / overlay.scale;
     onOverlayHover(event);
     const component = overlay.hoverComp;
-    if (window.WorkflowUI?.enabled && await window.WorkflowUI.focusDifference(component || {})) return;
+    if (window.WorkflowUI?.enabled && component && await window.WorkflowUI.focusDifference(component)) return;
     if (window.WorkflowUI?.enabled && component && !["testpoint", "connection"].includes(component.role)) {
       void window.WorkflowUI.openComponent(component, event);
       return;
     }
-    const bounds = overlay.canvas.getBoundingClientRect();
-    const pointX = (event.clientX - bounds.left) / overlay.scale;
-    const pointY = (event.clientY - bounds.top) / overlay.scale;
     const frames = overlay.issueFrames.filter(frame => {
       if (overlay.layers && !overlay.layers.unavailable) return false;
       const [left, top, width, height] = frame.bbox;
       return pointX >= left && pointX <= left + width && pointY >= top && pointY <= top + height;
     }).sort((first, second) => first.bbox[2] * first.bbox[3] - second.bbox[2] * second.bbox[3]);
     const issueBlockId = overlay.blockIssues[component?.blockId] ? component.blockId : frames[0]?.blockId;
-    if (issueBlockId) selectIssueBlock(issueBlockId, false);
+    if (issueBlockId) {
+      selectIssueBlock(issueBlockId, false, { openDiagnostic: false });
+      if (window.WorkflowUI?.enabled) await window.WorkflowUI.openModule(issueBlockId, event);
+    }
     else if (component?.connectionTarget) jumpToLocation(component.connectionTarget);
     else {
       clearIssueSelection();
@@ -1051,7 +1054,7 @@ function focusOverlayLocation(location) {
   wrapper.scrollTop = Math.max(0, location.bbox[1] * overlay.scale - 80);
 }
 
-function selectIssueBlock(blockId, navigate = true, { revealMessage = true } = {}) {
+function selectIssueBlock(blockId, navigate = true, { revealMessage = true, openDiagnostic = true } = {}) {
   const issue = overlay.blockIssues[blockId];
   const block = overlay.data?.blocks?.find(item => item.id === blockId);
   if (!issue || !block) return;
@@ -1063,7 +1066,7 @@ function selectIssueBlock(blockId, navigate = true, { revealMessage = true } = {
   overlay.detailsVisible = true;
   updateOverlayPanels();
   updateIssueSelection();
-  $("overlay-status").textContent = `${blockId} · ${issue.reason}`;
+  $("overlay-status").textContent = `${blockId} · ${window.WorkflowUI?.enabled ? window.WorkflowUI.issueText(issue) : issue.reason}`;
   if (navigate) {
     const locations = blockIssueLocations(block);
     const location = locations.find(item => item.source_id === overlay.sourceId) || locations[0] ||
@@ -1071,12 +1074,13 @@ function selectIssueBlock(blockId, navigate = true, { revealMessage = true } = {
     jumpToLocation(location);
   } else {
     if (revealMessage) {
-      const message = Array.from($("joint-issues").children).find(item => item.dataset.issueBlock === blockId);
+      const message = Array.from($("joint-issues").querySelectorAll("[data-issue-block]")).find(item => item.dataset.issueBlock === blockId);
       message?.scrollIntoView({ block: "nearest", inline: "nearest" });
       message?.focus({ preventScroll: true });
     }
     drawOverlay();
   }
+  if (openDiagnostic && window.WorkflowUI?.enabled) void window.WorkflowUI.openModule(blockId);
 }
 
 function sourceImagePath(dir, source) {
@@ -1332,11 +1336,12 @@ function renderJointControls() {
         button.className = "ghost";
         const selectionKey = JSON.stringify(["tp", block.id, tp.id, loc.source_id || "", loc.bbox || null]);
         button.dataset.locationKey = selectionKey;
-        const sourceName = sources.find(s => s.id === loc.source_id)?.name || loc.source_id;
+        if (window.WorkflowUI?.enabled && issue) button.dataset.issueScope = ComponentWorkspace.issueScope(issue);
+        const sourceName = sources.find(s => s.id === loc.source_id)?.name || loc.source_id || (sources.length ? "未定位页面" : "当前图纸");
         button.textContent = `${block.id} / ${tp.id} · ${sourceName} · ${result
           ? `${result.eva_min.toFixed(3)}~${result.eva_max.toFixed(3)} V`
-          : issue ? `无法计算：${issue.reason}` : "未分析"}`;
-        button.classList.add(resolved ? "tp-good" : "tp-bad");
+          : issue ? `无法计算：${window.WorkflowUI?.enabled ? window.WorkflowUI.issueText(issue) : issue.reason}` : "未分析"}`;
+        button.classList.add(resolved && !result?.warnings?.length ? "tp-good" : "tp-bad");
         button.onclick = () => {
           if (issue) selectIssueBlock(block.id, false, { revealMessage: false });
           else clearIssueSelection();
@@ -1349,7 +1354,11 @@ function renderJointControls() {
       }
     }
   }
-  for (const blockId of Object.keys(issueMap)) {
+  if (window.WorkflowUI?.enabled) {
+    const rootCount = window.WorkflowUI.renderIssueGroups(issueMap);
+    if (rootCount && !blockerMessage) $("overlay-status").textContent = `${rootCount} 个根因 · 影响 ${Object.keys(issueMap).length} 个模块`;
+  }
+  for (const blockId of window.WorkflowUI?.enabled ? [] : Object.keys(issueMap)) {
     const issue = issueMap[blockId];
     const block = (overlay.data.blocks || []).find(item => item.id === blockId);
     if (!block) continue;
@@ -1426,6 +1435,11 @@ function overlayMarkerVisible(component, view = overlay) {
   return Object.keys(view.layers).some(layer => view.layers[layer] && flags[layer]);
 }
 
+function overlayIssueColor(issue) {
+  if (!window.WorkflowUI?.enabled) return "#dc2626";
+  return ComponentWorkspace.issueScope(issue) === "upstream" ? "#64748b" : "#b45309";
+}
+
 function drawOverlay(hoverComp = null, view = overlay) {
   if (!view.img?.complete || !view.img.naturalWidth || !view.ctx) return;
   const ctx = view.ctx;
@@ -1453,19 +1467,21 @@ function drawOverlay(hoverComp = null, view = overlay) {
     const res = view.results?.[comp.resultKey || comp.ref];
     const hasWarn = (!view.layers || view.layers.unavailable) && res?.warnings?.length > 0;
     if (hasWarn) color = "#dc2626"; // 分析有风险项:红框加粗
-    if (hasBlockIssue) color = "#dc2626";
+    if (hasBlockIssue && !hasWarn) color = overlayIssueColor(view.blockIssues[comp.blockId]);
 
     // 风险项闪烁:熄灭相位跳过边框和标签(电压徽章常亮保证可读)
     const blinkOff = (hasWarn || isIssueBlock) && !view.blinkOn;
     if (!blinkOff) {
       ctx.strokeStyle = color;
       ctx.lineWidth = isHover || hasWarn || isIssueBlock ? 3 : 2;
+      ctx.setLineDash(hasBlockIssue && window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(view.blockIssues[comp.blockId]) === "upstream" ? [6, 4] : []);
       ctx.strokeRect(x, y, w, h);
+      ctx.setLineDash([]);
 
       // 标签背景(TP 只显示位号;风险项加 ⚠️)
       const number = window.WorkflowUI?.enabled ? window.WorkflowUI.changeNumber(comp) : 0;
       const label = (view.layers && number ? `${number}. ` : "") + (comp.part === "TP" || hasBlockIssue ? comp.ref
-        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn || isIssueBlock ? " ⚠️" : "");
+        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn || isIssueBlock && !window.WorkflowUI?.enabled ? " ⚠️" : "");
       ctx.font = "12px sans-serif";
       const metrics = ctx.measureText(label);
       ctx.fillStyle = color;
@@ -1504,15 +1520,19 @@ function drawOverlay(hoverComp = null, view = overlay) {
     const selected = frame.blockId === view.selectedIssueBlockId;
     const dimmed = frame.blockId === view.flashBlockId && !view.blinkOn;
     ctx.save();
-    ctx.strokeStyle = dimmed ? "#fca5a5" : "#dc2626";
+    const color = overlayIssueColor(view.blockIssues[frame.blockId]);
+    ctx.globalAlpha = dimmed ? 0.45 : 1;
+    ctx.strokeStyle = color;
     ctx.lineWidth = selected ? 3 : 2;
+    ctx.setLineDash(window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(view.blockIssues[frame.blockId]) === "upstream" ? [6, 4] : []);
     ctx.strokeRect(left, top, width, height);
+    ctx.setLineDash([]);
     ctx.font = "12px sans-serif";
     const labelWidth = ctx.measureText(frame.blockId).width + 8;
     const labelLeft = Math.max(0, Math.min(left, view.canvas.width - labelWidth));
     const labelTop = top + height + 19 <= view.canvas.height
       ? top + height + 3 : Math.max(0, top - 18);
-    ctx.fillStyle = dimmed ? "#fca5a5" : "#dc2626";
+    ctx.fillStyle = color;
     ctx.fillRect(labelLeft, labelTop, labelWidth, 16);
     ctx.fillStyle = "#fff";
     ctx.fillText(frame.blockId, labelLeft + 4, labelTop + 12);

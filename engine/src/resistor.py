@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from .config import WCCADefaults
-from .models import AnalysisUnavailable, Component, verified_source
+from .models import AnalysisUnavailable, Component, source_covers_conditions, verified_condition, parameter_unavailable
 
 
 @dataclass
@@ -23,21 +23,25 @@ class ResistorExtremes:
 
 def resistor_extremes(comp: Component, cfg: WCCADefaults) -> ResistorExtremes:
     if comp.value is None:
-        raise AnalysisUnavailable("missing_parameters", f"电阻 {comp.ref} 缺少阻值")
+        raise parameter_unavailable(comp, "value", comp.value, cfg.temp_min, cfg.temp_max)
     if cfg.strict:
         for key, fallback in [("value", None), ("tol", "r_tol"), ("tcr_ppm", "r_tcr_ppm"), ("aging", "r_aging")]:
             value = getattr(comp, key)
-            if value is None and fallback and fallback in cfg.explicit_parameters and cfg.parameter_reference:
+            rule = {"tol": "rTol", "tcr_ppm": "tcr", "aging": "aging"}.get(key)
+            has_rule = bool(cfg.parameter_reference) if cfg.condition_sources is None else bool(rule) and verified_condition(
+                cfg.condition_sources.get("resistors"), {rule: getattr(cfg, fallback)} if fallback else {})
+            if value is None and fallback and fallback in cfg.explicit_parameters and has_rule:
                 continue
-            if value is None or not verified_source(comp.parameter_sources.get(key)):
-                raise AnalysisUnavailable("unverified_parameters", f"电阻 {comp.ref} 的 {key} 缺少有依据的参数；不使用经验默认值")
-        if not cfg.parameter_reference:
-            raise AnalysisUnavailable("unverified_parameters", "分析温度工况缺少项目依据")
+            if value is None or not source_covers_conditions(comp.parameter_sources.get(key), comp.part, cfg.temp_min, cfg.temp_max):
+                raise parameter_unavailable(comp, key, value, cfg.temp_min, cfg.temp_max, source=comp.parameter_sources.get(key))
+        if cfg.condition_sources is None and not cfg.parameter_reference:
+            raise AnalysisUnavailable("unverified_parameters", "分析温度工况缺少项目依据",
+                                      scope="project", parameter_keys=["temp_min", "temp_max", "parameter_reference"])
     tol = comp.tol if comp.tol is not None else cfg.r_tol
     tcr = comp.tcr_ppm if comp.tcr_ppm is not None else cfg.r_tcr_ppm
     aging = comp.aging if comp.aging is not None else cfg.r_aging
     if not all(math.isfinite(value) for value in [comp.value, tol, tcr, aging]) or comp.value <= 0 or not 0 <= tol < 1 or tcr < 0 or not 0 <= aging < 1:
-        raise AnalysisUnavailable("invalid_parameters", f"电阻 {comp.ref} 参数范围无效")
+        raise AnalysisUnavailable("invalid_parameters", f"电阻 {comp.ref} 参数范围无效", component_ref=comp.ref)
 
     temp_shift = tcr * cfg.delta_t / 1e6  # ppm → 相对值
     shifts = {"初始误差": tol, "温漂": temp_shift, "老化": aging}

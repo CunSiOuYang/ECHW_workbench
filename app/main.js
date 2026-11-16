@@ -1,5 +1,5 @@
 // Electron 主进程:窗口管理 + 调用 Python WCCA 引擎
-const { app, BrowserWindow, ipcMain, dialog, nativeImage } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, nativeImage, shell } = require("electron");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -8,6 +8,7 @@ const { BackendConnection } = require("./backend-connection");
 const { submitJointTask } = require("./joint-task");
 const { ListenerHost } = require("./listener-host");
 const { WorkspaceStore } = require("./workspace-store");
+const { ParameterResearch } = require("./parameter-enrichment");
 const { resolveRuntime, registerRuntime, seedComponentLibrary, appendRuntimeLog } = require("./runtime-layout");
 
 // 交付布局:软件根/ engine/ python/ data/;兼容开发期平铺布局(自动探测)
@@ -28,6 +29,15 @@ const INBOX = path.join(DATA_ROOT, "copilot_inbox");
 const OUTBOX = path.join(DATA_ROOT, "copilot_outbox");
 const LIBRARY = path.join(DATA_ROOT, "library"); // 归档库(长期资产)
 const connection = new BackendConnection(INBOX);
+const parameterResearch = new ParameterResearch({ dataRoot: DATA_ROOT, workspaceStore,
+  session: () => {
+    const file = path.join(INBOX, ".connection.json");
+    if (!fs.existsSync(file)) return null;
+    const request = JSON.parse(fs.readFileSync(file, "utf8"));
+    return request.session_id === connection.sessionId && request.owner_pid === process.pid ? request : null;
+  }, onDocumentUpdate: update => {
+    for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send("workspace-document-status", update);
+  } });
 let listenerHost = null;
 let shuttingDown = false;
 
@@ -150,6 +160,12 @@ function watchStatus(win) {
   let lastSequence = 0;
   const publish = () => {
     try {
+      for (const update of parameterResearch.reconcile()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send("workspace-enriched", update);
+          win.webContents.send("log", `[补参] 联网查询完成，可靠参数已合并，候选与缺项保留待确认\n`);
+        }
+      }
       listenerHost?.reconcile();
     } catch (error) {
       listenerHost?.fail(error);
@@ -191,7 +207,9 @@ function createWindow() {
         if (event.kind === "TRIGGER") {
           const task = JSON.parse(fs.readFileSync(event.file, "utf8"));
           const sources = task.sources || [];
-          const message = `识别任务 ${path.basename(event.file).slice(0, 12)}：${sources.length || 1} 个来源，BOM ${sources.filter(source => source.purpose === "bom").length} 页；等待当前 Copilot 对话的通知接管，不创建新对话`;
+          const message = task.type === "parameter_lookup"
+            ? `联网补参 ${path.basename(event.file).slice(0, 12)}：${sources.length} 组器件；等待当前 Copilot 对话查询厂家资料`
+            : `识别任务 ${path.basename(event.file).slice(0, 12)}：${sources.length || 1} 个来源，BOM ${sources.filter(source => source.purpose === "bom").length} 页；等待当前 Copilot 对话的通知接管，不创建新对话`;
           win.webContents.send("log", `[识别] ${message}\n`);
           appendRuntimeLog(runtime, message);
         } else if (!process.argv.includes("--copilot-managed")) {
@@ -289,6 +307,22 @@ ipcMain.handle("retry-recognition", () => {
 ipcMain.handle("workspace-load", (_event, jsonPath) => workspaceStore.load(jsonPath));
 ipcMain.handle("workspace-save", (_event, jsonPath, revision, edits, choices) => workspaceStore.save(jsonPath, revision, edits, choices));
 ipcMain.handle("workspace-import-bom", (_event, jsonPath, bom) => workspaceStore.importBom(jsonPath, bom));
+ipcMain.handle("workspace-research", (_event, jsonPath, revision, conditions, force) => {
+  connection.assertConnected();
+  return parameterResearch.submit(jsonPath, revision, conditions, Boolean(force));
+});
+ipcMain.handle("workspace-research-approve", (_event, jsonPath, revision, selections) => parameterResearch.approve(jsonPath, revision, selections));
+ipcMain.handle("workspace-documents", (_event, file) => { workspaceStore.directory(file); return parameterResearch.documents.list(file); });
+ipcMain.handle("workspace-document-cancel", (_event, file, id) => { workspaceStore.directory(file); return parameterResearch.documents.cancel(file, id); });
+ipcMain.handle("workspace-document-retry", (_event, file, id) => { workspaceStore.directory(file); return parameterResearch.documents.retry(file, id); });
+ipcMain.handle("workspace-research-source", async (_event, jsonPath, groupId, candidateIndex, field) => {
+  const workspace = workspaceStore.load(jsonPath);
+  const candidate = workspace.enrichment?.job?.groups?.find(group => group.id === groupId)?.candidates?.[candidateIndex];
+  const url = new URL(candidate?.parameters?.[field]?.source?.url);
+  if (url.protocol !== "https:" || url.username || url.password || url.port && url.port !== "443" ||
+      !url.hostname.includes(".") || /^(127\.|10\.|192\.168\.|169\.254\.)/.test(url.hostname)) throw new Error("资料地址无效");
+  await shell.openExternal(url.href);
+});
 ipcMain.handle("workspace-report", (_event, jsonPath, runId) => workspaceStore.report(jsonPath, runId));
 ipcMain.handle("workspace-export-report", async (event, jsonPath, runId) => {
   const report = workspaceStore.report(jsonPath, runId);
@@ -306,10 +340,10 @@ ipcMain.handle("workspace-analyze", async (event, jsonPath, revision, settings) 
     const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(jsonPath), "task.json"), "utf8"));
     if (JSON.stringify(extraction.sources) !== JSON.stringify(manifest.sources)) throw new Error("联合任务原图清单发生变化");
   }
-  return workspaceStore.analyze(jsonPath, revision, settings, async ({ inputPath, outputPath }) => {
-    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(settings)];
-    if (settings.mode === "strict") args.push("--strict");
-    if (settings.reference) args.push("--parameter-reference", String(settings.reference));
+  return workspaceStore.analyze(jsonPath, revision, settings, async ({ inputPath, outputPath, run }) => {
+    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(run.settings),
+      "--condition-sources", JSON.stringify(run.settings.conditionSources)];
+    if (run.settings.mode === "strict") args.push("--strict");
     const result = await runPython(args, event.sender, "log");
     if (result.code !== 0) throw new Error(result.stderr || "本轮计算失败，上一轮结果保留");
     return JSON.parse(fs.readFileSync(outputPath.replace(/\.md$/, ".json"), "utf8"));
@@ -490,6 +524,7 @@ ipcMain.handle("archive-to-library", (_e, fp) => {
   if (!/^[0-9a-f]{12}$/.test(fp)) return { ok: false, msg: "非法指纹" };
   if (!fs.existsSync(src)) return { ok: false, msg: "工作台无此档案" };
   if (runningEngineJobs || workspaceStore.busy.size) return { ok: false, msg: "本轮正在计算，请完成后再归档" };
+  if (parameterResearch.hasPending(path.join(OUTBOX, fp))) return { ok: false, msg: "此档案正在联网补参，请完成或取消查询后再归档" };
   if (fs.existsSync(dst)) return { ok: false, msg: "library 已收录此图" };
   fs.mkdirSync(LIBRARY, { recursive: true });
   fs.renameSync(src, dst);
@@ -630,7 +665,7 @@ function deletionTarget(fp, where) {
       path.relative(fs.realpathSync(root), fs.realpathSync(dir)) !== fp) {
     throw new Error("档案目录不是受支持的本地目录,拒绝删除链接或外部路径");
   }
-  if (runningEngineJobs || fs.existsSync(path.join(INBOX, `${fp}.request.json`))) {
+  if (runningEngineJobs || parameterResearch.hasPending(dir) || fs.existsSync(path.join(INBOX, `${fp}.request.json`))) {
     throw new Error("档案正在提取或分析,请等待任务完成后再删除");
   }
   return { dir, stat };
@@ -784,6 +819,7 @@ if (app.requestSingleInstanceLock()) {
   app.on("before-quit", (event) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    parameterResearch.documents.stop();
     try {
       connection.close();
     } catch (error) {

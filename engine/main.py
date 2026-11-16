@@ -31,6 +31,11 @@ from src.wcca_engine import run as wcca_run
 def _apply_overrides(cfg, args) -> None:
     cfg.strict = getattr(args, "strict", False)
     cfg.parameter_reference = getattr(args, "parameter_reference", "") or ""
+    condition_sources = getattr(args, "condition_sources", None)
+    if condition_sources is not None:
+        cfg.condition_sources = json.loads(condition_sources)
+        if not isinstance(cfg.condition_sources, dict):
+            raise ValueError("Condition sources must be an object")
     for arg_name, attr in [("temp_min", "temp_min"), ("temp_max", "temp_max"),
                            ("r_tol", "r_tol"), ("tcr", "r_tcr_ppm"),
                            ("aging", "r_aging"), ("load", "load_current_a")]:
@@ -70,6 +75,7 @@ def cmd_analyze(args) -> None:
         "aging": settings.wcca.r_aging, "load_current_a": settings.wcca.load_current_a,
         "reference": settings.wcca.parameter_reference,
         "explicit": sorted(settings.wcca.explicit_parameters),
+        "condition_sources": settings.wcca.condition_sources,
     })
     if getattr(args, "results_only", False):
         print(json.dumps({"result": "complete", "mode": "strict" if settings.wcca.strict else "exploratory",
@@ -132,6 +138,7 @@ def main() -> None:
         p.add_argument("--load", type=float, help="负载电流(A)")
         p.add_argument("--strict", action="store_true", help="拒绝缺少来源的器件估值")
         p.add_argument("--parameter-reference", default="", help="工况与批量参数的项目依据")
+        p.add_argument("--condition-sources", help="JSON encoded scoped condition sources")
         p.add_argument("--results-only", action="store_true", help="只保存本轮计算数据，不生成正式报告")
         p.add_argument("--out")
 

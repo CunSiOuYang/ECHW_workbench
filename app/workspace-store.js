@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { createWorkspace, editProperty, beginRun, completeRun } = require("./component-workspace");
+const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter } = require("./component-workspace");
 
 function atomicJson(file, value) {
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
@@ -63,9 +63,25 @@ class WorkspaceStore {
       if (!workspace.baseline.blocks?.some(block => block.id === id) || input &&
           (!Number.isFinite(input.nominal) || input.nominal === 0 || !Number.isFinite(input.tolerance) ||
             input.tolerance < 0 || input.tolerance >= 1 || !String(input.reference || "").trim())) throw new Error("输入电源需有有效电压、容差和依据");
-      workspace.inputChoices[id] = input;
+      workspace.inputChoices[id] = input ? JSON.parse(JSON.stringify(input)) : null;
+      if (input?.source) workspace.inputChoices[id].source = conditionSource(input.source, { nominal: input.nominal, tolerance: input.tolerance });
       workspace.revision++;
     }
+    for (const [name, condition] of Object.entries(choices.conditions || {})) {
+      workspace = editCondition(workspace, name, condition.values, condition.source);
+    }
+    for (const [id, load] of Object.entries(choices.loads || {})) {
+      if (!workspace.baseline.blocks?.some(block => block.id === id)) throw new Error("未找到负载所属模块");
+      if (load === null) {
+        workspace.loadChoices ||= {}; workspace.loadChoices[id] = { use_common: true }; workspace.revision++; continue;
+      }
+      if (!load ||
+          typeof load.value !== "number" || !Number.isFinite(load.value) || load.value < 0) throw new Error("请填写有效的模块负载电流");
+      workspace.loadChoices ||= {};
+      workspace.loadChoices[id] = { value: load.value, source: conditionSource(load.source, { load: load.value }) };
+      workspace.revision++;
+    }
+    if (choices.parameterReview) workspace = reviewParameter(workspace, choices.parameterReview);
     atomicJson(path.join(directory, "workspace.json"), workspace);
     return workspace;
   }
@@ -81,6 +97,20 @@ class WorkspaceStore {
     return next;
   }
 
+  updateEnrichment(jsonPath, expectedRevision, transform, parametersChanged = true) {
+    const directory = this.directory(jsonPath);
+    if (this.busy.has(directory)) throw new Error("本轮正在计算，暂不能合并联网参数");
+    const workspace = this.load(jsonPath);
+    if (workspace.revision !== expectedRevision) throw new Error("参数版本已变化，请重新加载补参建议");
+    const next = transform(JSON.parse(JSON.stringify(workspace)));
+    if (JSON.stringify(next.baseline) !== JSON.stringify(workspace.baseline) ||
+        JSON.stringify(next.runs) !== JSON.stringify(workspace.runs) ||
+        JSON.stringify(next.overrides) !== JSON.stringify(workspace.overrides)) throw new Error("补参不能修改原始基线、历史或手动覆盖");
+    next.revision = workspace.revision + (parametersChanged ? 1 : 0);
+    atomicJson(path.join(directory, "workspace.json"), next);
+    return next;
+  }
+
   async analyze(jsonPath, expectedRevision, settings, calculate) {
     const directory = this.directory(jsonPath);
     if (this.busy.has(directory)) throw new Error("此档案已有计算任务");
@@ -88,7 +118,7 @@ class WorkspaceStore {
     if (workspace.revision !== expectedRevision) throw new Error("参数版本已变化，请重新加载");
     if (workspace.runs.length >= 100) throw new Error("当前档案已达到 100 轮，请归档后新建任务");
     if (!["strict", "exploratory"].includes(settings.mode)) throw new Error("Invalid analysis mode");
-    const run = beginRun(workspace, settings);
+    const run = beginRun(workspace, conditionSettings(workspace, settings));
     const pending = path.join(directory, ".running-" + run.id);
     this.busy.add(directory);
     try {
@@ -117,9 +147,10 @@ class WorkspaceStore {
       `- 分析模式：${run.settings.mode === "strict" ? "正式分析（有据参数）" : "方案试算（含假设，不作为验证通过结论）"}`,
       `- 完成时间：${run.completed_at}`, `- 输入版本：${run.revision}`,
       `- 结果状态：${run.results._analysis_status}`, "", "## 分析设置", ""];
-    for (const [key, value] of Object.entries(run.settings)) lines.push(`- ${escape(key)}: ${escape(value)}`);
+    for (const [key, value] of Object.entries(run.settings)) lines.push(`- ${escape(key)}: ${escape(typeof value === "object" ? JSON.stringify(value) : value)}`);
     lines.push("", "### 引擎实际采用的设置", "");
-    for (const [key, value] of Object.entries(run.results._settings || {})) lines.push(`- ${escape(key)}: ${escape(Array.isArray(value) ? value.join(", ") : value)}`);
+    for (const [key, value] of Object.entries(run.results._settings || {})) lines.push(`- ${escape(key)}: ${escape(Array.isArray(value) ? value.join(", ") :
+      value && typeof value === "object" ? JSON.stringify(value) : value)}`);
     lines.push("", "## 本轮器件输入", "", "| 模块 | 位号 | 型号 | 参数及来源 |", "|---|---|---|---|");
     for (const block of run.extraction.blocks || []) for (const component of block.components || []) {
       const inputs = { value: component.value, tol: component.tol, tcr_ppm: component.tcr_ppm,

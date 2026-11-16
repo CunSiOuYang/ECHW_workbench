@@ -137,7 +137,8 @@ class ListenerHost {
     const progress = kind === "TRIGGER" ? {
       request_id: path.basename(file).slice(0, 12), dispatch_id: crypto.randomUUID(),
       stage: "awaiting_acceptance", started_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(),
-      total_sources: request?.sources?.length || 1, completed_sources: [], message: "识别任务已排队，等待当前 Copilot 对话认领",
+      total_sources: request?.sources?.length || 1, completed_sources: [],
+      message: request?.type === "parameter_lookup" ? "联网补参任务已排队，等待当前 Copilot 对话查询" : "识别任务已排队，等待当前 Copilot 对话认领",
     } : null;
     this.lastWaitNotice = 0;
     writeJson(statusFile, {
@@ -242,7 +243,9 @@ class ListenerHost {
               Date.parse(received.updated_at) > Date.now() + 5000) {
             this.fail(new Error("识别回执含不属于当前任务的来源或无效时间")); return;
           }
-          const labels = { accepted: "分析助手已接管，准备读取资料", reading_sources: "正在读取资料",
+          const labels = task.type === "parameter_lookup" ? { accepted: "助手已接管联网补参", reading_sources: "正在查询厂家资料",
+            source_complete: "已核查一组器件资料", linking_bom: "正在核对型号", building_model: "正在校验参数适用条件",
+            publishing: "正在发布联网补参建议" } : { accepted: "分析助手已接管，准备读取资料", reading_sources: "正在读取资料",
             source_complete: "已完成来源核查", linking_bom: "正在关联 BOM 与物理器件",
             building_model: "正在建立电路连接和计算模型", publishing: "正在保存 BOM 与识别模型" };
           const source = task.sources?.find(item => item.id === received.source_id);

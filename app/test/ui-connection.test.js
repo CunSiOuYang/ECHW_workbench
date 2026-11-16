@@ -127,6 +127,20 @@ test("real Electron edits BOM-bound properties and compares immutable analysis r
   assert.equal(fs.existsSync(path.join(root, "copilot_inbox", ".listener_alive")), false);
 });
 
+test("real Electron reads cached official PDF pages and owns download cancellation and retry", { timeout: 45000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-document-ui-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--document-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /DOCUMENT_WORKFLOW_OK/);
+  const listener = JSON.parse(fs.readFileSync(path.join(root, "parameter-listener.json"), "utf8"));
+  assert.equal(isRunning(listener.pid), false);
+});
+
 test("real Electron links analysis issues and schematic flashes", { timeout: 60000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-issue-overlay-"));
   const env = { ...process.env, WCCA_TEST_DATA: root };
