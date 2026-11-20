@@ -7,7 +7,17 @@ const { DatasheetCache } = require("../datasheet-cache");
 const { WorkspaceStore } = require("../workspace-store");
 
 module.exports = async function verifyParameterWorkflow(win, root, image) {
-  const evaluate = source => win.webContents.executeJavaScript(source);
+  const evaluate = async source => {
+    try { return await win.webContents.executeJavaScript(source); }
+    catch (error) { throw new Error(`Parameter UI evaluation failed: ${source}`, { cause: error }); }
+  };
+  const display = value => evaluate(`(() => {const select=document.getElementById("overlay-display");
+    select.value=${JSON.stringify(value)};select.dispatchEvent(new Event("change"));})()`);
+  const clickDiagram = (id, x, y) => evaluate(`(() => {const canvas=document.getElementById(${JSON.stringify(id)});
+    const bounds=canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new MouseEvent("click",{clientX:bounds.left+${x}*bounds.width/canvas.width,
+      clientY:bounds.top+${y}*bounds.height/canvas.height,bubbles:true}));})()`);
+  await evaluate('document.getElementById("analysis-mode").value="strict"');
   async function until(check) {
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
@@ -38,21 +48,6 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   }
   await until(() => evaluate('window.WorkflowUI?.enabled'));
   assert.equal(await evaluate('document.getElementById("json-text").getClientRects().length'), 0);
-  const helpBounds = await evaluate(`(() => {
-    const help=document.querySelector(".parameter-help");const bounds=help.getBoundingClientRect();
-    return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
-  })()`);
-  win.webContents.sendInputEvent({ type: "mouseMove", ...helpBounds });
-  await until(() => evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display !== "none"'));
-  win.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, ...helpBounds });
-  win.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, ...helpBounds });
-  win.webContents.sendInputEvent({ type: "mouseMove", x: 1, y: 1 });
-  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-  assert.equal(await evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display'), "none",
-    "A clicked parameter help must disappear as soon as the pointer leaves");
-  await evaluate('document.querySelector(".parameter-help").focus()');
-  assert.equal(await evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display'), "none",
-    "Focus alone must not pin the parameter help");
   const circuitFile = path.join(root, "input-circuit.png");
   const bomFile = path.join(root, "input-bom.png");
   fs.writeFileSync(circuitFile, image); fs.writeFileSync(bomFile, image);
@@ -110,6 +105,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   }], inventory: [
     { ref: "U1", part: "MIC5209-5.0", bbox: [320, 200, 190, 140] },
     { ref: "R99", value: 10000, bbox: [160, 420, 24, 48] },
+    { ref: "R99", board_id: "second-board", part: "other-board-resistor", bbox: [426, 250, 22, 32] },
   ] };
   fs.writeFileSync(path.join(directory, "extraction.json"), JSON.stringify(extraction));
   fs.writeFileSync(path.join(directory, "bom.json"), JSON.stringify({ rows: [{ id: "b1", refs: ["U1"],
@@ -126,13 +122,35 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   seedConditions(file);
   await evaluate('document.getElementById("p-temp-min").value="-40";document.getElementById("p-temp-max").value="85";document.getElementById("p-load").value="0.02";document.getElementById("parameter-reference").value="fixture project operating conditions"');
   win.webContents.send("load-json", file);
-  await until(() => evaluate('WorkflowUI.state.workspace?.runs.length === 1'));
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].results._analysis_status'), "unavailable",
-    "First strict run must not borrow assumed chip precision");
+  await until(() => evaluate('WorkflowUI.state.workspace?.check && !WorkflowUI.state.busy'));
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 0);
+  assert.equal(await evaluate('WorkflowUI.state.workspace.check.results._analysis_status'), "unavailable",
+    "Initial checks must not borrow assumed precision or create an empty analysis round");
+  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), true);
+  assert.match(await evaluate('document.getElementById("current-round").textContent'), /当前检查/);
   assert.equal(fs.existsSync(path.join(directory, "wcca.md")), false, "Analysis does not generate a formal report automatically");
   await until(() => evaluate('overlay.img?.complete'));
   await until(() => evaluate('WorkflowUI.state.workspace.enrichment?.job?.status === "queued"'));
+  await evaluate('document.getElementById("btn-module-conditions").onclick()');
+  const helpBounds = await evaluate(`(() => {
+    const help=document.querySelector(".parameter-help");const bounds=help.getBoundingClientRect();
+    return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
+  })()`);
+  win.webContents.sendInputEvent({ type: "mouseMove", ...helpBounds });
+  await until(() => evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display !== "none"'));
+  win.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, ...helpBounds });
+  win.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, ...helpBounds });
+  win.webContents.sendInputEvent({ type: "mouseMove", x: 1, y: 1 });
+  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display'), "none",
+    "A clicked parameter help must disappear as soon as the pointer leaves");
+  await evaluate('document.querySelector(".parameter-help").focus()');
+  assert.equal(await evaluate('getComputedStyle(document.querySelector(".parameter-tooltip")).display'), "none",
+    "Focus alone must not pin the parameter help");
+  await evaluate('document.getElementById("analysis-conditions-close").click()');
   const researchId = await evaluate('WorkflowUI.state.workspace.enrichment.job.id');
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "research");
+  await captureConditionState("first-check-research", "condition-overview");
   const researchRequest = JSON.parse(fs.readFileSync(path.join(root, "copilot_inbox", researchId + ".request.json"), "utf8"));
   assert.equal(researchRequest.type, "parameter_lookup");
   await until(() => JSON.parse(fs.readFileSync(path.join(root, "copilot_inbox", ".status.json"), "utf8")).task_progress?.request_id === researchId);
@@ -158,30 +176,34 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
         dropout_max_v: { value: 300, unit: "mV", limit_type: "guaranteed", source: evidence },
       } }] })) }));
   await until(() => evaluate('WorkflowUI.state.workspace.enrichment.job.status === "complete"'));
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 0,
+    "Research completion must not silently create an analysis round");
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "analysis");
   assert.equal(await evaluate('ComponentWorkspace.properties(WorkflowUI.state.workspace,ComponentWorkspace.components(WorkflowUI.state.workspace).find(device=>device.ref==="U1").id).find(field=>field.key==="acc_total").value'), 0.01,
     "A claimed, verified lookup result must fill the field without per-field manual entry");
-  assert.equal(await evaluate('document.querySelectorAll("[data-overlay-layer]").length'), 4,
-    "The two canvases must share four independent overlay-layer checkboxes");
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("[data-overlay-layer]")).map(input=>input.checked)'),
-    [false, true, true, true], "Comparison defaults show changes and unavailable items, not knowledge-library noise");
+  assert.equal(await evaluate('document.getElementById("overlay-display").value'), "focus");
   const hiddenLayers = await evaluate(`(() => {
-    for(const input of document.querySelectorAll("[data-overlay-layer]")){input.checked=false;input.dispatchEvent(new Event("change"));}
+    const control=document.getElementById("overlay-display");control.value="none";control.dispatchEvent(new Event("change"));
     const original=document.createElement("canvas");original.width=overlay.canvas.width;original.height=overlay.canvas.height;
     original.getContext("2d").drawImage(overlay.img,0,0);
     const first=original.getContext("2d").getImageData(0,0,original.width,original.height).data;
     const second=overlay.ctx.getImageData(0,0,original.width,original.height).data;
-    return {same:first.every((value,index)=>value===second[index]),checked:document.querySelectorAll("[data-overlay-layer]:checked").length};
+    return first.every((value,index)=>value===second[index]);
   })()`);
-  assert.deepEqual(hiddenLayers, { same: true, checked: 0 }, "Unchecking every layer must show only the unchanged source image");
-  assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("wcca-overlay-layers"))'),
-    { knowledge: false, unavailable: false, parameters: false, results: false }, "An empty layer selection must be remembered");
-  await evaluate(`(() => {
-    const bounds=overlay.canvas.getBoundingClientRect();
-    overlay.canvas.dispatchEvent(new MouseEvent("click",{clientX:bounds.left+350*overlay.scale,clientY:bounds.top+250*overlay.scale,bubbles:true}));
-  })()`);
-  assert.equal(await evaluate('document.getElementById("component-popover").classList.contains("hidden")'), true,
-    "Hidden markers must not remain clickable");
-  await evaluate('for(const input of document.querySelectorAll("[data-overlay-layer]")){input.checked=true;input.dispatchEvent(new Event("change"));}');
+  assert.equal(hiddenLayers, true, "No persistent annotations should leave the source image untouched");
+  assert.equal(await evaluate('localStorage.getItem("wcca-overlay-display")'), "none");
+  await clickDiagram("overlay-canvas", 437, 264);
+  await until(() => evaluate('document.getElementById("component-title").textContent === "R99"'));
+  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /second-board.*other-board-resistor/s,
+    "A smaller symbol inside a module must open its own device, never another board's identically named device");
+  await clickDiagram("overlay-canvas", 172, 440);
+  await until(() => evaluate('document.getElementById("component-fields").textContent.includes("型号：未识别")'));
+  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /未纳入本次计算/);
+  await clickDiagram("overlay-canvas", 788, 268);
+  await until(() => evaluate('document.getElementById("component-title").textContent === "测试点 TP1"'));
+  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /未评估/);
+  await evaluate('document.getElementById("component-close").click();clearLocationSelection()');
+  await display("focus");
   assert.equal(await evaluate('overlay.components.filter(component=>component.ref==="U1").length'), 1,
     "A physical component at the same location must not be drawn again from inventory");
   assert.deepEqual(await evaluate('Array.from(overlay.ctx.getImageData(440,200,1,1).data).slice(0,3)'), [180, 83, 9],
@@ -229,11 +251,8 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     overlay.canvas.dispatchEvent(new MouseEvent("click", { clientX: bounds.left + 350 * overlay.scale,
       clientY: bounds.top + 250 * overlay.scale, bubbles: true }));
   })()`);
-  await until(() => evaluate('!document.getElementById("comparison-change-detail").classList.contains("hidden")'));
-  await evaluate(`(() => {
-    const bounds=overlay.canvas.getBoundingClientRect();
-    overlay.canvas.dispatchEvent(new MouseEvent("click",{clientX:bounds.left+350*overlay.scale,clientY:bounds.top+250*overlay.scale,bubbles:true}));
-  })()`);
+  assert.equal(await evaluate('document.getElementById("comparison-change-detail").classList.contains("hidden")'), true,
+    "A check without a computed round must not pretend to have comparison results");
   await until(() => evaluate('!document.getElementById("component-popover").classList.contains("hidden")'));
   assert.ok(await evaluate('overlay.selectedLocation?.bbox'));
   assert.match(await evaluate('document.getElementById("component-fields").textContent'), /BOM.*fixture BOM/);
@@ -250,31 +269,49 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await evaluate('document.getElementById("component-save").click()');
   await until(() => evaluate('WorkflowUI.state.workspace.revision > 0'));
   assert.match(await evaluate('document.getElementById("workflow-status").textContent'), /待重新分析/);
-  assert.equal(await evaluate('WorkflowUI.comparison()?.pending'), true,
-    "Saved parameter edits must be visible before rerunning, without inventing new results");
-  await evaluate('WorkflowUI.selectDifference(overlay.components.find(component=>component.ref==="U1"))');
-  assert.match(await evaluate('document.getElementById("comparison-change-detail").textContent'), /待重新分析/);
+  assert.equal(await evaluate('WorkflowUI.comparison()'), null,
+    "There is no numeric history to compare before the first actual calculation");
   assert.equal(await evaluate('document.getElementById("comparison-change-connector").classList.contains("hidden")'), true,
     "A first-round draft must not draw a fake previous-pane connector");
   await evaluate('document.getElementById("btn-reanalyze").click()');
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 1 && !WorkflowUI.state.busy'));
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].number'), 1);
+  assert.equal(await evaluate('WorkflowUI.state.workspace.check'), undefined);
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "complete");
+  await evaluate('WorkflowUI.openComponent({ref:"U1"})');
+  await evaluate(`for (const [key,value] of Object.entries({vout_nom:"5.1",reference:"verified adjusted device specification",verified:"true"})) {
+    const input=document.querySelector('[data-property="'+key+'"]');input.value=value;input.dispatchEvent(new Event("input"));
+  } document.getElementById("component-save").click()`);
+  await until(() => evaluate('document.querySelector("[data-property=verified]").value === "false"'));
+  await evaluate('document.querySelector("[data-property=verified]").value="true";document.getElementById("component-save").click()');
+  await until(() => evaluate('ComponentWorkspace.properties(WorkflowUI.state.workspace,WorkflowUI.state.panelId).find(field=>field.key==="verified").value'));
+  await until(() => evaluate('WorkflowUI.comparison()?.pending'));
+  await evaluate('WorkflowUI.openComponent({ref:"U1"})');
+  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /待重算/);
+  await evaluate('document.getElementById("btn-reanalyze").click()');
   await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2'));
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[1].results.B1[0].nominal'), 5);
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[1].results.B1[0].nominal'), 5.1);
   assert.match(await evaluate('document.getElementById("log").textContent'), /第 2 轮完成.*1 个 TP/);
   assert.equal(await evaluate('document.querySelector("#joint-issues [data-issue-block=B1]")'), null,
     "A fully calculated single sheet must not get a fabricated missing-input preflight warning");
+  await evaluate(`const history = document.getElementById("previous-round");
+    history.value = WorkflowUI.state.workspace.runs[0].id; history.onchange();`);
   assert.equal(await evaluate('document.getElementById("comparison-pane").classList.contains("hidden")'), false);
+  assert.match(await evaluate('document.getElementById("comparison-title").textContent'), /第 1 轮 · 历史只读/);
+  assert.match(await evaluate('document.getElementById("schematic-title").textContent'), /当前输入 · 可编辑.*第 2 轮/);
   assert.ok(await evaluate('document.getElementById("comparison-change-connector") !== null'),
     "A selected change must have one cross-pane connector, not permanently connect every component");
-  await evaluate(`(() => {
-    const bounds=overlay.canvas.getBoundingClientRect();
-    overlay.canvas.dispatchEvent(new MouseEvent("click",{clientX:bounds.left+350*overlay.scale,clientY:bounds.top+250*overlay.scale,bubbles:true}));
-  })()`);
+  await display("changes");
+  await clickDiagram("overlay-canvas", 350, 250);
+  await until(() => evaluate('!document.getElementById("component-popover").classList.contains("hidden")'));
+  assert.equal(await evaluate('document.querySelector("[data-property=vout_nom]").value'), "5.1",
+    "The first click on a changed frame must open its own current properties");
+  assert.match(await evaluate('document.querySelector(".component-value-changes").textContent'), /5 V → 5.1 V/);
+  await evaluate('document.querySelector(".component-value-changes button").click()');
   await until(() => evaluate('!document.getElementById("comparison-change-connector").classList.contains("hidden")'));
-  assert.equal(await evaluate('document.getElementById("component-popover").classList.contains("hidden")'), true,
-    "The first click on a changed frame must prioritize comparison without covering the new diagram");
   assert.match(await evaluate('document.getElementById("comparison-change-detail").textContent'), /U1/);
   assert.match(await evaluate('document.getElementById("comparison-change-detail").textContent'), /输出标称值/);
-  assert.match(await evaluate('document.getElementById("comparison-change-detail").textContent'), /未提供/);
+  assert.match(await evaluate('document.getElementById("comparison-change-detail").textContent'), /5\.1/);
   assert.match(await evaluate('document.querySelector("#comparison-change-connector path").getAttribute("d")'), /C/);
   const connectorBeforeZoom = await evaluate('document.querySelector("#comparison-change-connector path").getAttribute("d")');
   await evaluate('document.getElementById("btn-zoom-in").click();new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
@@ -287,9 +324,8 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.notEqual(await evaluate('document.querySelector("#comparison-change-connector path").getAttribute("d")'), connectorBeforeScroll,
     "The connector must track synchronized canvas scrolling");
   await evaluate('document.getElementById("component-close").click()');
-  await evaluate('for(const input of document.querySelectorAll("[data-overlay-layer]")){input.checked=input.dataset.overlayLayer==="parameters";input.dispatchEvent(new Event("change"));}');
-  const parameterOnly = await evaluate('overlay.components.filter(component=>overlayMarkerVisible(component)).map(component=>component.ref)');
-  assert.deepEqual(parameterOnly, ["U1"], "Only the edited component belongs to the parameter-change layer");
+  await evaluate('clearIssueSelection();clearLocationSelection()');
+  await display("none");
   assert.equal(await evaluate('document.getElementById("comparison-change-connector").classList.contains("hidden")'), true,
     "Changing visible layers must clear stale selection connectors");
   assert.equal(await evaluate(`(() => {
@@ -299,12 +335,12 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     const second=overlay.ctx.getImageData(780,279,120,15).data;
     return first.every((value,index)=>value===second[index]);
   })()`), true, "A hidden result layer must not leave the voltage badge visible");
-  await evaluate('for(const input of document.querySelectorAll("[data-overlay-layer]")){input.checked=input.dataset.overlayLayer==="results";input.dispatchEvent(new Event("change"));}');
+  await display("changes");
   assert.equal(await evaluate('overlay.components.filter(component=>overlayMarkerVisible(component)).some(component=>component.ref==="R99")'), false,
     "An unrelated inventory item must not become a changed result");
   assert.equal(await evaluate('overlay.components.filter(component=>overlayMarkerVisible(component)).some(component=>component.ref==="TP1")'), true,
-    "Unavailable-to-calculated is a visible result-state change");
-  await evaluate('for(const input of document.querySelectorAll("[data-overlay-layer]")){input.checked=true;input.dispatchEvent(new Event("change"));}');
+    "A genuinely changed computed voltage must be visible on the result layer");
+  await display("all");
   const sameRoundPixels = await evaluate(`(() => {
     const previous=document.getElementById("previous-round");const selected=previous.value;
     previous.value=document.getElementById("current-round").value;previous.onchange();
@@ -342,19 +378,14 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await evaluate('document.getElementById("btn-zoom-in").click()');
   assert.equal(await evaluate('document.getElementById("comparison-canvas").style.width'), await evaluate('overlay.canvas.style.width'),
     "Comparison panes must use the same source scale");
-  await evaluate(`(() => {
-    const canvas=document.getElementById("comparison-canvas");const bounds=canvas.getBoundingClientRect();
-    canvas.dispatchEvent(new MouseEvent("click", {clientX:bounds.left+350*overlay.scale,clientY:bounds.top+250*overlay.scale,bubbles:true}));
-  })()`);
-  await until(() => evaluate('!document.getElementById("comparison-change-connector").classList.contains("hidden")'));
-  await evaluate(`(() => {
-    const canvas=document.getElementById("comparison-canvas");const bounds=canvas.getBoundingClientRect();
-    canvas.dispatchEvent(new MouseEvent("click", {clientX:bounds.left+350*overlay.scale,clientY:bounds.top+250*overlay.scale,bubbles:true}));
-  })()`);
+  await display("none");
+  await clickDiagram("comparison-canvas", 350, 250);
   await until(() => evaluate('WorkflowUI.state.panelReadonly'));
-  assert.equal(await evaluate('document.querySelector("[data-property=vout_nom]").disabled'), true);
-  assert.equal(await evaluate('document.querySelector("[data-property=vout_nom]").value'), "",
-    "The previous result must not inherit parameters added in the new round");
+  assert.equal(await evaluate('document.querySelector("[data-property=vout_nom]")'), null);
+  assert.match(await evaluate('document.querySelector("[data-readonly-property=vout_nom]").textContent'), /：5 V$/,
+    "The previous computed result must not inherit later parameter edits");
+  await evaluate('document.querySelector("[data-edit-current-device]").click()');
+  await until(() => evaluate('!WorkflowUI.state.panelReadonly && document.querySelector("[data-property=vout_nom]")?.value === "5.1"'));
   await evaluate('document.getElementById("component-close").click()');
   await evaluate(`(() => {
     const canvas=document.getElementById("comparison-canvas");const bounds=canvas.getBoundingClientRect();
@@ -364,7 +395,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await until(() => evaluate('WorkflowUI.state.panelReadonly && document.getElementById("component-title").textContent.includes("R99")'));
   assert.equal(await evaluate('document.querySelectorAll("#component-fields [data-property]").length'), 0,
     "Unmodeled inventory frames must retain metadata without irrelevant numerical inputs");
-  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /当前计算模型未使用/);
+  assert.match(await evaluate('document.getElementById("component-fields").textContent'), /未纳入本次计算/);
   await evaluate('document.getElementById("component-close").click()');
   await evaluate('document.getElementById("bom-search").value="stock-100"; document.getElementById("bom-search").dispatchEvent(new Event("input")); document.querySelector(".component-result").click()');
   await until(() => evaluate('!document.getElementById("component-popover").classList.contains("hidden")'));
@@ -378,6 +409,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
         return bounds.left>=0 && bounds.right<=window.innerWidth && bounds.top>=0 && bounds.bottom<=window.innerHeight;})()`), true);
       if (process.env.WCCA_CAPTURE_DIR) {
         await evaluate('document.getElementById("component-close").click()');
+        await display("changes");
         await evaluate('WorkflowUI.selectDifference(overlay.components.find(component=>component.ref==="U1"))');
         await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
         if (width <= 900) assert.equal(await evaluate('getComputedStyle(document.getElementById("overlay-inspector")).display'), "none",
@@ -405,7 +437,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     await evaluate('document.getElementById("report-export").click()');
     await until(() => fs.existsSync(exported));
     assert.match(fs.readFileSync(exported, "utf8"), /第 2 轮/);
-    assert.match(fs.readFileSync(exported, "utf8"), /vout_nom=5/);
+    assert.match(fs.readFileSync(exported, "utf8"), /\| U1 \| 输出标称值 \| 5\.1 V \|/);
   } finally { dialog.showSaveDialog = previousSave; }
   assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(extraction));
   await evaluate('document.getElementById("report-close").click(); document.getElementById("component-close").click()');
@@ -470,7 +502,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.equal(await evaluate('ComponentWorkspace.properties(WorkflowUI.state.workspace,ComponentWorkspace.components(WorkflowUI.state.workspace).find(device=>device.ref==="U1").id).find(field=>field.key==="acc_total").value'), 0.012);
   assert.equal(await evaluate('document.querySelector("[data-research-candidate]").value'), "1");
   await evaluate('document.getElementById("research-close").click();document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2'));
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 1'));
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results.B1[0].nominal'), 5,
     "Grouped adoption must produce real engine inputs without typing each parameter");
   const diagnosticDirectory = path.join(root, "copilot_outbox", "d1a600000001");
@@ -517,7 +549,13 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   fs.writeFileSync(diagnosticFile, JSON.stringify(diagnosticModel));
   await evaluate('document.getElementById("parameter-reference").value=""');
   win.webContents.send("load-json", diagnosticFile);
-  await until(() => evaluate('WorkflowUI.state.file.endsWith("d1a600000001\\\\extraction.json") && WorkflowUI.state.workspace?.runs.length === 1 && !WorkflowUI.state.busy'));
+  await until(() => evaluate('WorkflowUI.state.file.endsWith("d1a600000001\\\\extraction.json") && WorkflowUI.state.workspace?.check && !WorkflowUI.state.busy'));
+  assert.equal(await evaluate('document.getElementById("p-load").value'), "",
+    "A different archive must not inherit the previous project's load");
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 0);
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "conditions");
+  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), true);
+  await captureConditionState("first-check-conditions", "condition-overview");
   assert.equal(await evaluate('document.querySelectorAll("#joint-issues [data-diagnostic-root]").length'), 2,
     "Two independent Buck roots sharing one project condition must form one root-cause group plus the separate unsupported model");
   assert.match(await evaluate('document.querySelector("#joint-issues [data-issue-scope=project]").textContent'), /影响 3 个模块/);
@@ -540,7 +578,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await until(() => evaluate('WorkflowUI.state.moduleId === "B2"'));
   assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /受上游阻塞.*阻塞根因.*项目工况/s);
   assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /本轮因上游阻塞而未校验/);
-  const diagnosticSnapshot = await evaluate('JSON.stringify(WorkflowUI.state.workspace.runs[0])');
+  const initialCheck = await evaluate('JSON.stringify(WorkflowUI.state.workspace.check)');
   const sizeBeforeDiagnostic = win.getSize();
   try {
     for (const [width, height] of [[1280, 900], [760, 820]]) {
@@ -565,7 +603,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.equal(await evaluate('document.querySelectorAll("#analysis-conditions-dialog [data-condition-source]").length'), 0);
   await captureConditionState("analysis-conditions", "analysis-conditions-dialog");
   await evaluate(`(() => {
-    for(const [key,value] of Object.entries({tempMin:"-40",tempMax:"85"})) {
+    for(const [key,value] of Object.entries({tempMin:"-40",tempMax:"85",load:"0.02"})) {
       const input=document.querySelector('[data-analysis-field="'+key+'"]');input.value=value;input.dispatchEvent(new Event("input"));
     }
     document.querySelector('[data-analysis-apply]').click();
@@ -573,27 +611,34 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
   assert.equal(await evaluate('WorkflowUI.state.moduleId'), "B1");
   assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /分析条件已应用，待重新分析/);
+  assert.equal(await evaluate('JSON.stringify(WorkflowUI.state.workspace.check)'), initialCheck,
+    "Editing the draft must not mutate the last engine-check snapshot");
   await evaluate('document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2 && !WorkflowUI.state.busy'));
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[1].results.B2.length'), 1,
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 1 && !WorkflowUI.state.busy'));
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].number'), 1);
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].results.B2.length'), 1,
     "Providing the project evidence must unblock the actual downstream Python computation");
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[1].results._issues[0].scope'), "model");
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[1].results._analysis_status'), "partial",
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].results._issues[0].scope'), "model");
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs[0].results._analysis_status'), "partial",
     "Resolving the shared condition must not hide an independent unsupported model");
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "partial");
+  const diagnosticSnapshot = await evaluate('JSON.stringify(WorkflowUI.state.workspace.runs[0])');
   assert.equal(await evaluate('document.querySelectorAll("#joint-issues [data-diagnostic-root]").length'), 1);
   await evaluate('document.querySelector("#joint-issues [data-issue-block=B4]").click()');
   await until(() => evaluate('WorkflowUI.state.moduleId === "B4"'));
   assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /模型待核对.*不会自动注册/s);
   await evaluate('document.getElementById("module-diagnostic-close").click();document.body.classList.remove("show-workflow-inputs")');
-  await evaluate(`(() => {
-    const canvas=document.getElementById("comparison-canvas");const bounds=canvas.getBoundingClientRect();
-    canvas.dispatchEvent(new MouseEvent("click",{clientX:bounds.left+810*overlay.scale,clientY:bounds.top+230*overlay.scale,bubbles:true}));
-  })()`);
-  await until(() => evaluate('WorkflowUI.state.moduleId === "B2" && WorkflowUI.state.moduleReadonly'));
+  await evaluate('document.getElementById("btn-reanalyze").click()');
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2 && !WorkflowUI.state.busy'));
+  await evaluate(`document.getElementById("current-round").value=WorkflowUI.state.workspace.runs[0].id;
+    document.getElementById("current-round").onchange()`);
+  await evaluate('WorkflowUI.openModule("B4")');
+  await until(() => evaluate('WorkflowUI.state.moduleId === "B4" && WorkflowUI.state.moduleReadonly'));
   assert.match(await evaluate('document.getElementById("module-diagnostic-round").textContent'), /第 1 轮.*历史只读/);
-  await evaluate('document.querySelector("[data-diagnostic-action=root]").click()');
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "history");
+  await evaluate('WorkflowUI.openModule("B1")');
   await until(() => evaluate('WorkflowUI.state.moduleId === "B1"'));
-  assert.equal(await evaluate('document.querySelector("[data-diagnostic-action=project]").disabled'), true,
+  assert.equal(await evaluate('document.querySelector("[data-condition-edit=temperature]").disabled'), true,
     "Old diagnoses must not edit current project settings");
   assert.equal(await evaluate('JSON.stringify(WorkflowUI.state.workspace.runs[0])'), diagnosticSnapshot,
     "Following roots, changing conditions and recomputing must preserve the historical diagnosis snapshot");
@@ -659,11 +704,21 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await evaluate('document.getElementById("analysis-mode").value="strict";document.getElementById("analysis-mode").dispatchEvent(new Event("input"))');
   assert.ok(await evaluate('document.querySelector("#condition-overview [data-condition-todo=temperature]") !== null'));
   await evaluate('document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 3 && !WorkflowUI.state.busy'));
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results.B1.length'), 0,
+  await until(() => evaluate('WorkflowUI.state.workspace.check && !WorkflowUI.state.busy'));
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 2,
+    "A later unavailable check must not append an empty round or discard existing results");
+  assert.equal(await evaluate('WorkflowUI.state.workspace.check.results.B1.length'), 0,
     "A saved assumption must not bypass formal condition validation");
+  const preservedCheck = await evaluate('WorkflowUI.state.workspace.check.id');
+  await evaluate('document.getElementById("current-round").value=WorkflowUI.state.workspace.runs.at(-1).id;document.getElementById("current-round").onchange()');
+  assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "history");
+  assert.equal(await evaluate('WorkflowUI.comparison()?.pending || false'), false,
+    "An old computed round must not become a current draft when a newer check exists");
+  await evaluate('WorkflowUI.openComponent({ref:"U1"})');
+  assert.equal(await evaluate('WorkflowUI.state.panelReadonly'), true);
+  await evaluate(`document.getElementById("component-close").click();document.getElementById("current-round").value=${JSON.stringify(preservedCheck)};document.getElementById("current-round").onchange()`);
   await evaluate('document.getElementById("analysis-mode").value="exploratory";document.getElementById("analysis-mode").dispatchEvent(new Event("input"));document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 4 && !WorkflowUI.state.busy'));
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 3 && !WorkflowUI.state.busy'));
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results._settings.mode'), "exploratory");
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results.B1.length'), 1);
   assert.equal(await evaluate('JSON.stringify(WorkflowUI.state.workspace.runs[0])'), diagnosticSnapshot);
@@ -689,14 +744,17 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   const existingParameter = await loadParameterFixture("d1a600000002", 100);
   await evaluate('document.querySelector("#joint-issues [data-issue-block=B1]").click()');
   await until(() => evaluate('WorkflowUI.state.moduleId === "B1"'));
-  assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /R4.*温漂系数.*数值已填写.*来源待核实/s);
+  assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /R4.*温漂系数.*数值已填写.*系统未取得保证依据/s);
   assert.doesNotMatch(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /tcr_ppm|当前缺项/);
   assert.equal(await evaluate('document.querySelector("[data-diagnostic-component=R4]").textContent'), "R4 · 来源待核实");
   assert.equal(await evaluate('document.querySelector(".module-diagnostic-details").open'), false);
   assert.ok(await evaluate('document.querySelector("[data-component-quick=R4]").getClientRects().length > 0'));
   assert.ok(await evaluate('document.querySelector("[data-analysis-trial]") !== null'),
     "A source gap must offer an explicit marked exploratory run instead of another mandatory review chain");
-  assert.ok(await evaluate('document.querySelector(".workflow-actions #analysis-mode").getClientRects().length > 0'));
+  await evaluate('document.querySelector("#workbench-tools > summary").click()');
+  assert.ok(await evaluate('document.querySelector("#workbench-tools[open] #analysis-mode").getClientRects().length > 0'),
+    "Explicit analysis mode selection remains accessible in More tools");
+  await evaluate('document.querySelector("#workbench-tools > summary").click()');
   await evaluate('document.querySelector("[data-parameter-action=source][data-parameter-key=tcr_ppm]").click()');
   await until(() => evaluate('document.querySelector("[data-parameter-evidence=tcr_ppm]") !== null'));
   assert.match(await evaluate('document.getElementById("component-fields").textContent'), /当轮数值.*100 ppm\/C.*数值保持不变.*来源尚未确认/s);
@@ -756,7 +814,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     command("Progress", ["-ClaimId", claim.claim_id, "-Stage", "publishing"]);
     fs.writeFileSync(path.join(root, request.output), JSON.stringify({ session_id: monitor.session_id, request_id: request.fingerprint,
       dispatch_id: monitor.task_progress.dispatch_id, claim_id: claim.claim_id,
-      groups: request.groups.map(group => ({ id: group.id, candidates: [], missing: group.required.map(field => field.key),
+      groups: request.groups.map(group => ({ id: group.id, candidates: [], missing: group.missing,
         notes: "Synthetic UI fixture; actual internet research is outside this test" })) }));
     await until(() => !fs.existsSync(path.join(root, "copilot_inbox", request.fingerprint + ".request.json")));
   }
@@ -782,6 +840,153 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   console.log("PARAMETER_WORKFLOW_OK");
 };
 
+module.exports.verifyScopedResearch = async function verifyScopedResearch(win, root, image) {
+  const evaluate = source => win.webContents.executeJavaScript(source);
+  await evaluate('document.getElementById("analysis-mode").value="strict"');
+  async function until(check) {
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error("Scoped research UI timed out: " + await evaluate('document.getElementById("log").textContent'));
+  }
+  const directory = path.join(root, "copilot_outbox", "abcdeffedcba");
+  fs.mkdirSync(directory);
+  fs.writeFileSync(path.join(directory, "original.png"), image);
+  const source = { kind: "manual", verified: true, reference: "fixture guaranteed component specification" };
+  const model = { source_image: "scoped-board", blocks: ["U1", "U2"].map((ref, index) => ({
+    id: "B" + (index + 1), name: ref + " fixture supply", topology: "ldo_fixed", input_net: "VIN" + index, output_net: "OUT" + index,
+    components: [{ ref, part: "MIC5209-5.0", role: "regulator", bbox: [1 + index * 16, 2, 8, 8],
+      parameters: { vout_nom: 5, acc_total: 0.02, dropout_max_v: 0.3 }, parameter_sources: {
+        vout_nom: source, dropout_max_v: source,
+        acc_total: { kind: "datasheet", verified: false, reference: "fixture accuracy needs source verification" },
+      } }],
+    test_points: [{ id: "TP" + index, net: "OUT" + index, bbox: [10 + index * 16, 4, 2, 2] }],
+  })) };
+  const file = path.join(directory, "extraction.json");
+  fs.writeFileSync(file, JSON.stringify(model));
+  fs.writeFileSync(path.join(directory, "bom.json"), JSON.stringify({ rows: [{
+    refs: ["U1", "U2"], manufacturer: "Microchip", manufacturer_part: "MIC5209-5.0",
+    properties: { package: "SOT-223" }, source: { reference: "fixture BOM" },
+  }] }));
+  const store = new WorkspaceStore(root);
+  const conditionSource = { kind: "manual", verified: true, reference: "fixture conditions" };
+  store.save(file, 0, [], { conditions: {
+    temperature: { values: { tempMin: -40, tempMax: 85 }, source: conditionSource },
+    load: { values: { load: 0.02 }, source: conditionSource },
+  }, inputs: Object.fromEntries(model.blocks.map(block => [block.id, {
+    nominal: 12, tolerance: 0.1, reference: "fixture supply",
+    source: { ...conditionSource, reference: "fixture supply" },
+  }])) });
+  win.webContents.send("load-json", file);
+  await until(() => evaluate('WorkflowUI.state.workspace?.enrichment?.job?.status === "queued"'));
+  const inbox = path.join(root, "copilot_inbox");
+  const originalId = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
+  const originalTask = JSON.parse(fs.readFileSync(path.join(inbox, originalId + ".request.json"), "utf8"));
+  assert.equal(originalTask.groups[0].targets.length, 2);
+  const monitorFor = async id => {
+    await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8")).task_progress?.request_id === id);
+    return JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+  };
+  const command = (monitor, id, mode, extra = []) => JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", mode, "-DataRoot", root,
+    "-SessionId", monitor.session_id, "-RequestId", id, "-DispatchId", monitor.task_progress.dispatch_id, ...extra],
+  { encoding: "utf8", timeout: 15000 }).trim());
+  const failedMonitor = await monitorFor(originalId);
+  const firstClaim = command(failedMonitor, originalId, "Claim");
+  command(failedMonitor, originalId, "Progress", ["-ClaimId", firstClaim.claim_id, "-Stage", "error", "-Message", "Synthetic scoped retry fixture failure"]);
+  await until(() => evaluate('WorkflowUI.state.backendStatus?.task_state === "error"'));
+  await evaluate('document.querySelector("#joint-issues [data-issue-block=B1]").click()');
+  await until(() => evaluate('document.querySelector("[data-parameter-action=source][data-parameter-key=acc_total]") !== null'));
+  await evaluate('document.querySelector("[data-parameter-action=source][data-parameter-key=acc_total]").click()');
+  await until(() => evaluate('document.querySelector("[data-parameter-research=acc_total]") !== null'));
+  await evaluate('document.querySelector(".component-advanced").open=true;document.querySelector("[data-parameter-research=acc_total]").click()');
+  await until(() => evaluate('document.getElementById("parameter-research-dialog").open'));
+  assert.match(await evaluate('document.getElementById("research-focus").textContent'), /U1/);
+  await evaluate('document.getElementById("research-retry").click()');
+  await until(() => evaluate(`WorkflowUI.state.workspace.enrichment.job.id !== ${JSON.stringify(originalId)}`));
+  const id = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
+  const task = JSON.parse(fs.readFileSync(path.join(inbox, id + ".request.json"), "utf8"));
+  assert.deepEqual(task.groups[0].targets, ['["scoped-board","U1"]']);
+  assert.deepEqual(task.groups[0].missing, ["acc_total"]);
+  assert.equal(task.sources.length, 1);
+  assert.equal(fs.existsSync(path.join(inbox, originalId + ".request.json")), false);
+  const monitor = await monitorFor(id);
+  const claim = command(monitor, id, "Claim");
+  command(monitor, id, "Progress", ["-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", task.sources[0].id]);
+  command(monitor, id, "Progress", ["-ClaimId", claim.claim_id, "-Stage", "publishing"]);
+  fs.writeFileSync(path.join(root, task.output), JSON.stringify({
+    session_id: monitor.session_id, request_id: id, dispatch_id: monitor.task_progress.dispatch_id, claim_id: claim.claim_id,
+    groups: [{ id: task.groups[0].id, missing: [], candidates: [{
+      manufacturer: "Microchip", part: "MIC5209-5.0", package: "SOT-223", match: "exact",
+      parameters: { acc_total: { value: 1, unit: "%", limit_type: "guaranteed", source: {
+        url: "https://ww1.microchip.com/downloads/en/DeviceDoc/MIC5209.pdf", revision: "synthetic-fixture", page: 3,
+        quote: "Synthetic fixture guaranteed electrical characteristics, not verified manufacturer data",
+        temp_min: -40, temp_max: 125, vin_min_v: 6, vin_max_v: 26, load_min_a: 0, load_max_a: 0.5,
+        condition_scope: "full_operating_range",
+      } } },
+    }] }],
+  }));
+  await until(() => evaluate('WorkflowUI.state.workspace.enrichment.job.status === "complete"'));
+  const accuracy = ref => evaluate(`ComponentWorkspace.properties(WorkflowUI.state.workspace,
+    ComponentWorkspace.components(WorkflowUI.state.workspace).find(device=>device.ref===${JSON.stringify(ref)}).id).find(field=>field.key==="acc_total").value`);
+  assert.equal(await accuracy("U1"), 0.01);
+  assert.equal(await accuracy("U2"), 0.02, "A field retry must not apply the result to the other same-part device");
+  assert.match(await evaluate('document.querySelector(".parameter-summary").textContent'), /已更新.*待重新分析/);
+  if (process.env.WCCA_CAPTURE_DIR) {
+    const size = win.getSize();
+    try {
+      fs.mkdirSync(process.env.WCCA_CAPTURE_DIR, { recursive: true });
+      for (const [width, height] of [[1280, 900], [760, 820]]) {
+        win.setSize(width, height);
+        await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
+        assert.equal(await evaluate(`(() => {const panel=document.getElementById("parameter-research-dialog");
+          const bounds=panel.getBoundingClientRect();return bounds.left>=0&&bounds.right<=innerWidth
+            &&bounds.top>=0&&bounds.bottom<=innerHeight&&panel.scrollWidth<=panel.clientWidth;})()`), true);
+        fs.writeFileSync(path.join(process.env.WCCA_CAPTURE_DIR, `scoped-research-${width}.png`), (await win.webContents.capturePage()).toPNG());
+      }
+    } finally { win.setSize(...size); }
+  }
+  await evaluate('Array.from(document.querySelectorAll("#research-focus button")).find(button=>button.textContent.includes("显示全部")).click();document.getElementById("research-retry").click()');
+  await until(async () => await accuracy("U2") === 0.01);
+  assert.equal(fs.readdirSync(inbox).filter(name => name.endsWith(".request.json")).length, 0,
+    "The other matching device should reuse the verified field cache without another request");
+  assert.match(await evaluate('document.getElementById("research-job-status").textContent'), /缓存/);
+  await evaluate('document.getElementById("research-close").click();document.getElementById("component-close").click();document.getElementById("btn-reanalyze").click()');
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length===1 && !WorkflowUI.state.busy'));
+  const version = await evaluate("WorkflowUI.state.workspace.revision");
+  const history = await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)");
+  await evaluate('document.getElementById("btn-module-conditions").click()');
+  await evaluate('document.querySelector("[data-analysis-field=load]").value="0.0200";document.querySelector("[data-analysis-field=load]").dispatchEvent(new Event("input"));document.querySelector("[data-analysis-apply]").click()');
+  await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
+  assert.equal(await evaluate("WorkflowUI.state.workspace.revision"), version);
+  assert.equal(await evaluate("WorkflowUI.comparison()"), null);
+  assert.match(await evaluate('document.getElementById("workflow-status").textContent'), /未变化/);
+  await evaluate('WorkflowUI.openComponent({ref:"U1"})');
+  await evaluate('document.querySelector("[data-property=acc_total]").value="0.0100";document.getElementById("component-save").click()');
+  await until(() => evaluate('document.getElementById("component-save-status").textContent.includes("未变化")'));
+  assert.equal(await evaluate("WorkflowUI.state.workspace.revision"), version);
+  assert.equal(await evaluate("WorkflowUI.comparison()"), null);
+  await evaluate('document.getElementById("component-close").click();document.getElementById("btn-module-conditions").click()');
+  await evaluate('document.querySelector("[data-analysis-reference]").value="updated fixture project document";document.querySelector("[data-analysis-reference]").dispatchEvent(new Event("input"));document.querySelector("[data-analysis-apply]").click()');
+  await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
+  assert.ok(await evaluate("WorkflowUI.state.workspace.revision") > version);
+  assert.equal(await evaluate("WorkflowUI.state.workspace.conditions.temperature.source.reference"), "updated fixture project document");
+  assert.equal(await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)"), history);
+  assert.match(await evaluate('document.getElementById("workflow-status").textContent'), /待重新分析/);
+  await evaluate('WorkflowUI.openComponent({ref:"U1"})');
+  await evaluate('document.querySelector("[data-reset-for=acc_total]").click();document.getElementById("component-save").click()');
+  await until(async () => await accuracy("U1") === 0.02);
+  await evaluate('document.querySelector("[data-research-device]").click()');
+  await until(() => evaluate('document.getElementById("parameter-research-dialog").open'));
+  assert.equal(await accuracy("U1"), 0.02);
+  assert.equal(fs.readdirSync(inbox).filter(name => name.endsWith(".request.json")).length, 0,
+    "Explicit device research must not refill an engineer's Reset field");
+  await evaluate('document.getElementById("research-close").click();document.getElementById("component-close").click()');
+  console.log("SCOPED_RESEARCH_SAVE_OK");
+};
+
 module.exports.documentFixture = function documentFixture() {
   const stream = "BT /F1 12 Tf 12 50 Td (Fixture guaranteed electrical characteristics) Tj ET";
   const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -797,6 +1002,7 @@ module.exports.documentFixture = function documentFixture() {
 
 module.exports.verifyDocuments = async function verifyDocuments(win, root, image) {
   const evaluate = source => win.webContents.executeJavaScript(source);
+  await evaluate('document.getElementById("analysis-mode").value="strict"');
   async function until(check) {
     const deadline = Date.now() + 12000;
     while (Date.now() < deadline) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 40)); }

@@ -55,6 +55,170 @@ def load(data):
 
 
 class JointTests(unittest.TestCase):
+    def test_trial_input_taints_only_dependent_results_and_pending_links_do_not_block_other_rails(self):
+        data = model()
+        manual = {"kind": "manual", "verified": True, "reference": "fixture confirmed conditions"}
+        trial = {"kind": "proposal", "origin": "assessment-trial", "verified": False,
+                 "reference": "首轮试算：12 V ±5%（非保证供电范围）"}
+        ldo_parameters = {"vout_nom": 5, "acc_total": 0.02, "dropout_max_v": 0.6}
+        data["blocks"][1]["components"][0].update(parameters=ldo_parameters,
+            parameter_sources={key: manual for key in ldo_parameters})
+        data["blocks"][0]["parameter_sources"] = {"load_current_a": {**manual, "values": {"load": 0.02}}}
+        pump = data["blocks"][0]["components"][0]
+        pump["parameters"] = {"rout_min_ohm": 0, "rout_max_ohm": 20}
+        pump["parameter_sources"] = {key: manual for key in pump["parameters"]}
+        data["blocks"].append({"id": "B3", "name": "independent", "source_id": "S1",
+            "topology": "ldo_fixed", "input_net": "VIN3", "output_net": "OUT3",
+            "components": [{**data["blocks"][1]["components"][0], "ref": "U3", "bbox": None, "locations": []}],
+            "test_points": [{"id": "TP3", "net": "OUT3"}]})
+        inputs = {"nominal": 12, "tolerance": 0.05}
+        data["external_inputs"] = [
+            {"block_id": "B1", **inputs, "source": {**trial, "values": inputs}},
+            {"block_id": "B3", **inputs, "source": {**manual, "values": inputs}},
+        ]
+        cfg = WCCADefaults(strict=True, allow_reference=True,
+                          explicit_parameters={"temp_min", "temp_max"},
+                          condition_sources={"temperature": {**manual, "values": {"tempMin": -40, "tempMax": 85}}})
+        result = run(load(data), cfg)
+        self.assertIn(trial["reference"], result["B2"][0].assumptions)
+        self.assertEqual(result["B2"][0].quality, "reference")
+        self.assertEqual(result["B3"][0].quality, "supported")
+        formal = WCCADefaults(strict=True, explicit_parameters=cfg.explicit_parameters,
+                             condition_sources=cfg.condition_sources)
+        self.assertEqual(run(load(data), formal)["B2"], [])
+        data["connections"][0]["status"] = "pending"
+        result = run(load(data), cfg)
+        self.assertEqual(result["B2"], [])
+        self.assertEqual(result["B3"][0].quality, "supported")
+        self.assertEqual([(issue.block_id, issue.code) for issue in result.issues], [("B2", "unconfirmed_connection")])
+        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+            run(load(data), formal)
+
+    def test_automatic_reference_mode_distinguishes_cited_estimates_and_propagates_them(self):
+        data = model()
+        data["external_inputs"][0]["reference"] = "fixture supply"
+        component = data["blocks"][1]["components"][0]
+        component["parameters"] = {"vout_nom": 5, "acc_total": 0.02, "dropout_max_v": 0.6}
+        source = {"kind": "datasheet", "origin": "online", "official": True,
+            "matched_part": "MIC5209-5.0", "verified": False,
+            "reference": "synthetic official PDF p3", "url": "https://www.microchip.com/fixture.pdf",
+            "revision": "fixture", "page": 3, "quote": "Synthetic typical electrical characteristics",
+            "limit_type": "typical", "condition_scope": "specified_test_conditions",
+            "temp_min": 25, "temp_max": 25, "vin_min_v": 6, "vin_max_v": 26,
+            "load_min_a": 0.5, "load_max_a": 0.5}
+        component["parameter_sources"] = {key: dict(source) for key in component["parameters"]}
+        for key in ["rout_min_ohm", "rout_max_ohm"]:
+            value = 0 if key == "rout_min_ohm" else 20
+            data["blocks"][0]["components"][0].setdefault("parameters", {})[key] = value
+            data["blocks"][0]["components"][0].setdefault("parameter_sources", {})[key] = {
+                "kind": "manual", "verified": True, "reference": "fixture inverter limits"}
+        cfg = WCCADefaults(strict=True, allow_reference=True, parameter_reference="fixture conditions",
+                          explicit_parameters={"load_current_a"})
+        result = run(load(data), cfg)
+        self.assertEqual(result.issues, [])
+        self.assertEqual(result["B2"][0].quality, "reference")
+        self.assertTrue(result["B2"][0].assumptions)
+        strict = run(load(data), WCCADefaults(strict=True, parameter_reference="fixture conditions"))
+        self.assertEqual(strict["B2"], [])
+        component["parameter_sources"]["acc_total"]["matched_part"] = "ANOTHER-LDO"
+        wrong = run(load(data), cfg)
+        self.assertEqual(wrong["B2"], [], "Reference mode must never accept another device's limits")
+        component["parameter_sources"]["acc_total"] = {}
+        missing = run(load(data), cfg)
+        self.assertEqual(missing["B2"], [], "Unknown data cannot be invented from library estimates")
+
+    def test_rated_output_current_produces_a_risk_without_fabricated_voltage(self):
+        data = model()
+        data["blocks"] = [data["blocks"][1]]
+        data["blocks"][0]["test_points"] = [{"id": "TP1", "net": "+5V"}]
+        data["connections"] = []
+        data["external_inputs"][0]["reference"] = "fixture supply"
+        block = data["blocks"][0]
+        block["load_current_a"] = 2
+        block["parameter_sources"] = {"load_current_a": {
+            "kind": "manual", "verified": True, "reference": "fixture actual module load"}}
+        component = block["components"][0]
+        component["parameters"] = {"iout_max_a": 0.5}
+        component["parameter_sources"] = {"iout_max_a": {
+            "kind": "datasheet", "origin": "online", "official": True, "verified": True,
+            "matched_part": component["part"], "limit_type": "guaranteed", "spec_kind": "rated_limit",
+            "reference": "synthetic rated-current document", "url": "https://www.microchip.com/fixture.pdf",
+            "revision": "fixture", "page": 1, "quote": "Synthetic 500 mA rated output current limit"}}
+        cfg = WCCADefaults(strict=True, allow_reference=True, parameter_reference="fixture conditions")
+        result = run(load(data), cfg)
+        self.assertEqual(result["B1"], [])
+        self.assertEqual(result.issues[0].code, "output_current_rating_exceeded")
+        self.assertEqual(result.issues[0].severity, "risk")
+        self.assertIn("2 A", result.issues[0].reason)
+        self.assertIn("0.5 A", result.issues[0].reason)
+        self.assertEqual(component["parameters"], {"iout_max_a": 0.5})
+        component["parameter_sources"]["iout_max_a"]["spec_kind"] = "test_point"
+        test_only = run(load(data), cfg)
+        self.assertNotEqual(test_only.issues[0].code, "output_current_rating_exceeded",
+            "A parameter test current must not be mistaken for the device's rated current")
+        source = component["parameter_sources"]["iout_max_a"]
+        source["spec_kind"] = "rated_limit"
+        quote = source.pop("quote")
+        incomplete = run(load(data), cfg)
+        self.assertNotEqual(incomplete.issues[0].code, "output_current_rating_exceeded",
+            "An online rating without traceable document evidence must not become a design verdict")
+        source["quote"] = quote
+        component["parameters"]["fitted"] = False
+        not_fitted = run(load(data), cfg)
+        self.assertEqual(not_fitted.issues[0].code, "not_fitted")
+        component["parameters"].pop("fitted")
+        component["parameters"]["device_kind"] = "opamp"
+        wrong_model = run(load(data), cfg)
+        self.assertEqual(wrong_model.issues[0].code, "unsupported_model")
+        component["parameters"].pop("device_kind")
+        block.pop("load_current_a")
+        cfg.load_current_a = 2
+        no_actual_load = run(load(data), cfg)
+        self.assertNotEqual(no_actual_load.issues[0].code, "output_current_rating_exceeded",
+            "A default load is not an actual project load")
+
+    def test_reference_resistor_edits_require_real_finite_values_without_defaulting_missing_fields(self):
+        from src.models import AnalysisUnavailable, Component
+        from src.resistor import resistor_extremes
+        proposed = {"kind": "proposal", "origin": "user-edit", "verified": False}
+        component = Component(ref="R1", value=1000, tol=0.01, tcr_ppm=100, aging=0.001,
+            parameter_sources={key: dict(proposed) for key in ["value", "tol", "tcr_ppm", "aging"]})
+        cfg = WCCADefaults(strict=True, allow_reference=True, parameter_reference="Synthetic fixture project temperature")
+        self.assertEqual(resistor_extremes(component, cfg).nominal, 1000)
+        self.assertTrue(cfg.reference_notes)
+        for key in ["value", "tol", "tcr_ppm", "aging"]:
+            previous = getattr(component, key)
+            for value in [None, True, float("inf")]:
+                with self.subTest(key=key, value=value):
+                    setattr(component, key, value)
+                    with self.assertRaises(AnalysisUnavailable):
+                        resistor_extremes(component, cfg)
+            setattr(component, key, previous)
+
+    def test_downstream_overload_is_reported_even_when_upstream_has_no_valid_output(self):
+        data = model()
+        data["external_inputs"][0]["reference"] = "Synthetic fixture supply"
+        for block in data["blocks"]:
+            block["load_current_a"] = 2
+            block["parameter_sources"] = {"load_current_a": {
+                "kind": "manual", "verified": True, "reference": "Synthetic actual load"}}
+            component = block["components"][0]
+            component["parameters"] = {"iout_max_a": 0.5}
+            component["parameter_sources"] = {"iout_max_a": {
+                "kind": "manual", "verified": True, "reference": "Synthetic explicit rated limit",
+                "limit_type": "guaranteed", "spec_kind": "rated_limit"}}
+        cfg = WCCADefaults(strict=True, parameter_reference="Synthetic project conditions")
+        result = run(load(data), cfg)
+        self.assertEqual({issue.block_id: issue.code for issue in result.issues},
+            {"B1": "output_current_rating_exceeded", "B2": "output_current_rating_exceeded"})
+        self.assertTrue(all(issue.severity == "risk" for issue in result.issues))
+        self.assertEqual(result["B1"], [])
+        self.assertEqual(result["B2"], [])
+        data["blocks"][0]["parameter_sources"] = {}
+        unsourced = run(load(data), cfg)
+        self.assertEqual(next(issue for issue in unsourced.issues if issue.block_id == "B2").code,
+            "upstream_unavailable", "An unsourced/default load must not create an independent overload verdict")
+
     def test_existing_resistor_values_are_distinct_from_missing_values_and_inapplicable_sources(self):
         from src.models import AnalysisUnavailable, Component
         from src.resistor import resistor_extremes
@@ -417,15 +581,18 @@ class JointTests(unittest.TestCase):
             extraction = Path(root) / "input.json"
             output = Path(root) / "results.md"
             extraction.write_text(json.dumps({"source_image": "inventory-only", "blocks": []}), encoding="utf-8")
-            process = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
-                "analyze", "--json", str(extraction), "--out", str(output), "--results-only", "--strict"],
-                capture_output=True, encoding="utf-8")
-            self.assertEqual(process.returncode, 0, process.stderr)
-            self.assertFalse(output.exists())
-            payload = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
-            self.assertEqual(payload["_analysis_status"], "unavailable")
-            self.assertEqual(payload["_settings"]["temp_min"], WCCADefaults().temp_min)
-            self.assertEqual(payload["_settings"]["mode"], "strict")
+            for flag, mode in [("--strict", "strict"), ("--qualified", "automatic")]:
+                with self.subTest(mode=mode):
+                    process = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"),
+                        "analyze", "--json", str(extraction), "--out", str(output), "--results-only", flag],
+                        capture_output=True, encoding="utf-8")
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertEqual(json.loads(process.stdout)["mode"], mode)
+                    self.assertFalse(output.exists())
+                    payload = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+                    self.assertEqual(payload["_analysis_status"], "unavailable")
+                    self.assertEqual(payload["_settings"]["temp_min"], WCCADefaults().temp_min)
+                    self.assertEqual(payload["_settings"]["mode"], mode)
 
     def test_same_sheet_nets_and_explicit_external_input(self):
         data = model()

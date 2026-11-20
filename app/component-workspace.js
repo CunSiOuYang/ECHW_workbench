@@ -3,6 +3,25 @@
   else root.ComponentWorkspace = factory();
 })(globalThis, function () {
   const clone = value => JSON.parse(JSON.stringify(value));
+  function sameData(first, second) {
+    if (first === second) return true;
+    if (!first || !second || typeof first !== "object" || typeof second !== "object" ||
+        Array.isArray(first) !== Array.isArray(second)) return false;
+    const keys = Object.keys(first);
+    return keys.length === Object.keys(second).length &&
+      keys.every(key => Object.hasOwn(second, key) && sameData(first[key], second[key]));
+  }
+  function normalizedSettings(settings) {
+    const next = clone(settings);
+    for (const key of ["tempMin", "tempMax", "rTol", "tcr", "aging", "load"]) {
+      const value = next[key];
+      next[key] = value === null || value === undefined || value === "" ? ""
+        : (typeof value === "number" || typeof value === "string" && value.trim()) &&
+          Number.isFinite(Number(value)) ? String(Number(value)) : value;
+    }
+    return next;
+  }
+  const sameSettings = (first, second) => sameData(normalizedSettings(first), normalizedSettings(second));
   const indexes = new WeakMap();
   function workspaceIndex(workspace) {
     if (!indexes.has(workspace)) indexes.set(workspace, { devices: null, byId: new Map(), fields: new Map(), rows: new Map() });
@@ -134,7 +153,9 @@
     else if (kind === "diode") extra = [field("vf_min", "正向压降下限", "V", { min: 0, engine: true }),
       field("vf_max", "正向压降上限", "V", { min: 0, engine: true }), field("test_current_a", "测试电流", "A", { min: 0 }),
       field("test_temperature_c", "测试温度", "C")];
-    else if (power[kind]) extra = power[kind].map(definition => ({ ...definition, engine: true }));
+    else if (power[kind]) extra = [...power[kind],
+      field("iout_max_a", "资料标明的额定输出电流", "A", { min: 0, optional: true })]
+      .map(definition => ({ ...definition, engine: true }));
     else if (kind === "opamp") extra = [field("offset_max_v", "输入失调上限", "V", { min: 0 }), field("bias_max_a", "偏置电流上限", "A", { min: 0 }),
       field("gain_bandwidth_hz", "增益带宽", "Hz", { min: 0 }), field("supply_min_v", "供电下限", "V"), field("supply_max_v", "供电上限", "V")];
     else if (kind === "logic") extra = [field("supply_min_v", "供电下限", "V"), field("supply_max_v", "供电上限", "V"),
@@ -264,15 +285,17 @@
     if (!Object.keys(normalized).length) throw new Error("请填写要采用的条件数值");
     if (name === "temperature" && (normalized.tempMin === undefined || normalized.tempMax === undefined ||
         normalized.tempMin > normalized.tempMax || normalized.tempMin < -273.15)) throw new Error("请填写有效的温度下限和上限");
+    const condition = { values: normalized, source: conditionSource(source, normalized) };
+    if (sameData(workspace.conditions?.[name], condition)) return workspace;
     const next = clone(workspace);
     next.conditions ||= {};
-    next.conditions[name] = { values: normalized, source: conditionSource(source, normalized) };
+    next.conditions[name] = condition;
     next.revision++;
     return next;
   }
 
   function conditionSettings(workspace, settings) {
-    const next = clone(settings);
+    const next = normalizedSettings(settings);
     next.conditionSources = Object.fromEntries(Object.entries(workspace.conditions || {}).map(([name, entry]) =>
       [name, clone(entry.source)]));
     return next;
@@ -305,12 +328,47 @@
       label_voltage: labelVoltage };
   }
 
+  function assessmentTrial(workspace, settings, model) {
+    if (settings.mode !== "automatic") return null;
+    const trial = { inputs: [] };
+    const assumed = (reference, values) => ({ kind: "proposal", origin: "assessment-trial", verified: false,
+      reference: `首轮试算：${reference}`, values });
+    const temperature = workspace.conditions?.temperature;
+    if (temperature?.source?.kind === "proposal") {
+      const { tempMin, tempMax } = temperature.values;
+      trial.temperature = assumed(`${tempMin}～${tempMax} °C（指定试算温度）`, { tempMin, tempMax });
+    } else if (!temperature && settings.tempMin === "" && settings.tempMax === "" &&
+        model.blocks.some(block => ["buck_adj", "ldo_fixed", "charge_pump_inverter"].includes(block.topology))) {
+      trial.temperature = assumed("0～50 °C（室内情景，非项目工况）", { tempMin: 0, tempMax: 50 });
+    }
+
+    for (const block of model.blocks) {
+      if (!["buck_adj", "ldo_fixed", "charge_pump_inverter"].includes(block.topology)) continue;
+      const input = inputConfiguration(model, block.id);
+      if (input.upstream || model.connections?.some(link => link.to.block_id === block.id && link.status === "pending")) continue;
+      const saved = workspace.inputChoices?.[block.id];
+      if (conditionConfirmed(input.source, { nominal: input.nominal, tolerance: input.tolerance }) ||
+          input.source?.verified || saved && saved.source?.kind !== "proposal" || input.mismatch) continue;
+      const entry = model.external_inputs?.find(item => item.block_id === block.id);
+      const ambiguous = model.blocks.some(other => other.id !== block.id && other.output_net === block.input_net &&
+        !model.connections?.some(link => link.status === "rejected" && link.from.block_id === other.id && link.to.block_id === block.id));
+      if (!entry && (ambiguous || model.sources?.length && input.label_voltage === null)) continue;
+      const nominal = entry?.nominal ?? input.label_voltage ?? input.nominal;
+      const tolerance = (entry ? entry.tolerance : model.sources?.length ? null : input.tolerance) ?? 0.05;
+      if (!Number.isFinite(nominal) || !nominal || !Number.isFinite(tolerance) || tolerance < 0 || tolerance >= 1) continue;
+      const values = { nominal, tolerance };
+      const source = assumed(`${block.input_net || block.id} 输入 ${nominal} V ±${Number((tolerance * 100).toPrecision(8))}%（非保证供电范围）`, values);
+      trial.inputs.push({ block_id: block.id, ...values, reference: source.reference, source });
+    }
+    return trial.temperature || trial.inputs.length ? trial : null;
+  }
+
   function conditionTodos(workspace, settings) {
     const model = effectiveExtraction(workspace);
     const supported = new Set(["buck_adj", "ldo_fixed", "charge_pump_inverter"]);
     const number = value => value === "" || value === null || value === undefined ? null : Number(value);
     const values = { tempMin: number(settings.tempMin), tempMax: number(settings.tempMax) };
-    const strict = settings.mode === "strict";
+    const strict = settings.mode !== "exploratory";
     const sources = conditionSettings(workspace, settings).conditionSources;
     const todos = [];
     const affected = model.blocks.filter(block => supported.has(block.topology)).map(block => block.id);
@@ -327,7 +385,7 @@
         todos.push({ id: "model:" + block.id, type: "model", scope: "model", title: "当前拓扑未注册计算模型", block_ids: [block.id] });
         continue;
       }
-      const needsLoad = block.topology === "charge_pump_inverter" || block.components?.some(component =>
+      const needsLoad = settings.mode === "automatic" || block.topology === "charge_pump_inverter" || block.components?.some(component =>
         component.role === "series_element" || Object.values(component.parameter_sources || {}).some(source => source?.origin === "online"));
       const moduleLoad = block.load_current_a;
       const sharedLoad = number(settings.load);
@@ -352,6 +410,11 @@
       else if (definition.type === "boolean" && typeof value !== "boolean") throw new Error("Invalid boolean");
       else if (definition.type === "text" && (typeof value !== "string" || value.length > 2000)) throw new Error("Invalid text");
     }
+    const overrides = workspace.overrides[id] || {};
+    if (value !== undefined && value === definition.value && !definition.conflict &&
+        !(key === "verified" && overrides.verified && overrides.verified.value !== value)) return workspace;
+    if (value === undefined && workspace.enrichment?.reset_fields?.[id]?.includes(key) &&
+        !Object.hasOwn(overrides, key) && !Object.hasOwn(workspace.enrichment?.values?.[id] || {}, key)) return workspace;
     const next = clone(workspace);
     if (value === undefined || value === definition.baseline) {
       if (next.enrichment?.values?.[id]) delete next.enrichment.values[id][key];
@@ -404,7 +467,7 @@
           if (["part", "value", "tol", "tcr_ppm", "aging"].includes(property.key)) component[property.key] = value ?? (property.key === "part" ? "" : null);
           else if (property.engine) component.parameters[property.key] = value;
           if (property.engine || property.key === "part") component.parameter_sources[property.key] = property.enriched || property.reviewed ? property.source : property.modified
-            ? { kind: verified && evidence ? "manual" : "proposal", reference: evidence || "未核实的方案调整", verified }
+            ? { kind: verified && evidence ? "manual" : "proposal", reference: evidence || "未核实的方案调整", verified, origin: "user-edit" }
             : property.conflict ? { kind: "conflict", reference: "原图与 BOM 不一致" } : property.source;
         }
         const fitted = fields.find(property => property.key === "fitted")?.value;
@@ -416,9 +479,15 @@
   }
 
   function beginRun(workspace, settings) {
+    const extraction = effectiveExtraction(workspace);
+    const trial = assessmentTrial(workspace, settings, extraction);
+    if (trial?.inputs.length) {
+      const inputs = new Map(trial.inputs.map(input => [input.block_id, input]));
+      extraction.external_inputs = [...(extraction.external_inputs || []).filter(input => !inputs.has(input.block_id)), ...trial.inputs];
+    }
     return { id: globalThis.crypto?.randomUUID?.() || `run-${Date.now()}-${workspace.runs.length + 1}`,
       number: workspace.runs.length + 1, revision: workspace.revision,
-      started_at: new Date().toISOString(), settings: clone(settings), extraction: effectiveExtraction(workspace),
+      started_at: new Date().toISOString(), settings: clone(settings), extraction, ...(trial ? { trial } : {}),
       overrides: clone(workspace.overrides), connectionChoices: clone(workspace.connectionChoices || {}),
       inputChoices: clone(workspace.inputChoices || {}), conditions: clone(workspace.conditions || {}),
       loadChoices: clone(workspace.loadChoices || {}), enrichment: clone({ values: workspace.enrichment?.values || {} }) };
@@ -428,6 +497,7 @@
     const next = clone(workspace);
     if (next.runs.some(previous => previous.id === run.id)) throw new Error("Run already recorded");
     next.runs.push({ ...clone(run), results: clone(results), completed_at: new Date().toISOString() });
+    delete next.check;
     return next;
   }
 
@@ -443,8 +513,10 @@
     const resultChanges = [];
     const settingsLabels = { tempMin: "全局温度下限", tempMax: "全局温度上限", rTol: "全局电阻容差",
       tcr: "全局温漂", aging: "全局老化漂移", load: "全局负载", mode: "分析模式", reference: "旧版共用备注", conditionSources: "条件来源与确认" };
-    const settings = Object.keys(settingsLabels).filter(key => !equal(before.settings?.[key], after.settings?.[key]))
-      .map(key => ({ key, label: settingsLabels[key], before: before.settings?.[key] ?? null, after: after.settings?.[key] ?? null }));
+    const beforeSettings = normalizedSettings(before.settings || {});
+    const afterSettings = normalizedSettings(after.settings || {});
+    const settings = Object.keys(settingsLabels).filter(key => !sameData(beforeSettings[key], afterSettings[key]))
+      .map(key => ({ key, label: settingsLabels[key], before: beforeSettings[key] ?? null, after: afterSettings[key] ?? null }));
     for (const id of new Set([...previousDevices.keys(), ...currentDevices.keys()])) {
       const oldDevice = previousDevices.get(id);
       const newDevice = currentDevices.get(id);
@@ -524,6 +596,116 @@
     return "component";
   }
 
+  function checkDescription(check) {
+    const range = value => Array.isArray(value) ? value.every(item => item !== null && item !== undefined)
+      ? value[0] === value[1] ? String(value[0]) : value.join("～") : "未注明"
+      : value === null || value === undefined ? "未注明" : String(value);
+    const units = { C: "°C", A: " A", V: " V" };
+    const unit = units[check.unit] || "";
+    const labels = { load_uncovered: "负载", temperature_uncovered: "温度", input_uncovered: "输入电压",
+      load_exceeds_rating: "实际负载" };
+    if (check.code === "part_mismatch") return `当前型号 ${range(check.actual)}，资料对应 ${range(check.documented)}；不能复用其他型号的数据`;
+    if (labels[check.code]) return `${labels[check.code]} ${range(check.actual)}${unit}；${check.code === "load_exceeds_rating"
+      ? "器件额定输出" : "该参数资料条件"} ${range(check.documented)}${range(check.documented) === "未注明" ? "" : unit}`;
+    return check.message;
+  }
+
+  function assessmentSummary(snapshot) {
+    const supported = [], reference = [], risks = [], unassessed = [];
+    const snapshotWorkspace = snapshot ? { baseline: snapshot.extraction, bom: { rows: [] }, overrides: {}, runs: [] } : null;
+    const blocks = new Map((snapshot?.extraction?.blocks || []).map(block => [block.id, block]));
+    const circuit = id => blocks.get(id)?.output_net ? `${blocks.get(id).output_net} 支路` : blocks.get(id)?.name || id;
+    const location = (id, ref) => {
+      const component = blocks.get(id)?.components?.find(component => canonicalRef(component.ref) === canonicalRef(ref || ""));
+      return `${circuit(id)}${ref ? ` · ${ref}${component?.part ? `（${component.part}）` : ""}` : ""}`;
+    };
+    const voltage = (low, high) => Number.isFinite(low) && Number.isFinite(high) ? `${low}～${high} V` : "未记录";
+    const assumption = note => {
+      const readable = note.replace(/^(.+?)\s*\/\s*([a-z][a-z0-9_]*)\s*:\s*/, (_match, ref, key) => {
+        const device = components(snapshotWorkspace).find(device => device.ref === canonicalRef(ref.trim()));
+        const label = device && properties(snapshotWorkspace, device.id).find(field => field.key === key)?.label;
+        return `${ref.trim()} · ${label || "参数"}：`;
+      });
+      return readable.replace(/；未获得本次完整工况保证，不作为验证通过结论/g, "");
+    };
+    for (const [blockId, points] of Object.entries(snapshot?.results || {})) {
+      if (blockId.startsWith("_") || !Array.isArray(points)) continue;
+      for (const point of points) {
+        const trial = resultLabel(point, snapshot.settings?.mode) === "方案试算";
+        const row = { ...point, trial, block_id: blockId, circuit: circuit(blockId),
+          location: `${point.net || circuit(blockId)} · ${point.tp_id}`,
+          voltage_range: voltage(point.eva_min, point.eva_max), rss_range: voltage(point.rss_min, point.rss_max),
+          assumptions: (point.assumptions || []).map(assumption), assumption_details: point.assumptions || [] };
+        (point.quality === "reference" || snapshot.settings?.mode === "exploratory" ? reference : supported).push(row);
+        for (const warning of trial ? [] : point.warnings || []) risks.push({ block_id: blockId, reason: warning, tp_id: point.tp_id,
+          location: row.location, title: "输出存在电气告警", observation: warning,
+          impact: "该路输出可能偏离目标电压，不能仅按正常稳压数值使用",
+          action: "按告警检查供电裕量、负载及器件参数，调整设计后重新分析" });
+      }
+    }
+    for (const issue of snapshot?.results?._issues || []) {
+      const details = (issue.parameter_diagnostics || []).flatMap(parameter => parameter.checks || [])
+        .filter(check => ["part_mismatch", "load_uncovered", "temperature_uncovered", "input_uncovered", "load_exceeds_rating"].includes(check.code))
+        .map(checkDescription);
+      const parameters = snapshotWorkspace ? parameterDiagnostics(snapshotWorkspace, issue) : [];
+      const explanation = details.join("；") || (parameters.length
+        ? parameters.map(parameter => `${parameter.component_ref} · ${parameter.label}：本次未取得可用于该工况的足够数据`).join("；") : issue.reason);
+      let observation = explanation;
+      let title = "该支路的电路检查尚未完成";
+      let impact = "目前无法给出这条支路的有效输出电压范围";
+      let action = "补齐下述缺口后重新评估，本次不将这条支路计为通过";
+      if (issue.code === "output_current_rating_exceeded") {
+        title = "负载电流超出器件额定值";
+        impact = "超出保证输出能力，可能限流或掉压；该支路不提供稳压输出结果";
+        action = "按实际负载重新选型或调整供电方案，并复核散热；修改设计后重新分析";
+      } else if (issue.code === "upstream_unavailable") {
+        title = `等待${circuit(issue.upstream_block_id)}的有效输出`;
+        observation = `${circuit(issue.upstream_block_id)}尚无有效电压结果，${circuit(issue.block_id)}暂不能继续计算`;
+        impact = "上游电压范围尚未确定，这条下游支路不能单独算出有效结果";
+        action = `先处理${circuit(issue.upstream_block_id)}的问题，再重新计算这条支路`;
+      } else if (issue.code === "unconfirmed_connection") {
+        title = "跨页供电连接待确认";
+        action = "核对图纸上这条支路的供电来源，确认或排除待定连接后重算";
+      } else if (issue.code === "missing_input" || issueScope(issue) === "input") {
+        title = "外部供电条件不完整";
+        impact = "无法判断最低输入电压时该支路能否正常工作";
+        action = "在“分析条件”集中补充实际外部供电标称值、容差或供电连接";
+      } else if (issueScope(issue) === "project" || issue.parameter_keys?.includes("load_current_a")) {
+        title = "实际项目工况尚不完整";
+        action = "在“分析条件”集中补充温度或实际负载，器件手册不能代替项目输入";
+      } else if (issue.code === "unsupported_model" || issue.code === "not_fitted") {
+        title = issue.code === "not_fitted" ? "计算所需器件标为不装" : "电路模型尚不能覆盖该支路";
+        if (issue.code === "unsupported_model") observation = "当前识别的电路类型还没有可用的计算模型";
+        action = "核对实际装配、拓扑与供电连接，再使用对应模型重新分析";
+      } else if (parameters.some(parameter => parameter.state === "value_missing")) {
+        title = `缺少${parameters.filter(parameter => parameter.state === "value_missing").map(parameter => parameter.label).join("、")}`;
+        action = "系统需要取得该参数的有效数值或改用适用模型；当前已有引用无需重复确认";
+      } else if (details.length) {
+        title = "现有参数没有覆盖实际工况";
+        action = "需要覆盖实际负载、输入及温度的数据；不将测试点参数直接外推使用";
+      } else if (parameters.length) {
+        title = "尚未取得可用于本次工况的器件参数";
+        action = "由系统补充匹配规格，本次先保留为未评估，不要求逐条批准已有引用";
+      }
+      (issue.severity === "risk" ? risks : unassessed).push({ ...issue, explanation,
+        location: location(issue.block_id, issue.component_ref), title, observation, impact, action });
+    }
+    return { supported, reference, risks, unassessed };
+  }
+
+  function resultLabel(point, mode) {
+    if (mode === "exploratory" || point.assumptions?.some(note => note.startsWith("首轮试算："))) return "方案试算";
+    return point.quality === "reference" ? "参考估算" : "按已记录依据计算";
+  }
+
+  function assessmentConclusion(summary) {
+    if (summary.risks.length) return `发现 ${summary.risks.length} 项电气风险，请优先处理，再验证相关支路的输出。`;
+    if (summary.unassessed.length) return `评估尚未完成：还有 ${summary.unassessed.length} 项未评估，先解决下列阻塞项。`;
+    if (summary.reference.length) return "本次结果包含参考估算，请按列出的假设使用，不作为保证范围。";
+    if (summary.supported.length) return "已完成本次可计算项目，已检查项目未发现电气告警。";
+    return "本次尚未生成有效电压结果，请先检查电路模型和实际工况。";
+  }
+
   function parameterDiagnostics(workspace, issue) {
     if (issueScope(issue) !== "component") return [];
     if (!["missing_parameters", "unverified_parameters", "invalid_parameters"].includes(issue.code) && !issue.parameter_diagnostics?.length) return [];
@@ -544,16 +726,17 @@
       const state = diagnostic?.state || (issue.code === "invalid_parameters" ? "value_invalid"
         : value === null && issue.code === "missing_parameters" ? "value_missing" : "source_unverified");
       const labels = { value_missing: "尚未填写数值", value_invalid: "数值范围或格式需修正",
-        source_unverified: "数值已填写，来源待核实", source_inapplicable: "数值已填写，资料适用性待核对" };
+        source_unverified: "数值已填写，系统未取得保证依据", source_inapplicable: "资料测试条件与本次不同" };
       const description = !diagnostic && value === null && state === "source_unverified"
         ? "旧轮次未记录数值及具体核实结果" : labels[state] || "待核对";
-      const summary = `${device.ref} · ${property.label}：${description}`;
+      const relevant = diagnostic?.checks?.filter(check => ["part_mismatch", "load_uncovered", "temperature_uncovered", "input_uncovered"].includes(check.code));
+      const summary = `${device.ref} · ${property.label}：${relevant?.length ? relevant.map(checkDescription).join("；") : description}`;
       return { key, state, value, label: property.label, unit: property.unit, component_ref: ref, device_id: device.id,
         block_id: issue.block_id, source: diagnostic ? diagnostic.source : property.source,
         checks: diagnostic?.checks || [{ code: "legacy_detail_missing", message: "旧轮次未记录具体的来源或适用性检查结果；重新分析可更新诊断" }],
         summary, legacy: !diagnostic,
         action: state.startsWith("value_") ? "value" : "source",
-        action_label: `${state === "value_missing" ? "补充" : state === "value_invalid" ? "修正" : "核实"}${property.label}${state.startsWith("value_") ? "" : "资料"}` };
+        action_label: `${state === "value_missing" ? "补充" : state === "value_invalid" ? "修正" : "查看"}${property.label}${state.startsWith("value_") ? "" : "资料详情"}` };
     }).filter(Boolean);
   }
 
@@ -566,7 +749,8 @@
       const parameters = parameterDiagnostics(snapshot, group.root_issue);
       const job = workspace.enrichment?.job;
       const searching = job?.status === "queued" && parameters.some(parameter =>
-        (job.groups || []).some(item => item.query?.refs?.includes(parameter.component_ref)) || !job.groups?.length);
+        job.pending_groups ? job.pending_groups.some(query => query.targets.includes(parameter.device_id) && query.missing.includes(parameter.key))
+          : (job.groups || []).some(item => item.query?.refs?.includes(parameter.component_ref) && item.query.missing.includes(parameter.key)));
       const checks = parameters.flatMap(parameter => parameter.checks);
       const specific = checks.filter(check => ["load_uncovered", "input_uncovered", "temperature_uncovered", "part_mismatch"].includes(check.code));
       const owner = parameters.some(parameter => parameter.action === "value" && parameter.key === "value") ? "user" : "system";
@@ -577,8 +761,60 @@
     return { conditions, groups };
   }
 
+  function nextStep(workspace, snapshot, settings, { busy = false, historical = false, researchState = "", automatic = null } = {}) {
+    const points = Object.entries(snapshot?.results || {}).filter(([id, value]) => !id.startsWith("_") && Array.isArray(value));
+    const calculated = points.filter(([, value]) => value.length).length;
+    const base = { calculated, user_tasks: [], system: "", result: "" };
+    if (historical) return { ...base, stage: "history", title: `正在查看第 ${snapshot.number} 轮，只读`,
+      result: "当前草稿和补参不会改写这份历史结果", action: "latest" };
+    if (busy) return { ...base, stage: "checking", title: "正在检查条件并计算可用支路", action: "" };
+    const model = effectiveExtraction(workspace);
+    const summary = analysisSummary(workspace, snapshot, settings);
+    const pending = (model.connections || []).filter(link => link.status === "pending");
+    const stale = snapshot && (workspace.revision !== snapshot.revision || !sameSettings(settings, snapshot.settings));
+    const values = stale ? [] : summary.groups.flatMap(group =>
+      group.owner === "user" ? group.parameters.filter(parameter => parameter.action === "value") : []);
+    base.user_tasks = [...(pending.length ? [`确认 ${pending.length} 项供电连接`] : []),
+      ...summary.conditions.map(condition => condition.title), ...values.map(parameter => parameter.summary)];
+    const job = workspace.enrichment?.job;
+    const groups = job?.groups || [];
+    const candidates = groups.filter(group => group.status === "pending" && !group.adopted).length;
+    if (candidates) base.user_tasks.push(`${candidates} 组器件保留待选候选，必要时集中选择实际料号/规格`);
+    const missing = groups.reduce((count, group) => count + (group.missing?.length || 0), 0);
+    const querying = job?.status === "queued" && !["ended", "error"].includes(researchState);
+    base.system = researchState === "error" ? "资料查询未完成，可查看失败原因后重试"
+      : researchState === "ended" ? "上次资料查询已结束，需要时可重新查找"
+      : querying ? `正在查询器件资料：${job.total || 0} 组`
+      : candidates || missing ? `资料建议待核对 ${candidates} 组，仍缺 ${missing} 项` : "暂无进行中的资料查询";
+    base.result = stale ? "输入已修改，当前输入尚未重新检查计算"
+      : calculated ? `本次已计算 ${calculated} 个模块，其他问题仍单独列出`
+      : snapshot ? "当前仅有缺项检查，未生成分析轮次" : "尚未检查当前输入";
+    if (automatic?.phase === "delivered" && !stale) return { ...base, stage: "delivered",
+      title: candidates ? "评估结果已交付，部分器件候选保留待选" : "自动评估已完成：结果、参考估算、风险和未评估项分别列出",
+      result: "下方是当前输入的评估结论；未找到资料的项目不会反复要求逐项确认", action: candidates ? "research" : "report" };
+    if (automatic?.phase === "paused") return { ...base, stage: "paused",
+      title: "自动评估已暂停，保留你的修改", result: automatic.message, action: "automatic" };
+    if (automatic?.phase === "researching" && querying) return { ...base, stage: "research", title: "正在查找器件资料", action: "" };
+    if (pending.length) return { ...base, stage: "connections", title: "下一步：确认供电连接", action: "connections" };
+    if (summary.conditions.length) return { ...base, stage: "conditions", title: "下一步：设置分析条件", action: "conditions",
+      condition_type: summary.conditions.some(condition => condition.type === "temperature") ? "temperature" : "conditions" };
+    if (querying) return { ...base, stage: "research", title: "系统正在补齐器件资料，你可以继续查看图纸", action: "research" };
+    if (stale || !snapshot) return { ...base, stage: "analysis", title: "下一步：检查并分析当前参数", action: automatic ? "automatic" : "analyze" };
+    if (calculated && snapshot.results._analysis_status === "complete") return { ...base, stage: "complete",
+      title: snapshot.settings.mode === "exploratory" ? "试算完成（含假设），可生成报告" : "本轮计算完成，可生成报告", action: "report" };
+    if (values.length) return { ...base, stage: "values", title: "下一步：补充未识别的器件标称值", action: "parameter", parameter: values[0] };
+    if (summary.groups.length && summary.groups.every(group => group.scope === "model")) return {
+      ...base, stage: calculated ? "partial" : "unsupported", title: calculated
+        ? "部分支路已计算，其余模块需核对计算模型" : "当前没有受支持的可计算模块",
+      action: "module", block_id: summary.groups[0].root_block_ids[0] };
+    if (summary.groups.length) return { ...base, stage: calculated ? "partial" : "sources",
+      title: calculated ? "部分支路已计算，其余支路资料不足" : "系统尚未取得可用于本次分析的数据", action: "automatic" };
+    return { ...base, stage: "empty", title: "当前未找到可计算的测试点，请核对识别模型", action: model.blocks?.length ? "module" : "",
+      block_id: model.blocks?.[0]?.id };
+  }
+
   function reviewParameter(workspace, review) {
-    const run = workspace.runs.at(-1);
+    const run = workspace.check || workspace.runs.at(-1);
     if (!run || run.id !== review.run_id || run.revision !== workspace.revision) throw new Error("诊断或参数已变化，请重新分析后再确认来源");
     if (review.guaranteed !== true || !String(review.reference || "").trim() || review.reference.length > 2000) throw new Error("请填写资料位置并明确确认本项保证规格");
     const device = components(workspace).find(item => item.id === review.device_id);
@@ -591,7 +827,7 @@
         !diagnostic.checks.length || diagnostic.checks.some(check => !allowed.includes(check.code))) throw new Error("此项需补充适用的保证资料，不能仅确认现有来源");
     const field = properties(workspace, device.id).find(field => field.key === review.key && field.engine && field.type === "number");
     if (!field || typeof diagnostic.value !== "number" || !Number.isFinite(diagnostic.value)) throw new Error("该项数值无效，不能确认来源");
-    const next = editProperty(workspace, device.id, review.key, diagnostic.value);
+    const next = clone(editProperty(workspace, device.id, review.key, diagnostic.value));
     const fields = properties(workspace, device.id);
     const conditions = diagnostic.conditions;
     next.overrides[device.id] ||= {};
@@ -600,6 +836,7 @@
       matched_part: fields.find(field => field.key === "part")?.value || "", model_kind: fields.find(field => field.key === "kind").value,
       temp_min: conditions.temp_min, temp_max: conditions.temp_max, load_min_a: conditions.load_a, load_max_a: conditions.load_a,
       vin_min_v: conditions.input_min_v, vin_max_v: conditions.input_max_v } };
+    next.revision = workspace.revision + 1;
     return next;
   }
 
@@ -631,7 +868,7 @@
       const points = results[block.id] || [];
       byBlock[block.id] = { block, issues: local, scope, chain, group_id: groupId,
         root_issue: root || null, root_block_id: root?.block_id || "", root_resolved: resolved,
-        status: issue ? scope === "upstream" ? "blocked" : "unavailable"
+        status: issue ? issue.severity === "risk" ? "risk" : scope === "upstream" ? "blocked" : "unavailable"
           : points.some(point => point.warnings?.length) ? "risk" : Object.hasOwn(results, block.id) ? "ready" : "pending" };
       if (!root) continue;
       if (!groups.has(groupId)) groups.set(groupId, { id: groupId, scope: issueScope(root), reason: root.reason,
@@ -645,5 +882,5 @@
 
   return { createWorkspace, components, properties, calculationProperties, editProperty, effectiveExtraction,
     beginRun, completeRun, compareRuns, normalizeBom, canonicalRef, issueScope, moduleDiagnostics,
-    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary };
+    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, assessmentTrial, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameData, sameSettings, checkDescription, assessmentSummary, assessmentConclusion, resultLabel };
 });

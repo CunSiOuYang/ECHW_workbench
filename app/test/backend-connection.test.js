@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn, execFileSync } = require("node:child_process");
+const { spawn, execFile, execFileSync } = require("node:child_process");
+const { promisify } = require("node:util");
 const { BackendConnection } = require("../backend-connection");
 const { ListenerHost } = require("../listener-host");
 const { resolveRuntime, registerRuntime, seedComponentLibrary, appendRuntimeLog } = require("../runtime-layout");
@@ -60,6 +61,17 @@ function fixture(t, { dataLayout = false, prefix = "wcca-connection-" } = {}) {
     fs.writeFileSync(path.join(inbox, ".listener_alive"), new Date().toISOString());
   };
   return { inbox, children, connection, write, worker, confirm, acknowledge };
+}
+
+function sessionArgs(state, mode, extra = []) {
+  return ["-NoProfile", "-NonInteractive", "-File", path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"),
+    "-Mode", mode, "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId, ...extra];
+}
+
+function invokeSession(state, mode, extra = []) {
+  const output = execFileSync("powershell.exe", sessionArgs(state, mode, extra), { encoding: "utf8", timeout: 10000 });
+  assert.match(output, /^[\x00-\x7f]*$/);
+  return JSON.parse(output.trim());
 }
 
 function launchListener(f, pollMilliseconds = 50, dedicatedHost = false) {
@@ -517,11 +529,11 @@ test("managed listener host owns its process and hands off without a terminal",
   });
 
 test("managed handoff waits for explicit agent acceptance and reports missing takeover", { skip: process.platform !== "win32" }, async (t) => {
-  const state = fixture(t);
+  const state = fixture(t, { dataLayout: true });
   state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
   state.acknowledge();
   const errors = [];
-  const host = new ListenerHost({ inbox: state.inbox, script: "unused", acceptanceTimeoutMs: 1000,
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused",
     onEvent: () => {}, onError: failure => errors.push(failure) });
   host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
   state.write("abcdef123456.request.json", { type: "joint", sources: [{ id: "S1" }, { id: "S2" }] });
@@ -529,12 +541,22 @@ test("managed handoff waits for explicit agent acceptance and reports missing ta
   host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
   const monitor = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
   assert.equal(monitor.task_progress.stage, "awaiting_acceptance");
+  assert.equal(Date.parse(monitor.task_progress.acceptance_deadline_at) - Date.parse(monitor.task_progress.started_at), 120000);
   assert.match(state.connection.readStatus().message, /等待当前 Copilot 对话认领/);
-  monitor.task_progress.started_at = new Date(Date.now() - 1500).toISOString();
+  monitor.task_progress.started_at = new Date(Date.now() - 121000).toISOString();
+  monitor.task_progress.acceptance_deadline_at = new Date(Date.parse(monitor.task_progress.started_at) + 120000).toISOString();
   state.write(".status.json", monitor);
+  const claimArgs = dispatch => ["-RequestId", "abcdef123456", "-DispatchId", dispatch];
+  const oldDispatch = monitor.task_progress.dispatch_id;
+  assert.equal(invokeSession(state, "Claim", claimArgs(oldDispatch)).result, "CLAIM_EXPIRED",
+    "The claim command must enforce the deadline even before the next host reconciliation");
+  assert.equal(fs.existsSync(path.join(state.inbox, ".abcdef123456.progress.json")), false);
+  assert.equal(invokeSession(state, "Watch", ["-WatchSeconds", "1"]).result, "WAIT_TIMEOUT",
+    "An already-expired dispatch must not trigger a new notification");
   host.reconcile();
   assert.equal(host.phase, "error");
   assert.match(errors[0].message, /接管/);
+  assert.equal(invokeSession(state, "Claim", claimArgs(oldDispatch)).result, "CLAIM_EXPIRED");
   assert.equal(fs.existsSync(path.join(state.inbox, "abcdef123456.request.json")), true,
     "A takeover timeout must not delete or silently complete the drawing request");
   t.after(() => host.stop());
@@ -544,6 +566,7 @@ test("managed handoff waits for explicit agent acceptance and reports missing ta
   await host.finished;
   const retried = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
   assert.notEqual(retried.task_progress.dispatch_id, monitor.task_progress.dispatch_id);
+  assert.equal(invokeSession(state, "Claim", claimArgs(oldDispatch)).result, "STALE_TASK");
   state.write(".abcdef123456.progress.json", {
     session_id: state.connection.sessionId, request_id: "abcdef123456", dispatch_id: monitor.task_progress.dispatch_id,
     claim_id: "late-old-claim", stage: "accepted", completed_sources: [], updated_at: new Date().toISOString(),
@@ -551,6 +574,7 @@ test("managed handoff waits for explicit agent acceptance and reports missing ta
   host.reconcile();
   assert.equal(JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).task_progress.stage,
     "awaiting_acceptance", "A stale acceptance must not claim the retried task");
+  assert.equal(invokeSession(state, "Claim", claimArgs(retried.task_progress.dispatch_id)).result, "CLAIMED");
 });
 
 test("claimed processing has no time limit while the current application session remains open", { skip: process.platform !== "win32" }, (t) => {
@@ -573,7 +597,6 @@ test("claimed processing has no time limit while the current application session
   { encoding: "utf8", timeout: 10000 }).trim());
   const claim = command("Claim", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id]);
   assert.equal(claim.result, "CLAIMED");
-  host.reconcile();
   const oldNow = Date.now;
   Date.now = () => oldNow() + 6 * 60 * 60 * 1000;
   try {
@@ -585,11 +608,77 @@ test("claimed processing has no time limit while the current application session
   } finally { Date.now = oldNow; }
   assert.equal(command("Inspect").result, "PROCESSING");
   assert.equal(command("Progress", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id,
-    "-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", "S1"]).result, "PROGRESS_RECORDED");
+    "-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", "S1"]).accepted_at, claim.accepted_at);
   state.connection.close();
   assert.equal(command("Progress", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id,
     "-ClaimId", claim.claim_id, "-Stage", "publishing"]).result, "STOPPED");
 });
+
+test("takeover timeout waits for an in-flight receipt and honors its original acceptance time",
+  { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
+    const state = fixture(t, { dataLayout: true });
+    state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+    state.acknowledge();
+    const errors = [];
+    const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {},
+      onError: error => errors.push(error) });
+    host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+    const id = "abcdef123456";
+    state.write(`${id}.request.json`, { type: "joint", sources: [{ id: "S1" }] });
+    host.phase = "processing";
+    const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, `${id}.request.json`));
+    const lockPath = path.join(state.inbox, ".task-progress.lock").replaceAll("'", "''");
+    const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `$lock = [IO.File]::Open('${lockPath}', 'OpenOrCreate', 'ReadWrite', 'None'); ` +
+      "try { [Console]::WriteLine('LOCKED'); $null = [Console]::ReadLine() } finally { $lock.Dispose() }"]);
+    state.children.push(holder);
+    let output = "";
+    holder.stdout.on("data", chunk => { output += chunk; });
+    holder.stderr.on("data", chunk => { output += chunk; });
+    const finished = new Promise((resolve, reject) => {
+      holder.once("error", reject);
+      holder.once("close", resolve);
+    });
+    await until(() => output.includes("LOCKED"));
+    const deadline = Date.parse(dispatch.acceptance_deadline_at);
+    let now = deadline + 100;
+    t.mock.method(Date, "now", () => now);
+    try {
+      host.reconcile();
+      assert.equal(host.phase, "processing", "The host must not time out while the receipt writer holds the lock");
+      assert.deepEqual(errors, []);
+      state.write(`.${id}.progress.json`, {
+        session_id: state.connection.sessionId, request_id: id, dispatch_id: dispatch.dispatch_id,
+        claim_id: "on-time-claim", stage: "source_complete", completed_sources: ["S1"],
+        accepted_at: new Date(deadline - 1).toISOString(), updated_at: new Date(deadline + 50).toISOString(),
+      });
+      host.reconcile();
+      const progress = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).task_progress;
+      assert.equal(progress.stage, "source_complete", "Reading a receipt after the deadline must not expire an on-time claim");
+      assert.equal(progress.accepted_at, new Date(deadline - 1).toISOString());
+      assert.deepEqual(errors, []);
+      const retry = host.publishHandoff("TRIGGER", path.join(state.inbox, `${id}.request.json`));
+      const retryDeadline = Date.parse(retry.acceptance_deadline_at);
+      state.write(`.${id}.progress.json`, {
+        session_id: state.connection.sessionId, request_id: id, dispatch_id: retry.dispatch_id,
+        claim_id: "late-claim", stage: "accepted", completed_sources: [],
+        accepted_at: new Date(retryDeadline).toISOString(), updated_at: new Date(retryDeadline).toISOString(),
+      });
+      now = retryDeadline + 100;
+      host.reconcile();
+      const late = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8")).task_progress;
+      assert.equal(late.error_code, "CLAIM_EXPIRED", "A late receipt written before the host's next tick must still be rejected");
+      assert.equal(late.claim_id, undefined);
+      assert.equal(errors.length, 1);
+
+      host.phase = "processing";
+      const stuck = host.publishHandoff("TRIGGER", path.join(state.inbox, `${id}.request.json`));
+      now = Date.parse(stuck.acceptance_deadline_at) + 3000;
+      host.reconcile();
+      assert.equal(host.phase, "error", "A stuck writer holding the lock must not prevent timeout indefinitely");
+    } finally { t.mock.restoreAll(); holder.stdin.end(); }
+    assert.equal(await finished, 0, output);
+  });
 
 test("recognition waiting updates report elapsed time without fabricated completed pages", (t) => {
   const state = fixture(t);
@@ -644,6 +733,7 @@ test("managed listener host marks a killed child offline and never rewrites anot
 test("session watch returns an unclaimed handoff to the current conversation only", { skip: process.platform !== "win32" }, (t) => {
   const state = fixture(t, { dataLayout: true, prefix: "wcca-中文任务-" });
   state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  state.acknowledge();
   const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
   host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
   state.write("abcdef123456.request.json", { sources: [{ id: "S1" }] });
@@ -662,6 +752,9 @@ test("session watch returns an unclaimed handoff to the current conversation onl
   assert.equal(notification.dispatch_id, dispatch.dispatch_id);
   assert.equal(notification.session_id, state.connection.sessionId);
   assert.equal(notification.request_file, path.join(state.inbox, "abcdef123456.request.json"));
+  assert.equal(Date.parse(notification.acceptance_deadline_at), Date.parse(dispatch.acceptance_deadline_at));
+  assert.ok(Date.parse(notification.watch_detected_at) >= Date.parse(dispatch.started_at));
+  assert.ok(Date.parse(notification.watch_detected_at) < Date.parse(notification.acceptance_deadline_at));
   assert.equal(fs.existsSync(path.join(state.inbox, ".abcdef123456.progress.json")), false,
     "A notification must not pretend the Agent has claimed the task");
   invoke("Claim", ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id]);
@@ -723,27 +816,50 @@ test("session watch stops for a replaced owner without touching the new session"
     "replacement marker");
 });
 
-test("task claim and source progress are explicit, scoped and reject duplicate takeover", { skip: process.platform !== "win32" }, (t) => {
-  const state = fixture(t, { dataLayout: true });
+test("task claim verifies the live handoff with no engine check and serializes duplicate takeover", { skip: process.platform !== "win32", timeout: 20000 }, async (t) => {
+  const state = fixture(t, { dataLayout: true, prefix: "wcca-认领-" });
   state.connection.start(ownerCreatedAt, { executionMode: "app-owned" }); state.acknowledge();
   const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
   host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
   state.write("abcdef123456.request.json", { type: "joint", sources: [{ id: "S1" }, { id: "S2" }] });
   host.phase = "processing";
   const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, "abcdef123456.request.json"));
-  const invoke = (mode, extra = []) => JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
-    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", mode,
-    "-DataRoot", path.dirname(state.inbox), "-SessionId", state.connection.sessionId,
-    "-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id, ...extra], { encoding: "utf8", timeout: 15000 }).trim());
-  const claim = invoke("Claim");
-  assert.equal(claim.result, "CLAIMED");
-  assert.equal(invoke("Claim").result, "ALREADY_CLAIMED");
+  const extra = ["-RequestId", "abcdef123456", "-DispatchId", dispatch.dispatch_id,
+    "-InstallationRoot", path.dirname(state.inbox)];
+  const invoke = (mode, values = []) => invokeSession(state, mode, [...extra, ...values]);
+  fs.rmSync(path.join(state.inbox, ".copilot-confirmation.json"));
+  assert.equal(invoke("Claim").result, "TASK_INACTIVE", "A live process and lease alone do not prove a confirmed connection");
+  assert.equal(fs.existsSync(path.join(state.inbox, ".abcdef123456.progress.json")), false);
+  const confirmedAt = state.confirm();
+  state.write(".connection-ack.json", {
+    protocol_version: 2, stage: "ready", session_id: state.connection.sessionId,
+    listener_id: "fixture-listener", copilot_confirmed_at: confirmedAt, responded_at: confirmedAt,
+  });
+  const execute = promisify(execFile);
+  const results = await Promise.all([0, 1].map(async () => {
+    const started = performance.now();
+    const { stdout } = await execute("powershell.exe", sessionArgs(state, "Claim", extra), { encoding: "utf8", timeout: 5000 });
+    assert.match(stdout, /^[\x00-\x7f]*$/);
+    const receipt = JSON.parse(stdout.trim());
+    t.diagnostic(`${receipt.result}: ${Math.round(performance.now() - started)} ms including PowerShell launch`);
+    return receipt;
+  }));
+  assert.deepEqual(results.map(receipt => receipt.result).sort(), ["ALREADY_CLAIMED", "CLAIMED"]);
+  const claim = results.find(receipt => receipt.result === "CLAIMED");
+  assert.equal(claim.session_id, state.connection.sessionId);
+  assert.equal(claim.dispatch_id, dispatch.dispatch_id);
+  assert.equal(claim.request_file, path.join(state.inbox, "abcdef123456.request.json"));
+  assert.equal(claim.task_type, "joint");
+  assert.equal(claim.total, 2);
+  assert.ok(Date.parse(claim.accepted_at) < Date.parse(dispatch.acceptance_deadline_at));
+  assert.equal(fs.existsSync(path.join(state.inbox, ".startup-check.json")), false);
   invoke("Progress", ["-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", "S1"]);
   host.reconcile();
   const status = JSON.parse(fs.readFileSync(path.join(state.inbox, ".status.json"), "utf8"));
   assert.equal(status.task_progress.stage, "source_complete");
   assert.deepEqual(status.task_progress.completed_sources, ["S1"]);
   state.connection.close();
+  assert.equal(invoke("Claim").result, "STOPPED");
   assert.equal(invoke("Progress", ["-ClaimId", claim.claim_id, "-Stage", "building_model"]).result, "STOPPED");
 });
 

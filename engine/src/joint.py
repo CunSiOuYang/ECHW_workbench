@@ -16,7 +16,7 @@ def _number(value, label, positive=False):
     return value
 
 
-def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False):
+def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow_unresolved: bool = False):
     if extraction.schema_version != 2 or len(extraction.sources) < 2:
         raise ValueError("Joint extraction requires schema_version 2 and at least two sources")
     sources = {}
@@ -75,6 +75,7 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False):
     parents = {}
     ids = set()
     rejected = set()
+    pending = set()
     for link in extraction.connections:
         lid = link.get("id")
         if not lid or lid in ids:
@@ -100,7 +101,9 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False):
         if ends[0].id == ends[1].id:
             raise ValueError(f"Connection {lid}: self connection")
         if link["status"] == "pending":
-            raise ValueError(f"Connection {lid} is unconfirmed; confirm or reject it before WCCA")
+            if not allow_unresolved:
+                raise ValueError(f"Connection {lid} is unconfirmed; confirm or reject it before WCCA")
+            pending.add(ends[1].id)
         if link["status"] == "confirmed":
             if ends[1].id in parents:
                 raise ValueError(f"Block {ends[1].id}: multiple input producers")
@@ -110,7 +113,7 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False):
 
     # Only same-sheet net names may imply a connection. Cross-sheet names require evidence.
     for block in extraction.blocks:
-        if block.id in parents:
+        if block.id in parents or block.id in pending:
             continue
         matches = [b.id for b in extraction.blocks if b.id != block.id and
                    b.source_id == block.source_id and b.output_net == block.input_net and
@@ -125,6 +128,8 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False):
         bid = entry.get("block_id")
         if bid not in blocks or bid in external or bid in parents:
             raise ValueError(f"Invalid/duplicate external input: {bid}")
+        if allow_unresolved and (entry.get("nominal") is None or entry.get("tolerance") is None):
+            continue
         nom = _number(entry.get("nominal"), f"{bid}.nominal")
         tol = _number(entry.get("tolerance"), f"{bid}.tolerance")
         if nom == 0 or not 0 <= tol < 1:

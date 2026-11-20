@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 
 from .config import WCCADefaults
-from .models import AnalysisUnavailable, Component, RailRange, TPResult, verified_source, source_covers_conditions, parameter_unavailable
+from .models import AnalysisUnavailable, Component, RailRange, TPResult, verified_source, source_covers_conditions, parameter_unavailable, reference_source_reason
 from .resistor import resistor_extremes
 
 
@@ -59,8 +59,11 @@ def _kb_entry(ctx: AnalysisContext, component: Component, required: tuple[str, .
         load_sensitive = key in {"acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "vf_min", "vf_max"}
         if ctx.cfg.strict and (value is None or not source_covers_conditions(source, component.part,
             ctx.cfg.temp_min, ctx.cfg.temp_max, load_a, input_rail, load_sensitive, component.role == "regulator")):
-            raise parameter_unavailable(component, key, value, ctx.cfg.temp_min, ctx.cfg.temp_max,
-                                        load_a, input_rail, load_sensitive, component.role == "regulator", source=source)
+            reference = reference_source_reason(source, component.part, key, load_a, input_rail) if ctx.cfg.allow_reference and value is not None else ""
+            if not reference:
+                raise parameter_unavailable(component, key, value, ctx.cfg.temp_min, ctx.cfg.temp_max,
+                                            load_a, input_rail, load_sensitive, component.role == "regulator", source=source)
+            ctx.cfg.reference_notes.append(f"{component.ref} / {key}: {reference}")
         if value is not None:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise AnalysisUnavailable("invalid_parameters", f"器件 {component.ref} 的 {key} 必须是有限数值",
@@ -241,8 +244,11 @@ def series_zero_ohm(components: list[Component], tps, ctx: AnalysisContext,
     r = _find(components, "series_element")
     if ctx.cfg.strict and (r.parameters.get("dcr_ohm") is None or not source_covers_conditions(
             r.parameter_sources.get("dcr_ohm"), r.part, ctx.cfg.temp_min, ctx.cfg.temp_max, load_a, requires_load=True)):
-        raise parameter_unavailable(r, "dcr_ohm", r.parameters.get("dcr_ohm"), ctx.cfg.temp_min, ctx.cfg.temp_max,
-                        load_a, requires_load=True, source=r.parameter_sources.get("dcr_ohm"))
+        reference = reference_source_reason(r.parameter_sources.get("dcr_ohm"), r.part, "dcr_ohm", load_a) if ctx.cfg.allow_reference and r.parameters.get("dcr_ohm") is not None else ""
+        if not reference:
+            raise parameter_unavailable(r, "dcr_ohm", r.parameters.get("dcr_ohm"), ctx.cfg.temp_min, ctx.cfg.temp_max,
+                            load_a, requires_load=True, source=r.parameter_sources.get("dcr_ohm"))
+        ctx.cfg.reference_notes.append(f"{r.ref} / dcr_ohm: {reference}")
     r_actual = r.parameters.get("dcr_ohm", r.value if r.value else 0.05)
     if not isinstance(r_actual, (int, float)) or not math.isfinite(r_actual) or r_actual < 0:
         raise AnalysisUnavailable("invalid_parameters", f"串联器件 {r.ref} 的实际电阻无效",

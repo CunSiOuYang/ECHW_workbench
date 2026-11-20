@@ -55,6 +55,8 @@ class WCCADefaults:
     r_aging: float = 0.001        # 电阻老化漂移 ±0.1%
     load_current_a: float = 0.02  # 默认负载电流(电荷泵/走线压降估算用)
     strict: bool = False
+    allow_reference: bool = False
+    reference_notes: list[str] = field(default_factory=list, repr=False)
     parameter_reference: str = ""
     explicit_parameters: set[str] = field(default_factory=set)
     condition_sources: dict | None = None

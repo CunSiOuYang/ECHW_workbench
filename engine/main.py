@@ -29,7 +29,8 @@ from src.wcca_engine import run as wcca_run
 
 
 def _apply_overrides(cfg, args) -> None:
-    cfg.strict = getattr(args, "strict", False)
+    cfg.allow_reference = getattr(args, "qualified", False)
+    cfg.strict = getattr(args, "strict", False) or cfg.allow_reference
     cfg.parameter_reference = getattr(args, "parameter_reference", "") or ""
     condition_sources = getattr(args, "condition_sources", None)
     if condition_sources is not None:
@@ -69,7 +70,7 @@ def cmd_analyze(args) -> None:
     out = args.out or str(Path(args.json).parent / "wcca.md")
     model = json.loads(Path(args.json).read_text(encoding="utf-8"))
     _write_results_json(out, results, model, {
-        "mode": "strict" if settings.wcca.strict else "exploratory",
+        "mode": "automatic" if settings.wcca.allow_reference else "strict" if settings.wcca.strict else "exploratory",
         "temp_min": settings.wcca.temp_min, "temp_max": settings.wcca.temp_max,
         "r_tol": settings.wcca.r_tol, "tcr_ppm": settings.wcca.r_tcr_ppm,
         "aging": settings.wcca.r_aging, "load_current_a": settings.wcca.load_current_a,
@@ -78,7 +79,7 @@ def cmd_analyze(args) -> None:
         "condition_sources": settings.wcca.condition_sources,
     })
     if getattr(args, "results_only", False):
-        print(json.dumps({"result": "complete", "mode": "strict" if settings.wcca.strict else "exploratory",
+        print(json.dumps({"result": "complete", "mode": "automatic" if settings.wcca.allow_reference else "strict" if settings.wcca.strict else "exploratory",
                           "issues": len(results.issues)}, ensure_ascii=False))
         return
     report = render(extraction, results, settings.wcca)
@@ -137,6 +138,7 @@ def main() -> None:
         p.add_argument("--aging", type=float, help="电阻老化,如 0.001")
         p.add_argument("--load", type=float, help="负载电流(A)")
         p.add_argument("--strict", action="store_true", help="拒绝缺少来源的器件估值")
+        p.add_argument("--qualified", action="store_true", help="有据结果优先，已引用资料的参考估算单独标注")
         p.add_argument("--parameter-reference", default="", help="工况与批量参数的项目依据")
         p.add_argument("--condition-sources", help="JSON encoded scoped condition sources")
         p.add_argument("--results-only", action="store_true", help="只保存本轮计算数据，不生成正式报告")

@@ -282,10 +282,11 @@ ipcMain.handle("pick-file", async (_e, filters) => {
   const r = await dialog.showOpenDialog({ properties: ["openFile"], filters });
   return r.canceled ? null : r.filePaths[0];
 });
-ipcMain.handle("pick-images", async () => {
+ipcMain.handle("pick-images", async (_e, includePdf) => {
   const r = await dialog.showOpenDialog({
     properties: ["openFile", "multiSelections"],
-    filters: [{ name: "原理图", extensions: ["png", "jpg", "jpeg", "bmp"] }],
+    filters: [{ name: includePdf === true ? "原理图图片或 PDF" : "原理图图片",
+      extensions: ["png", "jpg", "jpeg", "bmp", ...(includePdf === true ? ["pdf"] : [])] }],
   });
   return r.canceled ? [] : r.filePaths;
 });
@@ -307,9 +308,17 @@ ipcMain.handle("retry-recognition", () => {
 ipcMain.handle("workspace-load", (_event, jsonPath) => workspaceStore.load(jsonPath));
 ipcMain.handle("workspace-save", (_event, jsonPath, revision, edits, choices) => workspaceStore.save(jsonPath, revision, edits, choices));
 ipcMain.handle("workspace-import-bom", (_event, jsonPath, bom) => workspaceStore.importBom(jsonPath, bom));
-ipcMain.handle("workspace-research", (_event, jsonPath, revision, conditions, force) => {
+ipcMain.handle("workspace-research", (_event, jsonPath, revision, conditions, force, selection) => {
   connection.assertConnected();
-  return parameterResearch.submit(jsonPath, revision, conditions, Boolean(force));
+  const status = readStatus();
+  const previous = workspaceStore.load(jsonPath).enrichment?.job?.id;
+  const rearm = force && status.task_state === "error" && status.progress?.request_id === previous;
+  if (rearm && !listenerHost) throw new Error("当前不是应用托管识别模式,不能重试联网查询");
+  try {
+    return parameterResearch.submit(jsonPath, revision, conditions, Boolean(force), selection === undefined ? {} : selection);
+  } finally {
+    if (rearm && !fs.existsSync(path.join(INBOX, previous + ".request.json"))) listenerHost.start();
+  }
 });
 ipcMain.handle("workspace-research-approve", (_event, jsonPath, revision, selections) => parameterResearch.approve(jsonPath, revision, selections));
 ipcMain.handle("workspace-documents", (_event, file) => { workspaceStore.directory(file); return parameterResearch.documents.list(file); });
@@ -324,10 +333,12 @@ ipcMain.handle("workspace-research-source", async (_event, jsonPath, groupId, ca
   await shell.openExternal(url.href);
 });
 ipcMain.handle("workspace-report", (_event, jsonPath, runId) => workspaceStore.report(jsonPath, runId));
-ipcMain.handle("workspace-export-report", async (event, jsonPath, runId) => {
-  const report = workspaceStore.report(jsonPath, runId);
+ipcMain.handle("workspace-deliver", (_event, jsonPath, snapshotId) => workspaceStore.deliver(jsonPath, snapshotId));
+ipcMain.handle("workspace-export-report", async (event, jsonPath, runId, assessment) => {
+  const report = assessment ? workspaceStore.deliver(jsonPath, runId) : workspaceStore.report(jsonPath, runId);
   const selected = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
-    title: `导出第 ${report.number} 轮 WCCA 报告`, defaultPath: `WCCA-round-${report.number}.md`,
+    title: assessment ? "导出本次电源评估报告" : `导出第 ${report.number} 轮 WCCA 报告`,
+    defaultPath: assessment ? "WCCA-assessment.md" : `WCCA-round-${report.number}.md`,
     filters: [{ name: "Markdown 报告", extensions: ["md"] }],
   });
   if (selected.canceled || !selected.filePath) return null;
@@ -341,9 +352,13 @@ ipcMain.handle("workspace-analyze", async (event, jsonPath, revision, settings) 
     if (JSON.stringify(extraction.sources) !== JSON.stringify(manifest.sources)) throw new Error("联合任务原图清单发生变化");
   }
   return workspaceStore.analyze(jsonPath, revision, settings, async ({ inputPath, outputPath, run }) => {
-    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(run.settings),
-      "--condition-sources", JSON.stringify(run.settings.conditionSources)];
+    const trialTemperature = run.trial?.temperature;
+    const effective = trialTemperature ? { ...run.settings, ...trialTemperature.values,
+      conditionSources: { ...run.settings.conditionSources, temperature: trialTemperature } } : run.settings;
+    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(effective),
+      "--condition-sources", JSON.stringify(effective.conditionSources)];
     if (run.settings.mode === "strict") args.push("--strict");
+    if (run.settings.mode === "automatic") args.push("--qualified");
     const result = await runPython(args, event.sender, "log");
     if (result.code !== 0) throw new Error(result.stderr || "本轮计算失败，上一轮结果保留");
     return JSON.parse(fs.readFileSync(outputPath.replace(/\.md$/, ".json"), "utf8"));

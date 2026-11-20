@@ -2,7 +2,7 @@
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  imagePath: null, jsonPath: null, systemState: "unknown", uiReady: false,
+  imagePath: null, jsonPath: null, systemState: "unknown", uiReady: false, latestStatus: null,
   statusSequence: 0,
   sourceSequence: 0,
   imagePaths: [], activeTask: null, savedJson: "",
@@ -57,12 +57,14 @@ function updateSourcePreview(imagePath, label, imageActions) {
   $("btn-extract").disabled = !imageActions || joint;
   $("btn-run-full").disabled = !imageActions || joint;
   $("btn-copilot").disabled = !imageActions && !pdfCount;
-  $("btn-copilot").textContent = "开始 WCCA 分析";
-  if (window.WorkflowUI?.enabled) $("btn-copilot").textContent = "开始 WCCA 分析";
+  $("btn-copilot").textContent = window.WorkflowUI?.enabled ? "开始分析" : "开始 WCCA 分析";
 }
 
 $("btn-pick-image").onclick = () => withBusy($("btn-pick-image"), async () => {
-  const paths = await window.wcca.pickImages();
+  await selectImages(await window.wcca.pickImages());
+});
+
+async function selectImages(paths) {
   if (!paths.length) return;
   if (window.WorkflowUI?.enabled && !await window.WorkflowUI.prepareNavigation()) return;
   if (!window.WorkflowUI?.enabled && state.jsonPath && $("json-text").value !== state.savedJson &&
@@ -76,6 +78,7 @@ $("btn-pick-image").onclick = () => withBusy($("btn-pick-image"), async () => {
   state.previewTask = null;
   state.previewSourceId = null;
   state.pdfSelection = null;
+  state.sourcePurposes = {};
   state.additionalSources = [];
   const previousDoc = pdfState.doc;
   Object.assign(pdfState, { docFp: null, path: null, doc: null, pages: [] });
@@ -85,7 +88,26 @@ $("btn-pick-image").onclick = () => withBusy($("btn-pick-image"), async () => {
   updateSourcePreview(paths[0], paths.length > 1 ? `已选择 ${paths.length} 张图 · ${paths[0]}` : paths[0], true);
   renderSourceList();
   if (previousDoc) await previousDoc.destroy();
-});
+}
+
+$("btn-import-schematic").onclick = async () => {
+  const launchers = ["btn-import-schematic", "btn-new-schematic", "btn-replace-schematic"].map($);
+  if (launchers.some(button => button.disabled)) return;
+  launchers.forEach(button => { button.disabled = true; });
+  window.WorkflowUI?.clearError();
+  try {
+    const files = await window.wcca.pickImages(true);
+    if (!files.length) return;
+    const pdf = files.find(file => /\.pdf$/i.test(file));
+    if (pdf && files.length !== 1) throw new Error("请选一份 PDF，或同时选多张图片。需要搭配的 BOM 可在“导入选项”中添加。");
+    if (pdf) await selectPdf(pdf);
+    else await selectImages(files);
+  } catch (error) {
+    window.WorkflowUI?.showError(error);
+  } finally {
+    launchers.forEach(button => { button.disabled = false; });
+  }
+};
 
 function renderSourceList() {
   $("source-list").replaceChildren();
@@ -95,7 +117,7 @@ function renderSourceList() {
     ...(window.WorkflowUI?.enabled && state.awaitingSubmit ? state.additionalSources : [])];
   const pdf = sources.some(source => source.pdf);
   $("source-hint").textContent = pdf
-    ? state.awaitingSubmit ? `已确认 ${sources.length} 页，尚未提交；请点击“开始 WCCA 分析”。`
+    ? state.awaitingSubmit ? `已确认 ${sources.length} 页，尚未提交。`
     : sources.length > 1
       ? `本次选择 ${sources.length} 页，作为同一套电路联合分析；点击缩略图与叠加视图同步切换。`
       : "本次为 PDF 单页分析。"
@@ -137,11 +159,15 @@ function renderSourceList() {
       purpose.add(new Option("BOM 物料表", "bom"));
       purpose.add(new Option("不使用", "ignore"));
       purpose.value = state.sourcePurposes[key] || source.purpose || "circuit";
-      purpose.onchange = () => { state.sourcePurposes[key] = purpose.value; };
+      purpose.onchange = () => {
+        state.sourcePurposes[key] = purpose.value;
+        window.WorkflowUI.renderImportStep();
+      };
       row.append(button, purpose);
       $("source-list").appendChild(row);
     } else $("source-list").appendChild(button);
   }
+  window.WorkflowUI?.renderImportStep();
 }
 
 // ---------- 交给 Copilot(人工回环,免 API) ----------
@@ -204,6 +230,7 @@ function switchView(connected) {
 function handleStatus(status) {
   if (status.sequence && status.sequence < state.statusSequence) return;
   if (status.sequence) state.statusSequence = status.sequence;
+  state.latestStatus = status;
   state.systemState = status.system_state;
   const badge = $("system-status");
   const connected = status.connection_state === "connected";
@@ -236,7 +263,8 @@ function handleStatus(status) {
       badge.className = "status-badge status-busy";
       break;
     case "extracting":
-      badge.textContent = "🔵 已连接 · 处理中";
+      badge.textContent = status.task_state === "queued" || status.progress?.stage === "awaiting_acceptance"
+        ? "🔵 已连接 · 等待接手" : "🔵 已连接 · 处理中";
       badge.className = "status-badge status-busy";
       break;
     case "error":
@@ -253,6 +281,7 @@ function handleStatus(status) {
     state.lastStatusMsg = status.message;
     log(`[系统] ${status.message}`);
   }
+  window.WorkflowUI?.renderImportStep();
 }
 
 window.wcca.onStatusUpdate(handleStatus);
@@ -607,7 +636,9 @@ function updateOverlayPanels() {
   $("overlay-inspector").classList.toggle("hidden", !visible);
   $("btn-overlay-details").disabled = !hasDetails;
   $("btn-overlay-details").setAttribute("aria-expanded", String(visible));
-  $("btn-overlay-details").textContent = visible ? "隐藏连接/TP" : "显示连接/TP";
+  $("btn-overlay-details").textContent = window.WorkflowUI?.enabled
+    ? visible ? "隐藏图纸详情" : "显示图纸详情"
+    : visible ? "隐藏连接/TP" : "显示连接/TP";
 }
 
 $("btn-save-json").onclick = async () => {
@@ -734,14 +765,14 @@ function mdToHtml(md) {
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/`(.+?)`/g, "<code>$1</code>");
   const lines = md.split("\n");
-  let html = "", inTable = false, inList = false;
+  let html = "", inTable = false, inList = false, detailsDepth = 0;
   const closeBlocks = () => {
     if (inTable) { html += "</table>"; inTable = false; }
     if (inList) { html += "</ul>"; inList = false; }
   };
   for (const line of lines) {
     if (/^\|.*\|$/.test(line.trim())) {
-      if (/^\|[\s:-]+\|$/.test(line.trim().replace(/\|[^|]*\|/g, "|"))) continue;
+      if (/^\|(?:\s*:?-+:?\s*\|)+$/.test(line.trim())) continue;
       const cells = line.trim().slice(1, -1).split("|").map((c) => inline(c.trim()));
       if (!inTable) { closeBlocks(); html += "<table>"; inTable = true;
         html += "<tr>" + cells.map((c) => `<th>${c}</th>`).join("") + "</tr>";
@@ -756,7 +787,11 @@ function mdToHtml(md) {
       continue;
     }
     closeBlocks();
-    if (line.startsWith("### ")) html += `<h3>${inline(line.slice(4))}</h3>`;
+    const detailsSummary = /^<summary>(.*)<\/summary>$/.exec(line.trim());
+    if (line.trim() === "<details>") { html += "<details>"; detailsDepth++; }
+    else if (detailsDepth && line.trim() === "</details>") { html += "</details>"; detailsDepth--; }
+    else if (detailsDepth && detailsSummary) html += `<summary>${inline(detailsSummary[1])}</summary>`;
+    else if (line.startsWith("### ")) html += `<h3>${inline(line.slice(4))}</h3>`;
     else if (line.startsWith("## ")) html += `<h2>${inline(line.slice(3))}</h2>`;
     else if (line.startsWith("# ")) html += `<h1>${inline(line.slice(2))}</h1>`;
     else if (line.startsWith("> ")) html += `<blockquote>${inline(line.slice(2))}</blockquote>`;
@@ -764,18 +799,24 @@ function mdToHtml(md) {
     else if (line.trim()) html += `<p>${inline(line)}</p>`;
   }
   closeBlocks();
+  while (detailsDepth-- > 0) html += "</details>";
   return html;
 }
 
 // ---------- 工具 ----------
 async function withBusy(btn, fn) {
   btn.disabled = true;
+  btn.setAttribute("aria-busy", "true");
+  if (btn.id === "btn-copilot") window.WorkflowUI?.clearError();
   try {
     await fn();
   } catch (error) {
-    log(`✗ ${error.message}`);
+    if (window.WorkflowUI?.enabled && ["btn-copilot", "btn-pick-image", "btn-pick-pdf", "pdf-confirm"].includes(btn.id)) {
+      window.WorkflowUI.showError(error);
+    } else log(`✗ ${error.message}`);
   } finally {
     btn.disabled = false;
+    btn.removeAttribute("aria-busy");
     if (["btn-copilot", "btn-extract", "btn-run-full"].includes(btn.id)) {
       btn.disabled = btn.id === "btn-copilot" ? !state.imageActions && !state.pdfSelection
         : !state.imageActions || state.imagePaths.length > 1;
@@ -784,6 +825,7 @@ async function withBusy(btn, fn) {
       renderJointControls();
     }
     if (btn.id === "pdf-confirm") updatePdfSelection();
+    window.WorkflowUI?.renderImportStep();
   }
 }
 
@@ -830,25 +872,12 @@ async function initOverlay() {
   resizeObserver.observe(document.querySelector(".overlay-canvas-wrapper"));
   overlay.canvas.addEventListener("mousemove", onOverlayHover);
   overlay.canvas.addEventListener("click", async event => {
-    const bounds = overlay.canvas.getBoundingClientRect();
-    const pointX = (event.clientX - bounds.left) / overlay.scale;
-    const pointY = (event.clientY - bounds.top) / overlay.scale;
-    onOverlayHover(event);
-    const component = overlay.hoverComp;
-    if (window.WorkflowUI?.enabled && component && await window.WorkflowUI.focusDifference(component)) return;
-    if (window.WorkflowUI?.enabled && component && !["testpoint", "connection"].includes(component.role)) {
-      void window.WorkflowUI.openComponent(component, event);
-      return;
-    }
-    const frames = overlay.issueFrames.filter(frame => {
-      if (overlay.layers && !overlay.layers.unavailable) return false;
-      const [left, top, width, height] = frame.bbox;
-      return pointX >= left && pointX <= left + width && pointY >= top && pointY <= top + height;
-    }).sort((first, second) => first.bbox[2] * first.bbox[3] - second.bbox[2] * second.bbox[3]);
-    const issueBlockId = overlay.blockIssues[component?.blockId] ? component.blockId : frames[0]?.blockId;
+    const target = overlayTargetAt(event);
+    if (window.WorkflowUI?.enabled && target) return window.WorkflowUI.openOverlayTarget(target, event);
+    const component = target?.component;
+    const issueBlockId = overlay.blockIssues[component?.blockId] ? component.blockId : target?.frame?.blockId;
     if (issueBlockId) {
       selectIssueBlock(issueBlockId, false, { openDiagnostic: false });
-      if (window.WorkflowUI?.enabled) await window.WorkflowUI.openModule(issueBlockId, event);
     }
     else if (component?.connectionTarget) jumpToLocation(component.connectionTarget);
     else {
@@ -859,6 +888,7 @@ async function initOverlay() {
   });
   overlay.canvas.addEventListener("mouseleave", () => {
     overlay.hoverComp = null;
+    overlay.canvas.style.cursor = "";
     $("overlay-status").textContent = overlay.data ?
       `${overlay.components.length} 个器件` : "未加载";
     drawOverlay();
@@ -866,20 +896,27 @@ async function initOverlay() {
   // 风险框告警闪烁:500ms 切换相位,仅当图上存在风险项时重绘
   setInterval(() => {
     if (!overlay.img) return;
-    const expired = overlay.flashBlockId && Date.now() >= overlay.flashUntil;
+    const now = Date.now();
+    const expired = overlay.flashBlockId && now >= overlay.flashUntil;
     if (expired) {
       overlay.flashBlockId = "";
       overlay.flashUntil = 0;
       updateIssueSelection();
     }
+    const focus = overlay.selectedLocation?.assessmentFocus;
+    const focusExpired = focus?.flashUntil && now >= focus.flashUntil;
+    if (focusExpired) focus.flashUntil = 0;
     const activeView = window.WorkflowUI?.enabled ? $("tab-flow") : $("tab-overlay");
     if (!activeView.classList.contains("active")) return;
-    const hasRisk = overlay.components.some(
-      c => overlay.results?.[c.resultKey || c.ref]?.warnings?.length ||
-        overlay.flashBlockId && c.blockId === overlay.flashBlockId);
-    if (!hasRisk && !expired) return;
-    overlay.blinkOn = hasRisk && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? !overlay.blinkOn : true;
+    const showIssues = !overlay.layers || overlay.layers.unavailable;
+    const focusVisible = focus?.flashUntil && overlay.selectedLocation.source_id === overlay.sourceId;
+    const animate = !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+      (focusVisible || showIssues && (overlay.components.some(component => overlay.flashBlockId && component.blockId === overlay.flashBlockId ||
+          overlayMarkerStatus(component, overlay).risk) ||
+        overlay.issueFrames.some(frame => frame.blockId === overlay.flashBlockId ||
+          overlay.blockIssues[frame.blockId]?.severity === "risk")));
+    if (!animate && overlay.blinkOn && !expired && !focusExpired) return;
+    overlay.blinkOn = animate ? !overlay.blinkOn : true;
     drawOverlay(overlay.hoverComp);
   }, 500);
   // 加载器件知识库(Phase 2);KB 就绪后若已有图纸则重算重绘
@@ -912,7 +949,7 @@ function collectOverlayComponents(data, sourceId) {
   const owners = new Map();
   for (const block of data.blocks) {
     for (const comp of block.components || []) {
-      const owner = { ref: comp.ref, board_id: comp.board_id || block.board_id || data.source_image || "",
+      const owner = { ref: comp.ref, board_id: comp.board_id || block.board_id || data.source_image || "board",
         part: comp.part || "", role: comp.role || "", blockId: block.id, blockName: block.name,
         kbEntry: kbLookup(comp.part), resultKey: "" };
       owners.set(physicalKey(owner), owner);
@@ -923,7 +960,7 @@ function collectOverlayComponents(data, sourceId) {
       }
     }
     for (const tp of block.test_points || []) {
-      const owner = { ref: tp.id, board_id: block.board_id || data.source_image || "", part: "TP",
+      const owner = { ref: tp.id, board_id: block.board_id || data.source_image || "board", part: "TP", net: tp.net,
         role: "testpoint", blockId: block.id, blockName: block.name, kbEntry: null,
         resultKey: data.sources?.length ? `${block.id}:${tp.id}` : tp.id };
       owners.set(physicalKey(owner), owner);
@@ -953,11 +990,11 @@ function collectOverlayComponents(data, sourceId) {
   for (const component of data.inventory || []) {
     for (const location of itemLocations(component, { source_id: component.source_id }, data, sourceId)) {
       if (!component.ref || !location.bbox) continue;
-      const marker = { ref: component.ref, board_id: component.board_id || data.source_image || "",
+      const marker = { ref: component.ref, board_id: component.board_id || data.source_image || "board",
         source_id: location.source_id || "" };
       const owner = owners.get(physicalKey(marker));
       components.push({ ...marker, part: owner?.part || component.part || "", bbox: location.bbox,
-        role: owner?.role || component.role || "inventory", blockId: owner?.blockId || "",
+        role: owner?.role || component.role || "inventory", blockId: owner?.blockId || "", net: owner?.net || component.net,
         blockName: owner?.blockName || "器件清单", kbEntry: owner?.kbEntry || kbLookup(component.part),
         resultKey: owner?.resultKey || "" });
     }
@@ -977,21 +1014,22 @@ function extractComponents() {
 }
 
 function itemLocations(item, block, data = overlay.data, sourceId = overlay.sourceId) {
-  const primary = { source_id: item.source_id || block.source_id, bbox: item.bbox };
+  const primary = { source_id: item.source_id || block.source_id || "", bbox: item.bbox };
   const locations = [primary, ...(item.locations || [])];
-  return data?.sources?.length
+  return data?.sources?.length && sourceId !== null
     ? locations.filter(loc => loc.source_id === sourceId) : locations;
+}
+
+function validOverlayBox(bbox) {
+  return Array.isArray(bbox) && bbox.length === 4 && bbox.every(Number.isFinite) && bbox[2] > 0 && bbox[3] > 0;
 }
 
 function blockIssueLocations(block, data = overlay.data) {
   const groups = new Map();
   for (const item of [block, ...(block.components || []), ...(block.test_points || [])]) {
-    for (const location of [
-      { source_id: item.source_id || block.source_id || "", bbox: item.bbox },
-      ...(item.locations || []),
-    ]) {
+    for (const location of itemLocations(item, block, data, null)) {
       const bbox = location.bbox;
-      if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite) || bbox[2] <= 0 || bbox[3] <= 0) continue;
+      if (!validOverlayBox(bbox)) continue;
       if (!groups.has(location.source_id)) groups.set(location.source_id, []);
       groups.get(location.source_id).push(bbox);
     }
@@ -1004,6 +1042,31 @@ function blockIssueLocations(block, data = overlay.data) {
     const bottom = Math.min(source?.height || Infinity, Math.max(...boxes.map(box => box[1] + box[3])) + 8);
     return { blockId: block.id, source_id: sourceId, bbox: [left, top, right - left, bottom - top] };
   });
+}
+
+function assessmentItemLocation(item, block, data = overlay.data) {
+  const sources = new Set((data.sources || []).map(source => source.id));
+  const usable = loc => validOverlayBox(loc.bbox) && (!sources.size || sources.has(loc.source_id));
+  const preferred = locations => locations.find(loc => loc.source_id === item.source_id) ||
+    locations.find(loc => loc.source_id === overlay.sourceId) || locations[0];
+  const subject = item.tp_id ? block.test_points?.find(point => point.id === item.tp_id)
+    : item.component_ref && block.components?.find(comp =>
+      ComponentWorkspace.canonicalRef(comp.ref) === ComponentWorkspace.canonicalRef(item.component_ref));
+  if (subject) {
+    const ref = subject.ref || subject.id;
+    const locations = itemLocations(subject, block, data, null).filter(usable);
+    if (!locations.length) {
+      const board = subject.board_id || block.board_id || data.source_image || "board";
+      for (const marker of data.inventory || []) {
+        if ((marker.board_id || data.source_image || "board") !== board ||
+            ComponentWorkspace.canonicalRef(marker.ref) !== ComponentWorkspace.canonicalRef(ref)) continue;
+        locations.push(...itemLocations(marker, {}, data, null).filter(usable));
+      }
+    }
+    const location = preferred(locations);
+    if (location) return { ...location, ref };
+  }
+  return preferred(blockIssueLocations(block, data).filter(usable));
 }
 
 function updateIssueFrames() {
@@ -1047,6 +1110,15 @@ function clearLocationSelection() {
 function focusOverlayLocation(location) {
   if (!location?.bbox) return;
   const wrapper = document.querySelector(".overlay-canvas-wrapper");
+  if (location.assessmentFocus && location.assessmentFocus === overlay.selectedLocation?.assessmentFocus) {
+    const [left, top, width, height] = location.bbox;
+    wrapper.scrollLeft = Math.max(0, (left + width / 2) * overlay.scale - wrapper.clientWidth / 2);
+    wrapper.scrollTop = Math.max(0, (top + height / 2) * overlay.scale - wrapper.clientHeight / 2);
+    wrapper.scrollIntoView({ block: "nearest" });
+    location.assessmentFocus.flashUntil = Date.now() + 3000;
+    overlay.blinkOn = true;
+    return;
+  }
   overlay.hoverComp = overlay.components.find(component =>
     (!location.blockId || component.blockId === location.blockId) &&
     JSON.stringify(component.bbox) === JSON.stringify(location.bbox)) || null;
@@ -1201,7 +1273,9 @@ function renderJointControls() {
     $("overlay-sheets").appendChild(button);
   }
   const title = document.createElement("p");
-  title.textContent = "跨图连接：确认依据后选择“确认”或“拒绝”，保存 JSON 后运行 WCCA。断开输入须在 external_inputs 声明真实外部电源及容差。";
+  title.textContent = window.WorkflowUI?.enabled
+    ? "跨页供电：选择“确认”或“拒绝”，选择会自动保存。"
+    : "跨图连接：确认依据后选择“确认”或“拒绝”，保存 JSON 后运行 WCCA。断开输入须在 external_inputs 声明真实外部电源及容差。";
   if (overlay.data.connections?.length) $("joint-connections").appendChild(title);
   let pending = false;
   for (const link of overlay.data.connections || []) {
@@ -1339,7 +1413,7 @@ function renderJointControls() {
         if (window.WorkflowUI?.enabled && issue) button.dataset.issueScope = ComponentWorkspace.issueScope(issue);
         const sourceName = sources.find(s => s.id === loc.source_id)?.name || loc.source_id || (sources.length ? "未定位页面" : "当前图纸");
         button.textContent = `${block.id} / ${tp.id} · ${sourceName} · ${result
-          ? `${result.eva_min.toFixed(3)}~${result.eva_max.toFixed(3)} V`
+          ? `${result.quality === "reference" ? "参考估算 " : ""}${result.eva_min.toFixed(3)}~${result.eva_max.toFixed(3)} V`
           : issue ? `无法计算：${window.WorkflowUI?.enabled ? window.WorkflowUI.issueText(issue) : issue.reason}` : "未分析"}`;
         button.classList.add(resolved && !result?.warnings?.length ? "tp-good" : "tp-bad");
         button.onclick = () => {
@@ -1417,27 +1491,54 @@ $("json-text").addEventListener("input", () => {
   }
 });
 
-function overlayMarkerFlags(component, view = overlay) {
+function overlayMarkerStatus(component, view) {
   const result = view.results?.[component.resultKey || component.ref];
-  const difference = window.WorkflowUI?.enabled ? window.WorkflowUI.comparison() : null;
+  const blockIssue = view.blockIssues[component.blockId];
+  const issue = component.role !== "connection" && blockIssue?.component_ref &&
+    ComponentWorkspace.canonicalRef(blockIssue.component_ref) === ComponentWorkspace.canonicalRef(component.ref) ? blockIssue : null;
+  const risk = issue?.severity === "risk" || Boolean(result?.warnings?.length &&
+    ComponentWorkspace.resultLabel(result, view.resultMode) !== "方案试算");
+  return { result, issue, risk };
+}
+
+function overlayMarkerFlags(component, view = overlay, { result, issue } = overlayMarkerStatus(component, view)) {
+  const difference = view.layers?.parameters && window.WorkflowUI?.enabled ? window.WorkflowUI.comparison() : null;
   const id = JSON.stringify([component.board_id, window.ComponentWorkspace?.canonicalRef(component.ref) || component.ref]);
   return { knowledge: component.role !== "testpoint" && component.role !== "connection",
-    unavailable: Boolean(view.blockIssues[component.blockId] || result?.warnings?.length ||
-      component.role === "connection" && component.connectionStatus !== "confirmed"),
-    parameters: Boolean(difference?.parameters.has(id)), results: difference
-      ? difference.results.has(JSON.stringify([component.blockId, component.ref])) || difference.states.has(component.blockId)
+    unavailable: Boolean(result?.warnings?.length || component.role === "connection" && component.connectionStatus === "pending" || issue),
+    parameters: Boolean(difference?.parameters.has(id)), results: view.layers?.parameters
+      ? Boolean(difference?.results.has(JSON.stringify([component.blockId, component.ref])) ||
+        difference?.states.has(component.blockId) && ["regulator", "testpoint"].includes(component.role))
       : Boolean(result) };
 }
 
-function overlayMarkerVisible(component, view = overlay) {
+function overlayMarkerVisible(component, view = overlay, flags = overlayMarkerFlags(component, view)) {
   if (!view.layers) return true;
-  const flags = overlayMarkerFlags(component, view);
   return Object.keys(view.layers).some(layer => view.layers[layer] && flags[layer]);
 }
 
 function overlayIssueColor(issue) {
+  if (issue?.severity === "risk") return "#dc2626";
   if (!window.WorkflowUI?.enabled) return "#dc2626";
   return ComponentWorkspace.issueScope(issue) === "upstream" ? "#64748b" : "#b45309";
+}
+
+function overlayTargetAt(event, view = overlay) {
+  const bounds = view.canvas.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return null;
+  const x = (event.clientX - bounds.left) * view.canvas.width / bounds.width;
+  const y = (event.clientY - bounds.top) * view.canvas.height / bounds.height;
+  const contains = ([left, top, width, height]) => x >= left && x <= left + width && y >= top && y <= top + height;
+  const smallest = boxes => boxes.filter(box => contains(box.bbox))
+    .sort((a, b) => a.bbox[2] * a.bbox[3] - b.bbox[2] * b.bbox[3])[0];
+  const device = smallest(view.components.filter(component => component.role !== "connection"));
+  if (device) return { component: device };
+  const annotation = view.layers && (view.annotationHits || []).findLast(item => contains(item.bbox));
+  if (annotation) return annotation;
+  const endpoint = smallest(view.components.filter(component => component.role === "connection"));
+  if (endpoint) return { component: endpoint };
+  const frame = (!view.layers || view.layers.unavailable) && smallest(view.issueFrames);
+  return frame ? { frame } : null;
 }
 
 function drawOverlay(hoverComp = null, view = overlay) {
@@ -1445,48 +1546,55 @@ function drawOverlay(hoverComp = null, view = overlay) {
   const ctx = view.ctx;
   ctx.clearRect(0, 0, view.canvas.width, view.canvas.height);
   ctx.drawImage(view.img, 0, 0);
-  if (view.layers && !Object.values(view.layers).some(Boolean)) return;
+  view.annotationHits = [];
+  const showIssues = !view.layers || view.layers.unavailable;
+  const locatedRiskBlocks = new Set();
 
   for (const comp of view.components) {
-    if (!overlayMarkerVisible(comp, view)) continue;
-    const flags = overlayMarkerFlags(comp, view);
+    const status = overlayMarkerStatus(comp, view);
+    const flags = overlayMarkerFlags(comp, view, status);
+    const persistent = overlayMarkerVisible(comp, view, flags);
+    if (!persistent && hoverComp !== comp) continue;
     const [x, y, w, h] = comp.bbox;
     const isHover = hoverComp === comp;
-    const isIssueBlock = view.flashBlockId && comp.blockId === view.flashBlockId;
-    const hasBlockIssue = (!view.layers || view.layers.unavailable) && Boolean(view.blockIssues[comp.blockId]);
+    const isIssueBlock = showIssues && view.flashBlockId && comp.blockId === view.flashBlockId;
+    const issue = showIssues && (view.layers ? status.issue : view.blockIssues[comp.blockId]);
+    const hasRisk = showIssues && status.risk;
+    if (showIssues && status.issue?.severity === "risk") locatedRiskBlocks.add(comp.blockId);
 
     // 知识库状态:绿=已收录/TP,黄=有型号未收录,灰=无型号;红色专属风险项
     let color = comp.part === "TP" ? "#10b981"
       : !comp.part ? "#94a3b8"
       : comp.kbEntry ? "#10b981" : "#f59e0b";
-    if (view.layers && !view.layers.knowledge) color = "#64748b";
-    if (view.layers && !view.layers.knowledge && view.layers.parameters && flags.parameters) color = "#2563eb";
-    if (view.layers && !view.layers.knowledge && view.layers.results && flags.results) color = "#0f766e";
+    if (view.layers) color = isHover ? "#2563eb" : "#475569";
+    if (view.layers?.parameters && flags.parameters) color = "#2563eb";
+    if (view.layers?.parameters && flags.results) color = "#0f766e";
     if (comp.role === "connection") color = comp.connectionStatus === "confirmed"
       ? "#2563eb" : comp.connectionStatus === "rejected" ? "#94a3b8" : "#d97706";
-    const res = view.results?.[comp.resultKey || comp.ref];
-    const hasWarn = (!view.layers || view.layers.unavailable) && res?.warnings?.length > 0;
-    if (hasWarn) color = "#dc2626"; // 分析有风险项:红框加粗
-    if (hasBlockIssue && !hasWarn) color = overlayIssueColor(view.blockIssues[comp.blockId]);
+    const res = status.result;
+    if (hasRisk) color = "#dc2626";
+    else if (issue) color = overlayIssueColor(issue);
 
-    // 风险项闪烁:熄灭相位跳过边框和标签(电压徽章常亮保证可读)
-    const blinkOff = (hasWarn || isIssueBlock) && !view.blinkOn;
+    // 风险只闪动边框；位号和电压始终可读。
+    const blinkOff = !hasRisk && !isHover && isIssueBlock && !view.blinkOn;
     if (!blinkOff) {
       ctx.strokeStyle = color;
-      ctx.lineWidth = isHover || hasWarn || isIssueBlock ? 3 : 2;
-      ctx.setLineDash(hasBlockIssue && window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(view.blockIssues[comp.blockId]) === "upstream" ? [6, 4] : []);
+      ctx.lineWidth = hasRisk ? Math.max(3, 2 / view.scale) : isIssueBlock ? 3 : 2;
+      ctx.setLineDash(issue && window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(issue) === "upstream" ? [6, 4] : []);
+      ctx.globalAlpha = hasRisk && !view.blinkOn ? 0.35 : 1;
       ctx.strokeRect(x, y, w, h);
+      ctx.globalAlpha = 1;
       ctx.setLineDash([]);
 
-      // 标签背景(TP 只显示位号;风险项加 ⚠️)
-      const number = window.WorkflowUI?.enabled ? window.WorkflowUI.changeNumber(comp) : 0;
-      const label = (view.layers && number ? `${number}. ` : "") + (comp.part === "TP" || hasBlockIssue ? comp.ref
-        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasWarn || isIssueBlock && !window.WorkflowUI?.enabled ? " ⚠️" : "");
+      const number = view.layers?.parameters ? window.WorkflowUI.changeNumber(comp) : 0;
+      const label = (number ? `${number}. ` : "") + (!persistent || comp.part === "TP" || issue ? comp.ref
+        : `${comp.ref}${comp.part ? ": " + comp.part : ""}`) + (hasRisk || isIssueBlock && !window.WorkflowUI?.enabled ? " ⚠️" : "");
       ctx.font = "12px sans-serif";
       const metrics = ctx.measureText(label);
       ctx.fillStyle = color;
       const labelTop = Math.max(0, y - 18);
       ctx.fillRect(x, labelTop, metrics.width + 8, 18);
+      if (persistent) view.annotationHits.push({ component: comp, bbox: [x, labelTop, metrics.width + 8, 18] });
 
       // 标签文字
       ctx.fillStyle = "#fff";
@@ -1494,61 +1602,98 @@ function drawOverlay(hoverComp = null, view = overlay) {
       if (view.layers?.parameters && flags.parameters) {
         ctx.fillStyle = "#2563eb"; ctx.fillRect(x, y, Math.min(8, w), Math.min(8, h));
       }
-      if (view.layers?.results && flags.results) {
+      if (view.layers?.parameters && flags.results) {
         ctx.fillStyle = "#0f766e"; ctx.fillRect(x + Math.max(0, w - 8), y, Math.min(8, w), Math.min(8, h));
-      }
-      if (view.layers?.knowledge && flags.knowledge) {
-        ctx.fillStyle = comp.kbEntry ? "#10b981" : comp.part ? "#f59e0b" : "#94a3b8";
-        ctx.beginPath(); ctx.arc(x + 4, y + Math.max(4, h - 4), 3, 0, Math.PI * 2); ctx.fill();
       }
     }
 
     // TP 电压范围徽章(WCCA 结果叠回图上)
-    if (res && (!view.layers || view.layers.results) && !(view === overlay && window.WorkflowUI?.enabled && window.WorkflowUI.comparison()?.pending)) {
-      const range = `${res.eva_min.toFixed(2)}~${res.eva_max.toFixed(2)}V`;
+    if (persistent && res && (!view.layers || view.layers.results)) {
+      const label = ComponentWorkspace.resultLabel(res, view.resultMode);
+      const estimate = label === "方案试算" ? "试算 " : label === "参考估算" ? "参考 " : "";
+      const range = `${estimate}${res.eva_min.toFixed(2)}~${res.eva_max.toFixed(2)}V`;
       ctx.font = "10px sans-serif";
       const rw = ctx.measureText(range).width + 8;
-      ctx.fillStyle = hasWarn ? "rgba(220,38,38,0.9)" : "rgba(15,23,42,0.85)";
+      ctx.fillStyle = hasRisk ? "rgba(220,38,38,0.9)" : "rgba(15,23,42,0.85)";
       ctx.fillRect(x, y + h + 3, rw, 14);
+      view.annotationHits.push({ component: comp, bbox: [x, y + h + 3, rw, 14] });
       ctx.fillStyle = "#fff";
       ctx.fillText(range, x + 4, y + h + 13);
     }
 
   }
-  for (const frame of view.layers && !view.layers.unavailable ? [] : view.issueFrames) {
+  for (const frame of showIssues ? view.issueFrames : []) {
     const [left, top, width, height] = frame.bbox;
     const selected = frame.blockId === view.selectedIssueBlockId;
-    const dimmed = frame.blockId === view.flashBlockId && !view.blinkOn;
+    const issue = view.blockIssues[frame.blockId];
+    const riskFallback = issue?.severity === "risk" && !locatedRiskBlocks.has(frame.blockId);
+    const dimmed = (frame.blockId === view.flashBlockId || riskFallback) && !view.blinkOn;
     ctx.save();
-    const color = overlayIssueColor(view.blockIssues[frame.blockId]);
+    const color = overlayIssueColor(issue);
     ctx.globalAlpha = dimmed ? 0.45 : 1;
     ctx.strokeStyle = color;
     ctx.lineWidth = selected ? 3 : 2;
-    ctx.setLineDash(window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(view.blockIssues[frame.blockId]) === "upstream" ? [6, 4] : []);
+    ctx.setLineDash(window.WorkflowUI?.enabled && ComponentWorkspace.issueScope(issue) === "upstream" ? [6, 4] : []);
     ctx.strokeRect(left, top, width, height);
     ctx.setLineDash([]);
     ctx.font = "12px sans-serif";
-    const labelWidth = ctx.measureText(frame.blockId).width + 8;
+    const label = view.layers ? `${issue?.severity === "risk" ? "风险" : "未评估"} · ${frame.blockId}` : frame.blockId;
+    const labelWidth = ctx.measureText(label).width + 8;
     const labelLeft = Math.max(0, Math.min(left, view.canvas.width - labelWidth));
     const labelTop = top + height + 19 <= view.canvas.height
       ? top + height + 3 : Math.max(0, top - 18);
     ctx.fillStyle = color;
     ctx.fillRect(labelLeft, labelTop, labelWidth, 16);
+    view.annotationHits.push({ frame, bbox: [labelLeft, labelTop, labelWidth, 16] });
     ctx.fillStyle = "#fff";
-    ctx.fillText(frame.blockId, labelLeft + 4, labelTop + 12);
+    ctx.fillText(label, labelLeft + 4, labelTop + 12);
     ctx.restore();
   }
   const selectedLocation = view.selectedLocation;
   if (selectedLocation?.bbox && (!view.data.sources?.length || selectedLocation.source_id === view.sourceId)) {
-    const [left, top, width, height] = selectedLocation.bbox;
-    ctx.save();
-    ctx.strokeStyle = "#2563eb";
-    ctx.lineWidth = 3;
-    ctx.strokeRect(Math.max(0, left - 4), Math.max(0, top - 4), width + 8, height + 8);
-    ctx.restore();
+    if (selectedLocation.assessmentFocus) drawAssessmentFocus(view, selectedLocation);
+    else {
+      const [left, top, width, height] = selectedLocation.bbox;
+      ctx.save();
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(Math.max(0, left - 4), Math.max(0, top - 4), width + 8, height + 8);
+      ctx.restore();
+    }
   }
   if (view === overlay && hoverComp && !window.WorkflowUI?.enabled) drawHoverDetails(hoverComp);
   if (view === overlay && window.WorkflowUI?.enabled) window.WorkflowUI.drawConnector();
+}
+
+function drawAssessmentFocus(view, location) {
+  const { ctx, canvas, scale } = view;
+  const [x, y, w, h] = location.bbox;
+  const { label, risk, flashUntil } = location.assessmentFocus;
+  // Use screen-sized strokes and text even when the source canvas is fitted to a small viewport.
+  const unit = 1 / scale;
+  const left = Math.max(4 * unit, x - 7 * unit);
+  const top = Math.max(4 * unit, y - 7 * unit);
+  const right = Math.min(canvas.width - 4 * unit, x + w + 7 * unit);
+  const bottom = Math.min(canvas.height - 4 * unit, y + h + 7 * unit);
+  const color = risk ? "#dc2626" : "#b45309";
+  ctx.save();
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 8 * unit;
+  ctx.strokeRect(left, top, right - left, bottom - top);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4 * unit;
+  ctx.globalAlpha = flashUntil && !view.blinkOn ? 0.38 : 1;
+  ctx.strokeRect(left, top, right - left, bottom - top);
+  ctx.globalAlpha = 1;
+  ctx.font = `bold ${13 * unit}px sans-serif`;
+  const labelWidth = Math.min(ctx.measureText(label).width + 12 * unit, canvas.width);
+  const labelLeft = Math.min(left, canvas.width - labelWidth);
+  const labelTop = top >= 24 * unit ? top - 24 * unit : Math.max(0, Math.min(bottom + 4 * unit, canvas.height - 20 * unit));
+  ctx.fillStyle = color;
+  ctx.fillRect(labelLeft, labelTop, labelWidth, 20 * unit);
+  ctx.fillStyle = "#fff";
+  if (labelWidth > 12 * unit) ctx.fillText(label, labelLeft + 6 * unit, labelTop + 14 * unit, labelWidth - 12 * unit);
+  ctx.restore();
 }
 
 // hover 详情:按 CAD 符号布局把引脚名投影到框两侧,并显示信息卡
@@ -1590,6 +1735,7 @@ function drawHoverDetails(comp) {
   const res = overlay.results?.[comp.resultKey || comp.ref];
   if (res) {
     lines.push(`标称 ${res.nominal.toFixed(3)}V | EVA ${res.eva_min.toFixed(3)}~${res.eva_max.toFixed(3)}V`);
+    if (res.quality === "reference") lines.push("参考估算：非全工况保证，不作为验证通过结论", ...(res.assumptions || []));
     lines.push(`RSS ${res.rss_min.toFixed(3)}~${res.rss_max.toFixed(3)}V`);
     for (const c of (res.contributors || []).slice(0, 5)) lines.push(`• ${c}`);
     for (const w of res.warnings || []) lines.push(`⚠️ ${w}`);
@@ -1617,19 +1763,10 @@ function drawHoverDetails(comp) {
 }
 
 function onOverlayHover(e) {
-  const rect = overlay.canvas.getBoundingClientRect();
-  const x = (e.clientX - rect.left) / overlay.scale;
-  const y = (e.clientY - rect.top) / overlay.scale;
-
-  let found = null;
-  for (const comp of overlay.components) {
-    if (!overlayMarkerVisible(comp)) continue;
-    const [cx, cy, cw, ch] = comp.bbox;
-    if (x >= cx && x <= cx + cw && y >= cy && y <= cy + ch) {
-      found = comp;
-      break;
-    }
-  }
+  const target = overlayTargetAt(e);
+  const found = target?.component || null;
+  overlay.canvas.style.cursor = target ? "pointer" : "";
+  if (overlay.hoverComp === found) return;
   overlay.hoverComp = found; // 记录悬停,闪烁重绘时保持卡片
 
   if (found) {
@@ -1706,8 +1843,8 @@ function clearDeletedArchive(result) {
   state.previewTask = null;
   state.previewSourceId = null;
   state.imagePaths = [];
-  renderSourceList();
   resetAnalysisView();
+  renderSourceList();
 }
 
 function resetAnalysisView() {
@@ -1728,7 +1865,7 @@ function resetAnalysisView() {
   Object.assign(overlay, {
     img: null, imgPath: null, data: null, results: {}, issues: {}, components: [],
     blockIssues: {}, issueFrames: [], selectedIssueBlockId: "", flashUntil: 0,
-    selectedLocation: null,
+    selectedLocation: null, resultMode: null, annotationHits: [],
     hoverComp: null, flashBlockId: "", scale: 1, blinkOn: true,
     sourceId: "", views: {}, jsonPath: null,
     fit: true,
@@ -1841,8 +1978,13 @@ const pdfState = { docFp: null, path: null, doc: null, pages: [] };
 $("btn-pick-pdf").onclick = () => withBusy($("btn-pick-pdf"), async () => {
   const p = await window.wcca.pickFile([
     { name: "原理图 PDF", extensions: ["pdf"] }]);
+  await selectPdf(p);
+});
+
+async function selectPdf(p) {
   if (!p) return;
-  if (state.jsonPath && $("json-text").value !== state.savedJson &&
+  if (window.WorkflowUI?.enabled && !await window.WorkflowUI.prepareNavigation()) return;
+  if (!window.WorkflowUI?.enabled && state.jsonPath && $("json-text").value !== state.savedJson &&
       !(await window.wcca.confirmDiscard())) return;
   resetAnalysisView();
   const sequence = ++state.sourceSequence;
@@ -1853,7 +1995,8 @@ $("btn-pick-pdf").onclick = () => withBusy($("btn-pick-pdf"), async () => {
   state.previewTask = null;
   state.previewSourceId = null;
   state.pdfSelection = null;
-  renderSourceList();
+  state.sourcePurposes = {};
+  state.additionalSources = [];
   const previousDoc = pdfState.doc;
   Object.assign(pdfState, { docFp: null, path: p, doc: null, pages: [] });
   $("pdf-modal").style.display = "none";
@@ -1861,6 +2004,7 @@ $("btn-pick-pdf").onclick = () => withBusy($("btn-pick-pdf"), async () => {
   $("pdf-progress").textContent = "";
   $("pdf-render-status").textContent = "正在读取 PDF…";
   updateSourcePreview(null, p, false);
+  renderSourceList();
   log(`> 导入 PDF: ${p}`);
   try {
     if (previousDoc) await previousDoc.destroy();
@@ -1881,11 +2025,12 @@ $("btn-pick-pdf").onclick = () => withBusy($("btn-pick-pdf"), async () => {
     log(`> PDF 共 ${n} 页(指纹 ${info.docFp}),正在渲染预览...`);
     $("btn-pdf-pages").classList.remove("hidden");
     openPdfModal();
+    window.WorkflowUI?.renderImportStep();
   } catch (error) {
     if (sequence === state.sourceSequence) $("pdf-render-status").textContent = `PDF 导入失败: ${error.message}`;
     throw error;
   }
-});
+}
 
 function openPdfModal() {
   $("pdf-modal").style.display = "flex";

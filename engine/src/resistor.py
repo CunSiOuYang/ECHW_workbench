@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from .config import WCCADefaults
-from .models import AnalysisUnavailable, Component, source_covers_conditions, verified_condition, parameter_unavailable
+from .models import AnalysisUnavailable, Component, source_covers_conditions, verified_condition, parameter_unavailable, reference_source_reason
 
 
 @dataclass
@@ -33,14 +33,18 @@ def resistor_extremes(comp: Component, cfg: WCCADefaults) -> ResistorExtremes:
             if value is None and fallback and fallback in cfg.explicit_parameters and has_rule:
                 continue
             if value is None or not source_covers_conditions(comp.parameter_sources.get(key), comp.part, cfg.temp_min, cfg.temp_max):
-                raise parameter_unavailable(comp, key, value, cfg.temp_min, cfg.temp_max, source=comp.parameter_sources.get(key))
+                reference = reference_source_reason(comp.parameter_sources.get(key), comp.part, key) if cfg.allow_reference and value is not None else ""
+                if not reference:
+                    raise parameter_unavailable(comp, key, value, cfg.temp_min, cfg.temp_max, source=comp.parameter_sources.get(key))
+                cfg.reference_notes.append(f"{comp.ref} / {key}: {reference}")
         if cfg.condition_sources is None and not cfg.parameter_reference:
             raise AnalysisUnavailable("unverified_parameters", "分析温度工况缺少项目依据",
                                       scope="project", parameter_keys=["temp_min", "temp_max", "parameter_reference"])
     tol = comp.tol if comp.tol is not None else cfg.r_tol
     tcr = comp.tcr_ppm if comp.tcr_ppm is not None else cfg.r_tcr_ppm
     aging = comp.aging if comp.aging is not None else cfg.r_aging
-    if not all(math.isfinite(value) for value in [comp.value, tol, tcr, aging]) or comp.value <= 0 or not 0 <= tol < 1 or tcr < 0 or not 0 <= aging < 1:
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+               for value in [comp.value, tol, tcr, aging]) or comp.value <= 0 or not 0 <= tol < 1 or tcr < 0 or not 0 <= aging < 1:
         raise AnalysisUnavailable("invalid_parameters", f"电阻 {comp.ref} 参数范围无效", component_ref=comp.ref)
 
     temp_shift = tcr * cfg.delta_t / 1e6  # ppm → 相对值

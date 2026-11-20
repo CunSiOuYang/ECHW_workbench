@@ -1,7 +1,100 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter } = require("./component-workspace");
+const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter, effectiveExtraction, sameData, assessmentSummary, assessmentConclusion, components, calculationProperties } = require("./component-workspace");
+
+function renderAssessmentReport(snapshot) {
+  const summary = assessmentSummary(snapshot);
+  const text = value => String(value ?? "").replace(/[|\r\n]/g, " ");
+  const shown = value => value === undefined || value === null || value === "" ? "未设置" : text(value);
+  const outputs = [...summary.supported, ...summary.reference];
+  const calculated = new Set(outputs.map(point => point.block_id)).size;
+  const lines = ["# 电源电路评估报告", "",
+    `## 结论${snapshot.number ? ` · 第 ${snapshot.number} 轮` : ""}`, "", `**${assessmentConclusion(summary)}**`, "",
+    `已计算 ${calculated} 条支路、${outputs.length} 个测试点；${summary.risks.length} 项风险，${summary.unassessed.length} 项未评估。`, ""];
+  if (summary.risks.length) {
+    lines.push("## 优先处理的问题", "");
+    summary.risks.forEach((item, index) => {
+      lines.push(`### ${index + 1}. ${text(item.location)}：${text(item.title)}`, "",
+        `- 发现：${text(item.observation)}`, `- 影响：${text(item.impact)}`, `- 建议：${text(item.action)}`, "");
+    });
+  }
+  if (outputs.length) {
+    lines.push("## 电压计算结果", "", "| 电路 / 测试点 | 标称电压 | 最坏情况电压范围 | 结果性质 |",
+      "|---|---|---|---|");
+    for (const [items, label] of [[summary.supported, "按已记录依据计算"], [summary.reference, "参考估算"]]) {
+      for (const item of items) lines.push(`| ${text(item.location)} | ${shown(item.nominal)} V | ${text(item.voltage_range)} | ${item.trial ? "方案试算" : label} |`);
+    }
+    lines.push("");
+  }
+  if (summary.reference.length) {
+    lines.push("## 参考估算的使用条件", "");
+    for (const item of summary.reference) {
+      lines.push(`- ${text(item.location)}：${(item.assumptions || []).map(text).join("；") || "按方案试算条件计算，尚未形成保证范围"}`);
+      if (item.trial) for (const warning of item.warnings || []) lines.push(`  - 试算条件下的告警：${text(warning)}`);
+    }
+    lines.push("");
+  }
+  if (summary.unassessed.length) {
+    lines.push("## 还不能下结论的支路", "", "| 电路 / 器件 | 当前阻塞 | 影响及下一步 |", "|---|---|---|");
+    for (const item of summary.unassessed) lines.push(`| ${text(item.location)} | ${text(item.title)}：${text(item.observation)} | ${text(item.impact)}。${text(item.action)} |`);
+    lines.push("");
+  }
+  lines.push("<details>", "<summary>附录：计算条件、参数与来源（需要时展开）</summary>", "",
+    "### 本次计算条件", "",
+    `- 分析方式：${snapshot.settings.mode === "strict" ? "保证参数分析" : snapshot.settings.mode === "automatic"
+      ? "自动评估，参考估算单列" : "方案试算"}`,
+    `- 温度：${shown(snapshot.trial?.temperature?.values.tempMin ?? snapshot.settings.tempMin)}～${shown(snapshot.trial?.temperature?.values.tempMax ?? snapshot.settings.tempMax)} °C${snapshot.trial?.temperature ? "（方案试算）" : ""}`,
+    `- 共用负载：${shown(snapshot.settings.load)}${snapshot.settings.load === "" || snapshot.settings.load == null ? "" : " A"}`,
+    `- 电阻共用规格：容差 ${snapshot.settings.rTol === "" || snapshot.settings.rTol == null ? "未设置" : `${Number(snapshot.settings.rTol) * 100}%`}；温漂 ${shown(snapshot.settings.tcr)} ppm/°C；老化 ${snapshot.settings.aging === "" || snapshot.settings.aging == null ? "未设置" : `${Number(snapshot.settings.aging) * 100}%`}`,
+    `- 输入版本：${snapshot.revision}；计算时间：${shown(snapshot.completed_at)}`, "");
+  const references = new Map();
+  const citation = source => {
+    if (!source?.reference) return "未记录依据";
+    const key = JSON.stringify(source);
+    if (!references.has(key)) references.set(key, { id: references.size + 1, source });
+    return `[${references.get(key).id}]`;
+  };
+  for (const [key, label] of [["temperature", "温度"], ["load", "共用负载"], ["resistors", "电阻共用规格"]]) {
+    const source = snapshot.settings.conditionSources?.[key];
+    if (source) lines.push(`- ${label}依据：${citation(source)}`);
+  }
+  lines.push("", "| 支路 | 实际模块负载 | 依据 |", "|---|---|---|");
+  for (const block of snapshot.extraction.blocks || []) lines.push(`| ${text(block.output_net || block.name || block.id)} | ${shown(block.load_current_a)}${block.load_current_a == null ? "" : " A"} | ${block.load_current_a == null ? "未设置独立负载" : citation(block.parameter_sources?.load_current_a)} |`);
+  lines.push("", "| 外部供电支路 | 标称输入 | 容差 | 依据 |", "|---|---|---|---|");
+  for (const input of snapshot.extraction.external_inputs || []) {
+    const block = snapshot.extraction.blocks?.find(block => block.id === input.block_id);
+    lines.push(`| ${text(block?.output_net || block?.name || input.block_id)} | ${shown(input.nominal)} V | ${Number.isFinite(input.tolerance) ? `${input.tolerance * 100}%` : "未记录"} | ${text(input.reference || "未记录")} |`);
+  }
+  lines.push("", "### 采用的器件参数", "", "| 器件 | 参数 | 采用值 | 依据 |", "|---|---|---|---|");
+  const workspace = { baseline: snapshot.extraction, bom: { rows: [] }, overrides: {}, runs: [] };
+  for (const device of components(workspace)) {
+    for (const field of calculationProperties(workspace, device.id)) {
+      if (!field.engine || field.type !== "number" || field.value === null) continue;
+      const value = field.unit === "比例" ? `${field.value * 100}%` : `${field.value} ${field.unit || ""}`;
+      lines.push(`| ${text(device.ref)} | ${text(field.label)} | ${text(value)} | ${citation(field.source)} |`);
+    }
+  }
+  for (const issue of snapshot.results._issues || []) for (const diagnostic of issue.parameter_diagnostics || []) citation(diagnostic.source);
+  if (outputs.length) {
+    lines.push("", "### 统计范围与误差分解", "", "RSS是统计估计，与正文最坏情况范围分开记录。", "");
+    for (const point of outputs) {
+      lines.push(`- ${text(point.location)}：统计范围 ${text(point.rss_range)}`);
+      for (const contribution of point.contributors || []) lines.push(`- ${text(contribution)}`);
+      for (const assumption of point.assumption_details || []) lines.push(`- 估算原始依据：${text(assumption)}`);
+    }
+  }
+  lines.push("", "### 来源记录", "");
+  for (const { id, source } of references.values()) {
+    const status = source.verified === false ? "本次工况未确认为保证依据"
+      : source.kind === "manual" ? "工程师记录" : "已记录的参数依据";
+    lines.push(`- [${id}] ${text(source.reference)}（${status}）`);
+    if (source.quote) lines.push(`- 摘录：${text(source.quote)}`);
+    if (source.origin === "online") lines.push(`- 资料工况：温度 ${shown(source.temp_min)}～${shown(source.temp_max)} °C；负载 ${shown(source.load_min_a)}～${shown(source.load_max_a)} A；输入 ${shown(source.vin_min_v)}～${shown(source.vin_max_v)} V`);
+  }
+  lines.push("", "### 评估范围", "", "本报告对应所列输入及已建模直流项目；未完成的支路不作通过判定。热设计、动态及可靠性需另行验证。", "", "</details>", "");
+  return { content: lines.join("\n"), summary };
+}
 
 function atomicJson(file, value) {
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
@@ -52,10 +145,12 @@ class WorkspaceStore {
     if (this.busy.has(directory)) throw new Error("本轮正在计算，完成后再修改参数");
     let workspace = this.load(jsonPath);
     if (workspace.revision !== expectedRevision) throw new Error("参数已在其他窗口变化，请重新加载");
+    const originalRevision = workspace.revision;
     if (!Array.isArray(edits) || edits.length > 200) throw new Error("Invalid edit batch");
     for (const edit of edits) workspace = editProperty(workspace, edit.id, edit.key, edit.reset ? undefined : edit.value);
     for (const [id, status] of Object.entries(choices.connections || {})) {
       if (!workspace.baseline.connections?.some(link => link.id === id) || !["pending", "confirmed", "rejected"].includes(status)) throw new Error("Invalid connection choice");
+      if ((workspace.connectionChoices[id] || workspace.baseline.connections.find(link => link.id === id).status) === status) continue;
       workspace.connectionChoices[id] = status;
       workspace.revision++;
     }
@@ -63,8 +158,13 @@ class WorkspaceStore {
       if (!workspace.baseline.blocks?.some(block => block.id === id) || input &&
           (!Number.isFinite(input.nominal) || input.nominal === 0 || !Number.isFinite(input.tolerance) ||
             input.tolerance < 0 || input.tolerance >= 1 || !String(input.reference || "").trim())) throw new Error("输入电源需有有效电压、容差和依据");
-      workspace.inputChoices[id] = input ? JSON.parse(JSON.stringify(input)) : null;
-      if (input?.source) workspace.inputChoices[id].source = conditionSource(input.source, { nominal: input.nominal, tolerance: input.tolerance });
+      const candidate = input ? { nominal: input.nominal, tolerance: input.tolerance, reference: input.reference.trim(),
+        ...(input.source ? { source: conditionSource(input.source, { nominal: input.nominal, tolerance: input.tolerance }) } : {}) } : null;
+      const previous = effectiveExtraction(workspace).external_inputs?.find(entry => entry.block_id === id);
+      const existing = previous ? { nominal: previous.nominal, tolerance: previous.tolerance,
+        reference: previous.reference, ...(previous.source ? { source: previous.source } : {}) } : null;
+      if (sameData(existing, candidate)) continue;
+      workspace.inputChoices[id] = candidate;
       workspace.revision++;
     }
     for (const [name, condition] of Object.entries(choices.conditions || {})) {
@@ -73,15 +173,21 @@ class WorkspaceStore {
     for (const [id, load] of Object.entries(choices.loads || {})) {
       if (!workspace.baseline.blocks?.some(block => block.id === id)) throw new Error("未找到负载所属模块");
       if (load === null) {
+        const block = effectiveExtraction(workspace).blocks.find(block => block.id === id);
+        if (block.load_current_a == null && !block.parameter_sources?.load_current_a) continue;
         workspace.loadChoices ||= {}; workspace.loadChoices[id] = { use_common: true }; workspace.revision++; continue;
       }
       if (!load ||
           typeof load.value !== "number" || !Number.isFinite(load.value) || load.value < 0) throw new Error("请填写有效的模块负载电流");
       workspace.loadChoices ||= {};
-      workspace.loadChoices[id] = { value: load.value, source: conditionSource(load.source, { load: load.value }) };
+      const candidate = { value: load.value, source: conditionSource(load.source, { load: load.value }) };
+      const block = effectiveExtraction(workspace).blocks.find(block => block.id === id);
+      if (sameData({ value: block.load_current_a, source: block.parameter_sources?.load_current_a }, candidate)) continue;
+      workspace.loadChoices[id] = candidate;
       workspace.revision++;
     }
     if (choices.parameterReview) workspace = reviewParameter(workspace, choices.parameterReview);
+    if (workspace.revision === originalRevision) return workspace;
     atomicJson(path.join(directory, "workspace.json"), workspace);
     return workspace;
   }
@@ -105,8 +211,11 @@ class WorkspaceStore {
     const next = transform(JSON.parse(JSON.stringify(workspace)));
     if (JSON.stringify(next.baseline) !== JSON.stringify(workspace.baseline) ||
         JSON.stringify(next.runs) !== JSON.stringify(workspace.runs) ||
+        JSON.stringify(next.check) !== JSON.stringify(workspace.check) ||
         JSON.stringify(next.overrides) !== JSON.stringify(workspace.overrides)) throw new Error("补参不能修改原始基线、历史或手动覆盖");
-    next.revision = workspace.revision + (parametersChanged ? 1 : 0);
+    const valuesChanged = !sameData(next.enrichment?.values || {}, workspace.enrichment?.values || {});
+    if (valuesChanged && !parametersChanged) throw new Error("资料进度更新不能修改计算参数");
+    next.revision = workspace.revision + (valuesChanged ? 1 : 0);
     atomicJson(path.join(directory, "workspace.json"), next);
     return next;
   }
@@ -116,8 +225,7 @@ class WorkspaceStore {
     if (this.busy.has(directory)) throw new Error("此档案已有计算任务");
     const workspace = this.load(jsonPath);
     if (workspace.revision !== expectedRevision) throw new Error("参数版本已变化，请重新加载");
-    if (workspace.runs.length >= 100) throw new Error("当前档案已达到 100 轮，请归档后新建任务");
-    if (!["strict", "exploratory"].includes(settings.mode)) throw new Error("Invalid analysis mode");
+    if (!["automatic", "strict", "exploratory"].includes(settings.mode)) throw new Error("Invalid analysis mode");
     const run = beginRun(workspace, conditionSettings(workspace, settings));
     const pending = path.join(directory, ".running-" + run.id);
     this.busy.add(directory);
@@ -128,7 +236,17 @@ class WorkspaceStore {
       const results = await calculate({ inputPath, outputPath: path.join(pending, "results.md"), run });
       if (!results || !["complete", "partial", "unavailable"].includes(results._analysis_status)) throw new Error("引擎未返回有效分析结果");
       if (!fs.existsSync(jsonPath)) throw new Error("分析档案已被删除");
-      const next = completeRun(workspace, run, results);
+      const hasValues = Object.entries(results).some(([id, points]) =>
+        !id.startsWith("_") && Array.isArray(points) && points.length > 0);
+      let next;
+      if (!hasValues) {
+        const { number, ...snapshot } = run;
+        next = { ...workspace, check: { ...snapshot, kind: "check",
+          results, completed_at: new Date().toISOString() } };
+      } else {
+        if (workspace.runs.length >= 100) throw new Error("当前档案已达到 100 轮，请归档后新建任务");
+        next = completeRun(workspace, run, results);
+      }
       atomicJson(path.join(directory, "workspace.json"), next);
       return next;
     } finally {
@@ -137,50 +255,32 @@ class WorkspaceStore {
     }
   }
 
+  deliver(jsonPath, snapshotId) {
+    const directory = this.directory(jsonPath);
+    const workspace = this.load(jsonPath);
+    const snapshot = workspace.check?.id === snapshotId ? workspace.check
+      : workspace.runs.find(run => run.id === snapshotId);
+    if (!snapshot) throw new Error("评估快照已变化，请重新加载当前结果");
+    const { content, summary } = renderAssessmentReport(snapshot);
+    const reports = path.join(directory, "reports");
+    fs.mkdirSync(reports, { recursive: true });
+    const file = path.join(reports, snapshot.kind === "check" ? "current-assessment.md" : `assessment-${snapshot.number}.md`);
+    fs.writeFileSync(file, content, "utf8");
+    return { snapshot_id: snapshotId, revision: snapshot.revision, path: file, content, summary };
+  }
+
   report(jsonPath, runId) {
     const directory = this.directory(jsonPath);
     const workspace = this.load(jsonPath);
     const run = workspace.runs.find(item => item.id === runId);
     if (!run) throw new Error("请选择一个已完成的分析轮次");
-    const escape = value => String(value ?? "").replace(/[|\r\n]/g, " ");
-    const lines = [`# WCCA 分析报告：第 ${run.number} 轮`, "",
-      `- 分析模式：${run.settings.mode === "strict" ? "正式分析（有据参数）" : "方案试算（含假设，不作为验证通过结论）"}`,
-      `- 完成时间：${run.completed_at}`, `- 输入版本：${run.revision}`,
-      `- 结果状态：${run.results._analysis_status}`, "", "## 分析设置", ""];
-    for (const [key, value] of Object.entries(run.settings)) lines.push(`- ${escape(key)}: ${escape(typeof value === "object" ? JSON.stringify(value) : value)}`);
-    lines.push("", "### 引擎实际采用的设置", "");
-    for (const [key, value] of Object.entries(run.results._settings || {})) lines.push(`- ${escape(key)}: ${escape(Array.isArray(value) ? value.join(", ") :
-      value && typeof value === "object" ? JSON.stringify(value) : value)}`);
-    lines.push("", "## 本轮器件输入", "", "| 模块 | 位号 | 型号 | 参数及来源 |", "|---|---|---|---|");
-    for (const block of run.extraction.blocks || []) for (const component of block.components || []) {
-      const inputs = { value: component.value, tol: component.tol, tcr_ppm: component.tcr_ppm,
-        aging: component.aging, ...component.parameters };
-      const description = Object.entries(inputs).filter(([, value]) => value !== null && value !== undefined)
-        .map(([key, value]) => `${key}=${value} [${component.parameter_sources?.[key]?.reference || "未核实来源"}]`).join("；");
-      lines.push(`| ${escape(block.id)} | ${escape(component.ref)} | ${escape(component.part)} | ${escape(description)} |`);
-    }
-    lines.push("", "## TP 结果", "", "| 模块 | TP | 网络 | 标称 V | EVA min V | EVA max V | RSS min V | RSS max V | 风险 |", "|---|---|---|---|---|---|---|---|---|");
-    for (const [id, results] of Object.entries(run.results)) {
-      if (id.startsWith("_") || !Array.isArray(results)) continue;
-      for (const result of results) lines.push(`| ${escape(id)} | ${escape(result.tp_id)} | ${escape(result.net)} | ${result.nominal} | ${result.eva_min} | ${result.eva_max} | ${result.rss_min} | ${result.rss_max} | ${escape((result.warnings || []).join("；"))} |`);
-    }
-    lines.push("", "## 误差来源", "");
-    for (const [id, results] of Object.entries(run.results)) {
-      if (id.startsWith("_") || !Array.isArray(results)) continue;
-      for (const result of results) {
-        lines.push(`### ${escape(id)} / ${escape(result.tp_id)}`, "");
-        for (const contribution of result.contributors || []) lines.push(`- ${escape(contribution)}`);
-      }
-    }
-    lines.push("", "## 缺项与不可计算项", "");
-    for (const issue of run.results._issues || []) lines.push(`- ${escape(issue.block_id)}：${escape(issue.reason)}`);
-    lines.push("", "本报告仅对应上述已完成轮次，不包含后续尚未计算的修改。缺项和假设不等于验证通过。", "");
+    const { content } = renderAssessmentReport(run);
     const reports = path.join(directory, "reports");
     fs.mkdirSync(reports, { recursive: true });
     const reportPath = path.join(reports, `round-${run.number}.md`);
-    fs.writeFileSync(reportPath, lines.join("\n"), "utf8");
-    return { path: reportPath, content: lines.join("\n"), number: run.number };
+    fs.writeFileSync(reportPath, content, "utf8");
+    return { path: reportPath, content, number: run.number };
   }
 }
 
-module.exports = { WorkspaceStore };
+module.exports = { WorkspaceStore, renderAssessmentReport };

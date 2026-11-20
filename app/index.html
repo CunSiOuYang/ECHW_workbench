@@ -29,21 +29,67 @@
   <!-- 标签页导航 -->
   <div id="app-main" data-backend-ui inert>
   <div class="tabs">
-    <button class="tab active" data-tab="flow">📋 分析流程</button>
+    <button class="tab active" data-tab="flow">工作台</button>
     <button class="tab legacy-control" data-tab="overlay">🖼️ 原理图叠加</button>
     <button class="tab" data-tab="library">🗄️ 图纸柜</button>
   </div>
 
   <!-- 标签页 1:分析流程 -->
   <div id="tab-flow" class="tab-content active">
+    <div class="workbench-header workflow-control">
+      <ol id="workbench-steps" aria-label="分析流程">
+        <li data-step="import" aria-current="step"><span>1</span>导入图纸</li>
+        <li data-step="analysis"><span>2</span>分析</li>
+        <li data-step="result"><span>3</span>看结果</li>
+      </ol>
+      <details id="workbench-tools">
+        <summary>更多工具</summary>
+        <div class="workbench-tool-panel">
+          <div class="row"><button id="btn-new-schematic" type="button" class="ghost" hidden>导入新图纸…</button></div>
+          <div class="workspace-tools">
+            <h3>分析设置</h3>
+            <div class="row">
+              <button id="btn-module-conditions" class="ghost" disabled>项目条件</button>
+              <button id="btn-auto-assess" class="ghost" disabled>重新评估</button>
+              <button id="btn-reanalyze" class="ghost" disabled>仅计算一次</button>
+              <button id="btn-generate-report" class="ghost" disabled>查看评估报告</button>
+            </div>
+            <div id="workbench-analysis-options" class="row"></div>
+            <p id="workflow-status" class="muted">等待选择电路图</p>
+            <details>
+              <summary>历史与对比</summary>
+              <div class="row">
+                <label>查看 <select id="current-round" aria-label="当前分析轮次"></select></label>
+                <label>对比 <select id="previous-round" aria-label="对比分析轮次"></select></label>
+              </div>
+            </details>
+            <details>
+              <summary>图纸视图与图层</summary>
+              <div id="workbench-view-controls" class="row"></div>
+              <div id="workbench-view-options"></div>
+            </details>
+          </div>
+          <details id="workbench-log"><summary>运行日志</summary></details>
+          <div id="workbench-system-options" class="row"></div>
+        </div>
+      </details>
+    </div>
+    <p id="workbench-error" class="workflow-control issue-warning" role="alert" hidden></p>
     <main>
       <!-- 左列:流程 -->
       <section class="left">
         <div class="card input-card">
-          <h2>原理图与 BOM</h2>
+          <h2 class="legacy-control">原理图与 BOM</h2>
+          <div class="workflow-control workbench-import-copy" role="status">
+            <h2 id="workbench-import-title">导入原理图</h2>
+            <p id="workbench-import-message">选择图片或 PDF。软件会自动识别、查参和计算；只有缺项目条件时才需要你补充。</p>
+            <p id="workbench-recognition-progress" class="workbench-task-progress" hidden></p>
+          </div>
           <div class="row">
-            <button id="btn-pick-image">选择图片…</button>
-            <button id="btn-pick-pdf" class="ghost">📕 导入 PDF…</button>
+            <button id="btn-import-schematic" class="workflow-control">导入图纸…</button>
+            <button id="btn-choose-pdf-pages" class="workflow-control" hidden>选择 PDF 页</button>
+            <button id="btn-pick-image" class="legacy-control">选择图片…</button>
+            <button id="btn-pick-pdf" class="legacy-control ghost">📕 导入 PDF…</button>
             <button id="btn-add-bom" class="workflow-control ghost">添加 BOM…</button>
             <button id="btn-pdf-pages" class="ghost hidden">修改 PDF 选页</button>
             <span id="image-path" class="muted ellipsis"></span>
@@ -56,8 +102,12 @@
             <button id="btn-extract" class="legacy-control" disabled>视觉提取 → JSON</button>
             <button id="btn-run-full" class="legacy-control" disabled>一键:提取 + 分析</button>
             <button id="btn-copilot" class="ghost" disabled>开始 WCCA 分析</button>
-            <button id="btn-retry-recognition" class="workflow-control ghost hidden">重试识别</button>
+            <button id="btn-retry-recognition" class="workflow-control hidden">重试识别</button>
           </div>
+          <details id="workbench-source-options" class="workflow-control" hidden>
+            <summary>导入选项（选页、BOM）</summary>
+            <div class="row" id="workbench-source-actions"><button id="btn-replace-schematic" type="button" class="ghost">更换图纸…</button></div>
+          </details>
           <p class="muted legacy-control">软件启动时会先连接 Copilot。连接确认后可提交图片或 PDF,
             处理期间保持主界面,结果自动加载。</p>
           <div class="row legacy-control">
@@ -76,7 +126,7 @@
           </div>
         </div>
 
-        <div class="card" id="project-conditions">
+        <div class="card legacy-control" id="project-conditions">
           <h2>分析条件</h2>
           <h3>分析温度</h3>
           <div class="grid">
@@ -97,7 +147,7 @@
           </div>
           <div class="condition-settings-actions workflow-control"><span id="load-source-status" class="muted">待确认</span><button id="btn-load-config" class="ghost"><i data-lucide="square-pen"></i>修改共用负载</button></div>
           <div class="row workflow-control">
-            <label>分析模式 <select id="analysis-mode"><option value="strict">正式分析：有据参数</option><option value="exploratory">方案试算：含假设</option></select></label>
+            <label>分析模式 <select id="analysis-mode"><option value="automatic">自动评估：参考估算单独标注</option><option value="strict">仅有据计算</option><option value="exploratory">手动方案试算：含假设</option></select></label>
           </div>
           <label class="legacy-control">工况/批量规则依据 <input id="parameter-reference" placeholder="项目规范或已核验资料位置" /></label>
           <details id="legacy-condition-note" class="workflow-control" hidden><summary>旧版共用备注（未分配）</summary><p id="legacy-condition-note-text"></p></details>
@@ -106,8 +156,8 @@
           </div>
         </div>
 
-        <div class="card">
-          <h2>日志</h2>
+        <div class="card legacy-control">
+          <h2>运行日志</h2>
           <pre id="log"></pre>
         </div>
       </section>
@@ -115,16 +165,8 @@
       <!-- 右列:报告 -->
       <section class="right">
         <div class="workflow-control" id="workflow-results">
-          <div class="workflow-actions">
-            <button id="btn-workflow-inputs" class="ghost">输入与设置</button>
-            <button id="btn-module-conditions" class="ghost" disabled><i data-lucide="settings-2"></i>分析条件</button>
-            <select id="current-round" aria-label="当前分析轮次"></select>
-            <select id="previous-round" aria-label="对比分析轮次"></select>
-            <button id="btn-reanalyze" disabled>再次分析</button>
-            <button id="btn-generate-report" disabled>生成 WCCA 报告</button>
-            <span id="workflow-status" role="status">等待选择电路图</span>
-          </div>
           <div id="condition-overview" aria-live="polite"></div>
+          <section id="assessment-delivery" class="hidden" aria-live="polite"></section>
         </div>
         <div class="card report-card legacy-control">
           <h2>📋 WCCA 报告</h2>
@@ -145,16 +187,18 @@
         <span id="overlay-status" class="muted">等待分析流程加载图纸...</span>
         <button id="btn-parameter-research" class="workflow-control ghost" title="查询当前模型所需的缺参"><i data-lucide="search"></i>联网补参</button>
         <span id="parameter-research-status" class="muted workflow-control" aria-live="polite"></span>
-        <fieldset id="overlay-layers" class="overlay-layers" aria-label="叠加图层">
-          <label><input type="checkbox" data-overlay-layer="knowledge" />知识库状态</label>
-          <label><input type="checkbox" data-overlay-layer="unavailable" checked />无法计算</label>
-          <label><input type="checkbox" data-overlay-layer="parameters" checked />参数变化</label>
-          <label><input type="checkbox" data-overlay-layer="results" checked />结果变化</label>
-        </fieldset>
         <span style="flex:1"></span>
+        <label id="overlay-display-control" class="workflow-control">图上显示
+          <select id="overlay-display" aria-describedby="overlay-display-hint">
+            <option value="focus">重点标注</option>
+            <option value="all">全部器件框</option>
+            <option value="none">不常驻标注</option>
+            <option value="changes" hidden disabled>历史变化</option>
+          </select>
+        </label>
         <button id="btn-archive" class="ghost" title="把当前图纸档案移入 library 长期保存">⭐ 归档</button>
-        <button id="btn-zoom-in">🔍+</button>
-        <button id="btn-zoom-out">🔍-</button>
+        <button id="btn-zoom-in" aria-label="放大" title="放大">＋</button>
+        <button id="btn-zoom-out" aria-label="缩小" title="缩小">−</button>
         <button id="btn-zoom-reset">适应画布</button>
         <button id="btn-zoom-actual">1:1</button>
         <button id="btn-overlay-details" class="ghost" disabled aria-expanded="false">显示连接/TP</button>
@@ -167,9 +211,10 @@
           <h3 id="comparison-title">上一轮结果</h3>
           <div class="comparison-canvas-wrapper"><canvas id="comparison-canvas"></canvas></div>
         </section>
-        <div class="overlay-canvas-wrapper">
-          <canvas id="overlay-canvas"></canvas>
-        </div>
+        <section class="schematic-pane">
+          <h3 id="schematic-title" class="workflow-control" aria-live="polite"></h3>
+          <div class="overlay-canvas-wrapper"><canvas id="overlay-canvas"></canvas></div>
+        </section>
         <aside id="overlay-inspector" class="overlay-inspector hidden">
           <section class="workflow-control component-search">
             <input id="bom-search" type="search" placeholder="搜索位号、料号、型号或参数" aria-label="搜索器件和 BOM" />
@@ -192,6 +237,7 @@
         <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#2563eb"></span> 参数变化</span>
         <span class="legend-item comparison-layer-legend"><span class="legend-color" style="background:#0f766e"></span> 结果变化</span>
       </div>
+      <p id="overlay-display-hint" class="workflow-control">标注只影响显示；已定位的器件可以直接点击。</p>
     </div>
   </div>
 

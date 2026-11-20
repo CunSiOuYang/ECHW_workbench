@@ -6,7 +6,7 @@ const path = require("node:path");
 const http = require("node:http");
 const { DatasheetCache, documentUrl } = require("../datasheet-cache");
 const { WorkspaceStore } = require("../workspace-store");
-const { createWorkspace, editProperty, properties } = require("../component-workspace");
+const { createWorkspace, components, editProperty, properties } = require("../component-workspace");
 const { buildQueries, validateCandidate, applyResult, ParameterResearch, DatasheetBroker } = require("../parameter-enrichment");
 
 function workspace() {
@@ -27,6 +27,37 @@ function candidate() {
     acc_total: { value: 1, unit: "%", limit_type: "guaranteed", source },
     dropout_max_v: { value: 300, unit: "mV", limit_type: "guaranteed", source },
   } };
+}
+
+function researchFixture(t, original = workspace()) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-scoped-research-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "abcdef123456");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(path.join(root, "copilot_inbox"));
+  const file = path.join(directory, "extraction.json");
+  fs.writeFileSync(file, JSON.stringify(original.baseline));
+  fs.writeFileSync(path.join(directory, "bom.json"), JSON.stringify(original.bom));
+  const store = new WorkspaceStore(root);
+  const research = new ParameterResearch({ dataRoot: root, workspaceStore: store,
+    session: () => ({ session_id: "session", state: "open" }) });
+  const request = job => JSON.parse(fs.readFileSync(
+    path.join(root, "copilot_inbox", job.enrichment.job.id + ".request.json"), "utf8"));
+  const publish = (task, groups) => {
+    fs.writeFileSync(path.join(root, "copilot_inbox", ".status.json"), JSON.stringify({
+      session_id: "session", system_state: "extracting",
+      task_progress: { request_id: task.fingerprint, dispatch_id: "dispatch" },
+    }));
+    fs.writeFileSync(path.join(root, "copilot_inbox", "." + task.fingerprint + ".progress.json"), JSON.stringify({
+      session_id: "session", request_id: task.fingerprint, dispatch_id: "dispatch", claim_id: "claim",
+      stage: "publishing", completed_sources: task.sources.map(source => source.id),
+    }));
+    fs.writeFileSync(path.join(root, task.output), JSON.stringify({
+      session_id: "session", request_id: task.fingerprint, dispatch_id: "dispatch", claim_id: "claim", groups,
+    }));
+    return research.reconcile()[0]?.workspace;
+  };
+  return { root, file, store, research, request, publish };
 }
 
 test("datasheet downloads reuse validated documents and time out, fall back or cancel without publishing partial files", async t => {
@@ -141,6 +172,149 @@ test("research plans batch identical parts and still search incomplete identitie
     "Sourced project batch rules must avoid repeated per-resistor lookup or entry");
 });
 
+test("scoped research limits a device and field without including unrelated missing parameters", () => {
+  const current = workspace();
+  const target = buildQueries(current, conditions)[0].targets[0];
+  const queries = buildQueries(current, conditions, { device_id: target, key: "acc_total" });
+  assert.equal(queries.length, 1);
+  assert.deepEqual(queries[0].targets, [target]);
+  assert.deepEqual(queries[0].missing, ["acc_total"]);
+  const extra = candidate();
+  assert.throws(() => validateCandidate(queries[0], extra), /本次|范围|所需/);
+  extra.parameters = { acc_total: extra.parameters.acc_total };
+  const checked = validateCandidate(queries[0], extra);
+  const next = applyResult(current, queries[0], checked);
+  assert.equal(properties(next, target).find(field => field.key === "acc_total").value, 0.01);
+  const other = components(current).find(device => device.id !== target);
+  assert.equal(properties(next, other.id).find(field => field.key === "acc_total").value, null);
+  assert.equal(properties(next, target).find(field => field.key === "dropout_max_v").value, null);
+  const reset = editProperty(current, target, "acc_total", undefined);
+  assert.deepEqual(buildQueries(reset, conditions, { device_id: target, key: "acc_total" }), []);
+  assert.throws(() => buildQueries(current, conditions, { device_id: "missing", key: "acc_total" }), /器件/);
+});
+
+test("explicit field retries reuse applicable parameter caches and never refill a Reset field", t => {
+  const original = workspace();
+  const f = researchFixture(t, original);
+  const query = buildQueries(original, conditions)[0];
+  const target = query.targets[0];
+  fs.mkdirSync(path.join(f.root, "parameter_cache"));
+  fs.writeFileSync(path.join(f.root, "parameter_cache", query.id + ".json"),
+    JSON.stringify({ candidates: [candidate()] }));
+  const cached = f.research.submit(f.file, 0, conditions, true, { device_id: target, key: "acc_total" });
+  assert.equal(cached.enrichment.job.status, "complete");
+  assert.equal(cached.enrichment.job.cached, 1);
+  assert.match(cached.enrichment.job.notice, /复用.*缓存/);
+  assert.equal(fs.readdirSync(path.join(f.root, "copilot_inbox")).some(name => name.endsWith(".request.json")), false);
+  assert.equal(properties(cached, target).find(field => field.key === "acc_total").value, 0.01);
+  assert.equal(properties(cached, target).find(field => field.key === "vout_nom").value, null);
+  assert.equal(properties(cached, query.targets[1]).find(field => field.key === "acc_total").value, null);
+  const same = f.research.submit(f.file, cached.revision, conditions, true, { device_id: target, key: "acc_total" });
+  assert.equal(same.revision, cached.revision);
+  const reset = f.store.save(f.file, same.revision, [{ id: target, key: "acc_total", reset: true }]);
+  const declined = f.research.submit(f.file, reset.revision, conditions, true, { device_id: target, key: "acc_total" });
+  assert.equal(declined.revision, reset.revision);
+  assert.equal(properties(declined, target).find(field => field.key === "acc_total").value, null);
+  assert.equal(fs.readdirSync(path.join(f.root, "copilot_inbox")).some(name => name.endsWith(".request.json")), false);
+  assert.deepEqual(declined.baseline, original.baseline);
+});
+
+test("a missing result for a different field cannot erase a reusable verified field cache", t => {
+  const f = researchFixture(t);
+  const targets = buildQueries(workspace(), conditions)[0].targets;
+  const first = f.research.submit(f.file, 0, conditions, true, { device_id: targets[0], key: "acc_total" });
+  const task = f.request(first);
+  const selected = candidate(); selected.parameters = { acc_total: selected.parameters.acc_total };
+  const good = f.publish(task, [{ id: task.groups[0].id, candidates: [selected], missing: [] }]);
+  const other = f.research.submit(f.file, good.revision, conditions, true, { device_id: targets[1], key: "dropout_max_v" });
+  const otherTask = f.request(other);
+  const missing = f.publish(otherTask, [{ id: otherTask.groups[0].id, candidates: [], missing: ["dropout_max_v"] }]);
+  const cached = f.research.submit(f.file, missing.revision, conditions, true, { device_id: targets[1], key: "acc_total" });
+  assert.equal(cached.enrichment.job.status, "complete");
+  assert.equal(properties(cached, targets[1]).find(field => field.key === "acc_total").value, 0.01);
+  assert.equal(properties(cached, targets[1]).find(field => field.key === "dropout_max_v").value, null);
+  assert.equal(fs.readdirSync(path.join(f.root, "copilot_inbox")).some(name => name.endsWith(".request.json")), false);
+});
+
+test("failure-only and group retries leave successfully adopted groups and history alone", t => {
+  const original = workspace();
+  original.baseline.blocks.push({ id: "B3", topology: "ldo_fixed", input_net: "VIN", output_net: "OTHER",
+    components: [{ ref: "U3", role: "regulator", part: "OTHER-LDO" }], test_points: [] });
+  const f = researchFixture(t, original);
+  const queued = f.research.submit(f.file, 0, conditions);
+  const task = f.request(queued);
+  const done = f.publish(task, task.groups.map(query => query.part === "MIC5209-5.0"
+    ? { id: query.id, candidates: [candidate()], missing: [] }
+    : { id: query.id, candidates: [], missing: query.missing }));
+  const good = done.enrichment.job.groups.find(group => group.adopted);
+  const missing = done.enrichment.job.groups.find(group => group.status === "missing");
+  const before = JSON.stringify(done.enrichment.values);
+  const retry = f.research.submit(f.file, done.revision, conditions, true, { group_ids: [missing.id] });
+  const retryTask = f.request(retry);
+  assert.equal(retryTask.sources.length, 1);
+  assert.deepEqual(retryTask.groups[0].refs, ["U3"]);
+  assert.equal(retry.enrichment.job.groups.find(group => group.id === good.id).adopted, true);
+  assert.equal(JSON.stringify(retry.enrichment.values), before);
+  const failedAgain = f.publish(retryTask, retryTask.groups.map(query => ({ id: query.id, candidates: [], missing: query.missing })));
+  assert.equal(failedAgain.enrichment.job.groups.length, 2, "Fully replaced retries must not accumulate duplicate rows");
+  assert.equal(failedAgain.revision, done.revision);
+  const failureOnly = f.research.submit(f.file, failedAgain.revision, conditions, true, { failed_only: true });
+  assert.deepEqual(f.request(failureOnly).groups.map(query => query.refs), [["U3"]]);
+  assert.equal(JSON.stringify(failureOnly.enrichment.values), before);
+  assert.deepEqual(failureOnly.runs, []);
+  assert.deepEqual(failureOnly.baseline, original.baseline);
+});
+
+test("retrying a failed task retires the old request and rejects results beyond the selected field", t => {
+  const f = researchFixture(t);
+  const queued = f.research.submit(f.file, 0, conditions);
+  const original = f.request(queued);
+  const target = original.groups[0].targets[0];
+  fs.writeFileSync(path.join(f.root, "copilot_inbox", ".status.json"), JSON.stringify({
+    session_id: "session", system_state: "error", task_progress: { request_id: original.fingerprint },
+  }));
+  const retry = f.research.submit(f.file, queued.revision, conditions, true, { device_id: target, key: "acc_total" });
+  assert.equal(fs.existsSync(path.join(f.root, "copilot_inbox", original.fingerprint + ".request.json")), false);
+  const task = f.request(retry);
+  assert.notEqual(task.fingerprint, original.fingerprint);
+  assert.deepEqual(task.groups[0].targets, [target]);
+  assert.deepEqual(task.groups[0].missing, ["acc_total"]);
+  assert.throws(() => f.publish(task, [{ id: task.groups[0].id, candidates: [candidate()], missing: [] }]), /本次查询范围/);
+  assert.equal(f.store.load(f.file).revision, queued.revision);
+  const selected = candidate(); selected.parameters = { acc_total: selected.parameters.acc_total };
+  const completed = f.publish(task, [{ id: task.groups[0].id, candidates: [selected], missing: [] }]);
+  assert.equal(properties(completed, target).find(field => field.key === "acc_total").value, 0.01);
+  assert.equal(properties(completed, original.groups[0].targets[1]).find(field => field.key === "acc_total").value, null);
+  assert.equal(properties(completed, target).find(field => field.key === "dropout_max_v").value, null);
+});
+
+test("a retry publication failure restores the old failed job instead of leaving duplicate requests", t => {
+  const f = researchFixture(t);
+  const queued = f.research.submit(f.file, 0, conditions);
+  const original = f.request(queued);
+  const originalFile = path.join(f.root, "copilot_inbox", original.fingerprint + ".request.json");
+  fs.writeFileSync(path.join(f.root, "copilot_inbox", ".status.json"), JSON.stringify({
+    session_id: "session", system_state: "error", task_progress: { request_id: original.fingerprint },
+  }));
+  const remove = fs.rmSync;
+  fs.rmSync = (file, options) => {
+    if (file === originalFile) throw Object.assign(new Error("RETRY_RETIRE_LOCK"), { code: "EPERM" });
+    return remove(file, options);
+  };
+  try {
+    assert.throws(() => f.research.submit(f.file, queued.revision, conditions, true, {
+      device_id: original.groups[0].targets[0], key: "acc_total",
+    }), /RETRY_RETIRE_LOCK/);
+  } finally { fs.rmSync = remove; }
+  assert.equal(f.store.load(f.file).enrichment.job.id, original.fingerprint);
+  assert.deepEqual(fs.readdirSync(path.join(f.root, "copilot_inbox")).filter(name => name.endsWith(".request.json")),
+    [original.fingerprint + ".request.json"]);
+  const retry = f.research.submit(f.file, queued.revision, conditions, true, {
+    device_id: original.groups[0].targets[0], key: "acc_total",
+  });
+  assert.notEqual(f.request(retry).fingerprint, original.fingerprint);
+});
+
 test("only exact official guaranteed parameters covering the project can auto-fill", () => {
   const current = workspace();
   const query = buildQueries(current, conditions)[0];
@@ -150,16 +324,113 @@ test("only exact official guaranteed parameters covering the project can auto-fi
   assert.equal(checked.parameters.dropout_max_v.value, 0.3);
   const typical = candidate(); typical.parameters.acc_total.limit_type = "typical";
   assert.equal(validateCandidate(query, typical).automatic, false);
+  const unreliable = workspace();
+  unreliable.baseline.blocks[0].components[0].parameters = { acc_total: 0.01 };
+  unreliable.baseline.blocks[0].components[0].parameter_sources = {
+    acc_total: { kind: "datasheet", reference: "fixture typical curve", verified: true, limit_type: "typical" },
+  };
+  assert.deepEqual(buildQueries(unreliable, conditions, { device_id: query.targets[0], key: "acc_total" })[0].missing, ["acc_total"]);
   const unknownManufacturer = { ...query, manufacturer: "" };
-  assert.equal(validateCandidate(unknownManufacturer, candidate()).automatic, false);
+  assert.equal(validateCandidate(unknownManufacturer, candidate()).automatic, true,
+    "An exact official manufacturer part need not ask the engineer to repeat the manufacturer name");
   const edited = editProperty(current, query.targets[0], "acc_total", 0.02);
   const next = applyResult(edited, query, checked);
   assert.equal(properties(next, query.targets[0]).find(field => field.key === "acc_total").value, 0.02);
   assert.equal(properties(next, query.targets[1]).find(field => field.key === "acc_total").value, 0.01);
+  const reset = editProperty(current, query.targets[0], "acc_total", undefined);
+  const afterReset = applyResult(reset, query, checked, true);
+  assert.equal(properties(afterReset, query.targets[0]).find(field => field.key === "acc_total").value, null,
+    "A Reset issued after a lookup was planned must remain protected even during manual candidate adoption");
+  const outsideInput = applyResult(current, query, checked);
+  outsideInput.enrichment.values[query.targets[0]].acc_total.source.spec_kind = "rated_limit";
+  outsideInput.check = { revision: outsideInput.revision, results: { _issues: [{
+    block_id: "B0", component_ref: "U1", parameter_diagnostics: [{ key: "acc_total", conditions: {
+      temp_min: -40, temp_max: 85, load_a: 0.8, input_min_v: 30, input_max_v: 36,
+    } }],
+  }] } };
+  const mismatched = buildQueries(outsideInput, conditions, { device_id: query.targets[0], key: "acc_total" })[0];
+  assert.deepEqual(mismatched.missing, ["acc_total"],
+    "An engine-confirmed input/load mismatch must make a previously adopted parameter queryable again");
+  const limited = candidate(); limited.parameters = { acc_total: limited.parameters.acc_total };
+  assert.equal(validateCandidate(mismatched, limited).automatic, false,
+    "Neither cached nor online candidates can ignore the actual input and load diagnosed by Python");
+  limited.parameters.acc_total.value = 0.8;
+  limited.parameters.acc_total.source = { ...limited.parameters.acc_total.source, vin_min_v: 6, vin_max_v: 40, load_max_a: 1 };
+  const applicable = validateCandidate(mismatched, limited);
+  assert.equal(applicable.automatic, true);
+  const replaced = applyResult(outsideInput, mismatched, applicable);
+  assert.equal(properties(replaced, query.targets[0]).find(field => field.key === "acc_total").value, 0.008);
+  assert.equal(properties(replaced, query.targets[1]).find(field => field.key === "acc_total").value, 0.01,
+    "Only the inapplicable targeted value should be replaced");
   assert.deepEqual(next.baseline, current.baseline);
   const changedPart = editProperty(next, query.targets[1], "part", "ANOTHER-REGULATOR");
   assert.equal(properties(changedPart, query.targets[1]).find(field => field.key === "acc_total").value, null,
     "Changing the selected part must invalidate old automatically retrieved limits");
+});
+
+test("official quoted estimates import without becoming guarantees and ratings require an explicit rated limit", () => {
+  const current = workspace();
+  const query = buildQueries(current, conditions)[0];
+  const quoted = candidate();
+  quoted.parameters.acc_total.limit_type = "typical";
+  quoted.parameters.dropout_max_v.source = { ...quoted.parameters.dropout_max_v.source,
+    condition_scope: "specified_test_conditions", load_min_a: 0.5, load_max_a: 0.5 };
+  const checked = validateCandidate(query, quoted);
+  assert.equal(checked.automatic, false);
+  assert.equal(checked.automatic_import, true);
+  const imported = applyResult(current, query, checked);
+  const fields = properties(imported, query.targets[0]);
+  assert.equal(fields.find(field => field.key === "acc_total").value, 0.01);
+  assert.equal(fields.find(field => field.key === "acc_total").source.verified, false);
+  assert.equal(fields.find(field => field.key === "dropout_max_v").source.verified, false);
+  assert.deepEqual(imported.baseline, current.baseline);
+  const wrongPart = validateCandidate(query, { ...quoted, part: "ANOTHER-PART" });
+  assert.equal(wrongPart.automatic_import, false);
+  assert.throws(() => applyResult(current, query, wrongPart), /身份尚未确认/);
+  const ratingQuery = buildQueries(current, { ...conditions, assessment_mode: "automatic" },
+    { device_id: query.targets[0], key: "iout_max_a" })[0];
+  const rating = candidate();
+  rating.parameters = { iout_max_a: { value: 500, unit: "mA", limit_type: "guaranteed",
+    source: { ...rating.parameters.vout_nom.source, quote: "Synthetic fixture explicitly rated for 500 mA output" } } };
+  assert.throws(() => validateCandidate(ratingQuery, rating), /额定.*不能使用参数测试电流/);
+  rating.parameters.iout_max_a.source.spec_kind = "rated_limit";
+  const rated = validateCandidate(ratingQuery, rating);
+  assert.equal(rated.parameters.iout_max_a.value, 0.5);
+  assert.equal(rated.parameters.iout_max_a.source.verified, true);
+});
+
+test("strict numerical assessments can request rated limits without making them depend on voltage test conditions", t => {
+  const current = workspace();
+  const options = { ...conditions, assessment_mode: "strict", include_operating_limits: true };
+  const query = buildQueries(current, options)[0];
+  assert.ok(query.missing.includes("iout_max_a"),
+    "Strict voltage calculations must not suppress the automatic operating-limit check");
+  assert.equal(Object.hasOwn(query.conditions, "include_operating_limits"), false);
+  const ratingQuery = buildQueries(current, options, { device_id: query.targets[0], key: "iout_max_a" })[0];
+  const rated = validateCandidate(ratingQuery, {
+    manufacturer: "Microchip", part: "MIC5209-5.0", package: "SOT-223", match: "exact",
+    parameters: { iout_max_a: { value: 500, unit: "mA", limit_type: "guaranteed", source: {
+      url: "https://www.microchip.com/synthetic-rating.pdf", revision: "Synthetic fixture", page: 1,
+      quote: "Synthetic explicitly rated 500 mA output capability", spec_kind: "rated_limit",
+    } } },
+  });
+  const imported = applyResult(current, ratingQuery, rated);
+  imported.check = { revision: imported.revision, results: { _issues: [{
+    block_id: "B0", component_ref: "U1", parameter_diagnostics: [{ key: "iout_max_a", conditions: {
+      temp_min: -40, temp_max: 85, load_a: 2, input_min_v: 12, input_max_v: 15,
+    } }],
+  }] } };
+  assert.ok(buildQueries(imported, options).every(group =>
+    !group.targets.includes(query.targets[0]) || !group.missing.includes("iout_max_a")),
+    "A rated upper bound is not a voltage accuracy envelope and must remain reusable for an overload check");
+  const f = researchFixture(t, current);
+  const first = f.research.submit(f.file, 0, conditions);
+  const oldTask = f.request(first);
+  const completed = f.publish(oldTask, oldTask.groups.map(group => ({ id: group.id, candidates: [candidate()], missing: [] })));
+  const followup = f.research.submit(f.file, completed.revision, options, true, { failed_only: true });
+  assert.equal(followup.enrichment.job.status, "queued");
+  assert.deepEqual(f.request(followup).groups.flatMap(group => group.missing), ["iout_max_a"],
+    "An old completed strict-mode query must not hide a newly requested operating-limit check");
 });
 
 test("parameter research uses the existing inbox and imports claimed results without changing history", (t) => {
@@ -228,6 +499,12 @@ test("parameter research uses the existing inbox and imports claimed results wit
       candidates: [candidate(), alternative], missing: [] }] }));
   const pending = research.reconcile()[0].workspace;
   assert.equal(pending.enrichment.job.groups[0].status, "pending");
+  const preservedChoice = research.submit(secondFile, pending.revision, {
+    ...conditions, assessment_mode: "strict", include_operating_limits: false,
+  }, true, { failed_only: true });
+  assert.equal(preservedChoice.enrichment.job.id, pending.enrichment.job.id,
+    "Non-physical report/risk options must not requeue an unresolved candidate choice");
+  assert.equal(preservedChoice.enrichment.job.groups[0].status, "pending");
   const manuallyEdited = store.save(secondFile, pending.revision, [{ id: secondRequest.groups[0].targets[0], key: "acc_total", value: 0.02 }]);
   const approved = research.approve(secondFile, manuallyEdited.revision, [{ group_id: secondRequest.groups[0].id, candidate_index: 1 }]);
   assert.equal(approved.enrichment.job.groups[0].selected_candidate, 1);

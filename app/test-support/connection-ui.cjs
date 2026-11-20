@@ -138,7 +138,9 @@ async function run(win) {
     assert.equal(confirmed.engine_health, "PASS");
     await until(async () => !(await view()).waiting);
     await evaluate('document.getElementById("pdf-modal").style.display="none"');
-    if (process.argv.includes("--document-only")) await require("./parameter-workflow.cjs").verifyDocuments(win, root, fixtureImage);
+    if (process.argv.includes("--automatic-assessment")) await require("./automatic-assessment.cjs")(win, root);
+    else if (process.argv.includes("--scoped-research-only")) await require("./parameter-workflow.cjs").verifyScopedResearch(win, root, fixtureImage);
+    else if (process.argv.includes("--document-only")) await require("./parameter-workflow.cjs").verifyDocuments(win, root, fixtureImage);
     else await require("./parameter-workflow.cjs")(win, root, fixtureImage);
     await until(async () => (await view()).badge.includes("就绪"));
     const status = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));

@@ -112,6 +112,7 @@ class AnalysisIssue:
     component_ref: str = ""
     parameter_keys: list[str] = field(default_factory=list)
     parameter_diagnostics: list[dict] = field(default_factory=list)
+    severity: str = "unassessed"
 
 
 class AnalysisResults(dict[str, list["TPResult"]]):
@@ -123,13 +124,14 @@ class AnalysisResults(dict[str, list["TPResult"]]):
 class AnalysisUnavailable(ValueError):
     def __init__(self, code: str, reason: str, *, scope: str = "component",
                  component_ref: str = "", parameter_keys: list[str] | None = None,
-                 parameter_diagnostics: list[dict] | None = None):
+                 parameter_diagnostics: list[dict] | None = None, severity: str = "unassessed"):
         super().__init__(reason)
         self.code = code
         self.scope = scope
         self.component_ref = component_ref
         self.parameter_keys = list(parameter_keys or [])
         self.parameter_diagnostics = list(parameter_diagnostics or [])
+        self.severity = severity
 
 
 def verified_source(source: dict | None) -> bool:
@@ -202,6 +204,32 @@ def source_covers_conditions(source: dict | None, part: str, temp_min: float, te
     return not source_validation_issues(source, part, temp_min, temp_max, load_a, input_rail, requires_load, requires_input)
 
 
+def reference_source_reason(source: dict | None, part: str, key: str,
+                            load_a: float | None = None, input_rail=None) -> str:
+    if not isinstance(source, dict):
+        return ""
+    if source.get("origin") == "user-edit" and source.get("kind") == "proposal":
+        return "工程师调整值未经资料验证，仅作参考估算"
+    if (source.get("origin") != "online" or source.get("official") is not True or
+            str(source.get("matched_part", "")).strip().upper() != part.strip().upper() or
+            source.get("kind") != "datasheet" or source.get("limit_type") not in {"typical", "guaranteed"} or
+            not str(source.get("url", "")).startswith("https://") or
+            not all(source.get(field) for field in ["reference", "revision", "page", "quote"])):
+        return ""
+    finite = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    maximum_load = source.get("load_max_a")
+    if finite(maximum_load) and finite(load_a) and load_a > maximum_load:
+        return ""
+    if input_rail is not None and key != "dropout_max_v":
+        low, high = source.get("vin_min_v"), source.get("vin_max_v")
+        if finite(low) and input_rail.v_min < low or finite(high) and input_rail.v_max > high:
+            return ""
+    method = "使用资料中的典型值" if source.get("limit_type") == "typical" else "使用资料中特定测试条件的数值"
+    if key == "dropout_max_v" and finite(maximum_load) and finite(load_a) and load_a < maximum_load:
+        method += f"，以 {maximum_load:g} A 测试点压差作较小负载 {load_a:g} A 的保守参考"
+    return method + "；未获得本次完整工况保证，不作为验证通过结论"
+
+
 def parameter_unavailable(component: Component, key: str, value, temp_min: float, temp_max: float,
                           load_a: float | None = None, input_rail=None,
                           requires_load: bool = False, requires_input: bool = False,
@@ -242,6 +270,8 @@ class TPResult:
     warnings: list[str] = field(default_factory=list)      # 如裕量不足
     source_id: str = ""
     block_id: str = ""
+    quality: str = "supported"
+    assumptions: list[str] = field(default_factory=list)
 
     @property
     def eva_err_pct(self) -> float:
@@ -257,3 +287,4 @@ class RailRange:
     nominal: float
     v_min: float
     v_max: float
+    assumptions: list[str] = field(default_factory=list)

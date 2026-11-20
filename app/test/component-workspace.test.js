@@ -3,10 +3,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { WorkspaceStore } = require("../workspace-store");
+const { WorkspaceStore, renderAssessmentReport } = require("../workspace-store");
 const { createWorkspace, components, properties, editProperty, effectiveExtraction,
   beginRun, completeRun, compareRuns, calculationProperties, issueScope, moduleDiagnostics,
-  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary } = require("../component-workspace");
+  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary } = require("../component-workspace");
 
 function extraction() {
   return { source_image: "board", blocks: [{ id: "B1", topology: "buck_adj", source_id: "S1",
@@ -15,6 +15,30 @@ function extraction() {
       { ref: "U5A", part: "LMC660", locations: [{ source_id: "S2", bbox: [1, 2, 3, 4] }] }],
     test_points: [] }], inventory: [{ ref: "U5B", part: "LMC660", source_id: "S2" }] };
 }
+
+test("first pass copies known values into a marked scenario without changing actual inputs or guessing loads", () => {
+  const model = extraction();
+  model.blocks[0].input_net = "24V";
+  model.blocks.push({ id: "B2", topology: "ldo_fixed", source_id: "S1", input_net: "VIN_UNKNOWN", output_net: "OUT2", components: [] },
+    { id: "B3", topology: "ldo_fixed", source_id: "S1", input_net: "5V", output_net: "OUT3", components: [] });
+  model.connections = [{ id: "pending", status: "pending", from: { block_id: "B1" }, to: { block_id: "B3" } }];
+  const workspace = createWorkspace(model);
+  const original = JSON.stringify(workspace);
+  const settings = conditionSettings(workspace, { mode: "automatic" });
+  const run = beginRun(workspace, settings);
+  assert.deepEqual(run.trial.inputs.map(input => input.block_id), ["B1"]);
+  assert.equal(run.extraction.external_inputs[0].source.verified, false);
+  assert.equal(run.extraction.external_inputs[0].nominal, 24);
+  assert.equal(run.settings.tempMax, "");
+  assert.equal(run.settings.load, "");
+  assert.equal(JSON.stringify(workspace), original);
+  assert.equal(beginRun(workspace, { ...settings, mode: "strict" }).trial, undefined);
+  const actual = editCondition(workspace, "temperature", { tempMin: 6, tempMax: 20 },
+    { kind: "project", verified: true, reference: "Fixture project temperature" });
+  const withActual = beginRun(actual, conditionSettings(actual, { mode: "automatic", tempMin: 6, tempMax: 20 }));
+  assert.equal(withActual.trial.temperature, undefined, "A user-recorded range must not be replaced by a trial");
+  assert.equal(withActual.settings.tempMin, "6");
+});
 
 test("BOM rows bind exact references and preserve original values and conflicts", () => {
   const workspace = createWorkspace(extraction(), { rows: [{ id: "row1", refs: ["R2", "R4"],
@@ -80,7 +104,9 @@ test("archive workspace persists resets, rejects stale saves and reports only co
   const resistor = components(workspace)[0];
   workspace = store.save(file, workspace.revision, [{ id: resistor.id, key: "value", value: 4300 }]);
   assert.throws(() => store.save(file, 0, []), /版本|变化/);
-  workspace = await store.analyze(file, workspace.revision, { mode: "strict" }, async () => ({ _analysis_status: "unavailable", _issues: [] }));
+  workspace = await store.analyze(file, workspace.revision, { mode: "strict" }, async () => ({
+    _analysis_status: "partial", _issues: [], B1: [{ tp_id: "TP1", nominal: 5 }],
+  }));
   const firstId = workspace.runs[0].id;
   workspace = store.save(file, workspace.revision, [{ id: resistor.id, key: "value", value: 4700 }]);
   const report = store.report(file, firstId);
@@ -91,6 +117,146 @@ test("archive workspace persists resets, rejects stale saves and reports only co
   assert.equal(fs.readdirSync(directory).some(name => name.startsWith(".running-")), false);
   assert.equal(fs.readFileSync(file, "utf8"), original);
   assert.throws(() => store.load(path.join(root, "..", "extraction.json")));
+});
+
+test("engine checks without TP values retain diagnostics without consuming analysis rounds", async context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-readiness-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "123456abcdef");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "extraction.json");
+  const original = JSON.stringify(extraction());
+  fs.writeFileSync(file, original);
+  const store = new WorkspaceStore(root);
+  const issue = { block_id: "B1", scope: "project", code: "unverified_parameters",
+    reason: "分析温度范围及其来源尚未确认" };
+  const checked = await store.analyze(file, 0, { mode: "strict" }, async () => ({
+    _analysis_status: "unavailable", _issues: [issue], B1: [],
+  }));
+  assert.equal(checked.runs.length, 0);
+  assert.equal(checked.check.kind, "check");
+  assert.equal(checked.check.number, undefined);
+  assert.deepEqual(checked.check.results._issues, [issue]);
+  assert.equal(checked.check.revision, 0);
+  assert.equal(store.load(file).check.id, checked.check.id);
+  assert.throws(() => store.report(file, checked.check.id), /已完成的分析轮次/);
+
+  const partial = { _analysis_status: "partial", _issues: [issue],
+    B1: [], B2: [{ tp_id: "TP2", nominal: 3.3, eva_min: 3.2, eva_max: 3.4 }] };
+  const calculated = await store.analyze(file, 0, { mode: "strict" }, async () => partial);
+  assert.equal(calculated.runs.length, 1, "A partially calculable board must not be blocked by another branch");
+  assert.equal(calculated.runs[0].number, 1);
+  assert.equal(calculated.check, undefined);
+  const saved = JSON.stringify(calculated.runs);
+  const checkedAgain = await store.analyze(file, 0, { mode: "strict" }, async () => ({
+    _analysis_status: "unavailable", _issues: [issue], B1: [],
+  }));
+  assert.equal(JSON.stringify(checkedAgain.runs), saved, "A later check must preserve previously computed history");
+  const checkId = checkedAgain.check.id;
+  await assert.rejects(() => store.analyze(file, 0, { mode: "strict" }, async () => {
+    throw new Error("validation engine failure");
+  }), /validation engine failure/);
+  assert.equal(store.load(file).check.id, checkId);
+  assert.equal(JSON.stringify(store.load(file).runs), saved);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.equal(fs.readdirSync(directory).some(name => name.startsWith(".running-")), false);
+});
+
+test("automatic delivery persists risk-only assessments without inventing voltage rounds", async context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-assessment-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "abcdef123456");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "extraction.json");
+  const original = JSON.stringify(extraction());
+  fs.writeFileSync(file, original);
+  const store = new WorkspaceStore(root);
+  const risk = { block_id: "B1", code: "output_current_rating_exceeded", severity: "risk",
+    reason: "Synthetic fixture actual load 2 A exceeds rated 0.5 A", parameter_diagnostics: [{
+      key: "iout_max_a", source: { reference: "Synthetic fixture rating p1" },
+      checks: [{ code: "load_exceeds_rating", actual: 2, documented: 0.5, unit: "A" }],
+    }] };
+  const missing = { block_id: "B2", code: "unsupported_model", reason: "Synthetic model not supported" };
+  const checked = await store.analyze(file, 0, { mode: "automatic", load: "2" }, async () => ({
+    _analysis_status: "unavailable", _issues: [risk, missing], B1: [], B2: [],
+  }));
+  const saved = fs.readFileSync(path.join(directory, "workspace.json"), "utf8");
+  const delivered = store.deliver(file, checked.check.id);
+  assert.equal(delivered.summary.supported.length, 0);
+  assert.equal(delivered.summary.reference.length, 0);
+  assert.equal(delivered.summary.risks.length, 1);
+  assert.equal(delivered.summary.unassessed.length, 1);
+  assert.match(delivered.content, /实际负载 2 A；器件额定输出 0.5 A/);
+  assert.match(delivered.content, /Synthetic fixture rating p1/);
+  assert.match(delivered.content, /共用负载：2 A/);
+  assert.doesNotMatch(delivered.content, /"load":/);
+  assert.equal(fs.readFileSync(delivered.path, "utf8"), delivered.content);
+  assert.equal(store.load(file).runs.length, 0);
+  assert.equal(fs.readFileSync(path.join(directory, "workspace.json"), "utf8"), saved);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.throws(() => store.report(file, checked.check.id), /已完成的分析轮次/);
+  assert.throws(() => store.deliver(file, "obsolete-snapshot"), /评估快照已变化/);
+});
+
+test("assessment summaries keep reference assumptions and concrete unavailable conditions separate", () => {
+  const snapshot = { settings: { mode: "automatic" }, extraction: extraction(), results: {
+    B1: [{ tp_id: "TP1", quality: "supported", eva_min: 4.9, eva_max: 5.1 }],
+    B2: [{ tp_id: "TP2", quality: "reference", eva_min: 3.2, eva_max: 3.4,
+      assumptions: ["Synthetic cited test point, not a full-envelope guarantee"] }],
+    _issues: [{ block_id: "B3", severity: "risk", reason: "Synthetic rated limit exceeded" },
+      { block_id: "B4", reason: "Source does not cover actual operating conditions",
+        parameter_diagnostics: [{ checks: [{ code: "load_uncovered", actual: 2, documented: [0.5, 0.5], unit: "A" }] }] },
+      { block_id: "B5", reason: "Wrong device", parameter_diagnostics: [{ checks: [
+        { code: "part_mismatch", actual: "ACTUAL-PART", documented: "OTHER-PART" },
+      ] }] }],
+  } };
+  const original = JSON.stringify(snapshot);
+  const summary = assessmentSummary(snapshot);
+  assert.deepEqual(summary.supported.map(point => point.tp_id), ["TP1"]);
+  assert.deepEqual(summary.reference.map(point => point.tp_id), ["TP2"]);
+  assert.deepEqual(summary.reference[0].assumptions, snapshot.results.B2[0].assumptions);
+  assert.equal(summary.risks.length, 1);
+  assert.match(summary.unassessed[0].explanation, /负载 2 A；该参数资料条件 0.5 A/);
+  assert.match(summary.unassessed[1].explanation, /当前型号 ACTUAL-PART，资料对应 OTHER-PART/);
+  assert.equal(JSON.stringify(snapshot), original);
+  const exploratory = assessmentSummary({ ...snapshot, settings: { mode: "exploratory" } });
+  assert.equal(exploratory.supported.length, 0);
+  assert.equal(exploratory.reference.length, 2);
+});
+
+test("engineering reports lead with actionable risks and keep technical provenance in a collapsed appendix", () => {
+  const model = { source_image: "synthetic-report", blocks: [
+    { id: "PWR_INTERNAL_5V", name: "Synthetic supply", output_net: "+5V",
+      topology: "ldo_fixed", components: [{ ref: "U8", role: "regulator", part: "SYNTHETIC-LDO" }] },
+    { id: "OK", output_net: "+3.3V", components: [] },
+    { id: "WAITING", output_net: "-5V", components: [] },
+  ] };
+  const snapshot = { number: 2, revision: 7, extraction: model, settings: {
+    mode: "strict", tempMin: "-40", tempMax: "85", load: "", conditionSources: {
+      temperature: { reference: "Internal fixture condition record" },
+    },
+  }, results: { OK: [{ tp_id: "TP1", net: "+3.3V", nominal: 3.3, eva_min: 3.2, eva_max: 3.4 }],
+    _issues: [{ block_id: "PWR_INTERNAL_5V", component_ref: "U8", severity: "risk",
+      code: "output_current_rating_exceeded", reason: "Synthetic rated limit exceeded",
+      parameter_diagnostics: [{ key: "iout_max_a", source: {
+        reference: "https://manufacturer.example/fixture.pdf", quote: "Synthetic explicit rating",
+      }, checks: [{ code: "load_exceeds_rating", actual: 2, documented: 0.5, unit: "A" }] }] },
+      { block_id: "WAITING", code: "upstream_unavailable", scope: "upstream", upstream_block_id: "PWR_INTERNAL_5V" }],
+  } };
+  const saved = JSON.stringify(snapshot);
+  const report = renderAssessmentReport(snapshot);
+  const body = report.content.split("<details>")[0];
+  assert.ok(body.indexOf("优先处理的问题") < body.indexOf("电压计算结果"));
+  for (const phrase of ["+5V 支路", "U8", "2 A", "0.5 A", "可能限流或掉压", "重新选型", "最坏情况电压范围", "3.2～3.4 V"]) {
+    assert.ok(body.includes(phrase), phrase);
+  }
+  assert.doesNotMatch(body, /conditionSources|parameter_sources|https:|PWR_INTERNAL|免责声明|iout_max_a/);
+  assert.equal((report.content.match(/^# /gm) || []).length, 1, "The raw report must not be concatenated onto the engineering summary");
+  assert.match(report.content, /<summary>附录/);
+  assert.match(report.content.split("<details>")[1], /https:\/\/manufacturer.example\/fixture.pdf/);
+  assert.equal(report.summary.risks.length, 1);
+  assert.equal(report.summary.unassessed.length, 1);
+  assert.equal(JSON.stringify(snapshot), saved);
 });
 
 test("component overrides resolve BOM conflicts and restore original not-fitted state", () => {
@@ -120,6 +286,76 @@ test("verification cannot silently apply to subsequently changed parameter value
   const changed = editProperty(workspace, resistor.id, "value", 4700);
   assert.equal(properties(changed, resistor.id).find(property => property.key === "verified").value, false);
   assert.equal(effectiveExtraction(changed).blocks[0].components[0].parameter_sources.value.kind, "proposal");
+});
+
+test("saving identical numeric values preserves evidence, version and explicit Reset intent", () => {
+  let workspace = createWorkspace(extraction());
+  const id = components(workspace).find(device => device.ref === "R2").id;
+  for (const [key, value] of Object.entries({ tol: 0.01, reference: "verified resistor data", verified: true })) {
+    workspace = editProperty(workspace, id, key, value);
+  }
+  const original = JSON.stringify(workspace);
+  const same = editProperty(workspace, id, "tol", Number("0.010"));
+  assert.equal(same.revision, workspace.revision);
+  assert.equal(JSON.stringify(same), original);
+  assert.equal(properties(same, id).find(field => field.key === "verified").value, true);
+  const reset = editProperty(same, id, "tol", undefined);
+  assert.ok(reset.revision > same.revision);
+  assert.ok(reset.enrichment.reset_fields[id].includes("tol"));
+  assert.equal(editProperty(reset, id, "tol", undefined).revision, reset.revision);
+  const changed = editProperty(workspace, id, "tol", 0.02);
+  const declined = editProperty(changed, id, "verified", false);
+  const restored = editProperty(declined, id, "tol", 0.01);
+  assert.equal(properties(restored, id).find(field => field.key === "verified").value, false,
+    "Explicitly declining stale evidence must not revive an old proof when a value is restored");
+});
+
+test("unchanged project choices are not rewritten but changed evidence still invalidates analysis", context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-noop-save-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "copilot_outbox", "123456abcdef");
+  fs.mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "extraction.json");
+  const model = extraction(); model.blocks[0].load_current_a = null;
+  fs.writeFileSync(file, JSON.stringify(model));
+  const store = new WorkspaceStore(root);
+  const source = { kind: "manual", verified: true, reference: "fixture project evidence" };
+  const choices = {
+    conditions: { temperature: { values: { tempMin: -40, tempMax: 85 }, source },
+      load: { values: { load: 0.02 }, source },
+      resistors: { values: { rTol: 0.01, tcr: 100, aging: 0.001 }, source } },
+    inputs: { B1: { nominal: 12, tolerance: 0.1, reference: "fixture supply", source } },
+    loads: { B1: null },
+  };
+  const first = store.save(file, 0, [], choices);
+  const workspaceFile = path.join(directory, "workspace.json");
+  const contents = fs.readFileSync(workspaceFile, "utf8");
+  fs.utimesSync(workspaceFile, 1000, 1000);
+  const timestamp = fs.statSync(workspaceFile).mtimeMs;
+  const same = store.save(file, first.revision, [], structuredClone(choices));
+  assert.equal(same.revision, first.revision);
+  assert.equal(fs.readFileSync(workspaceFile, "utf8"), contents);
+  assert.equal(fs.statSync(workspaceFile).mtimeMs, timestamp, "A no-op must not even rewrite the archive workspace");
+  const reordered = structuredClone(choices);
+  reordered.conditions.temperature.values = { tempMax: 85, tempMin: -40 };
+  assert.equal(store.save(file, same.revision, [], reordered).revision, same.revision);
+  const changed = structuredClone(choices);
+  changed.conditions.temperature.source.reference = "new fixture evidence";
+  const reviewed = store.save(file, same.revision, [], changed);
+  assert.ok(reviewed.revision > same.revision);
+  assert.equal(reviewed.conditions.temperature.values.tempMin, -40);
+  const assumed = store.save(file, reviewed.revision, [], {
+    conditions: { load: { values: { load: 0.02 }, source: { ...source, kind: "proposal" } } },
+  });
+  assert.ok(assumed.revision > reviewed.revision);
+  assert.equal(assumed.conditions.load.source.verified, false);
+});
+
+test("cosmetic numeric formatting does not mark equivalent run settings as changed", () => {
+  const common = { mode: "strict", tempMin: "-40", tempMax: "85", load: "0.02", rTol: "0.01", tcr: "100", aging: "0.001" };
+  assert.equal(sameSettings(common, { ...common, load: "0.0200", rTol: "1e-2" }), true);
+  assert.equal(sameSettings(common, { ...common, load: "0.03" }), false);
+  assert.equal(sameSettings(common, { ...common, conditionSources: { load: { verified: false } } }), false);
 });
 
 test("component types use local subtype fields and unsupported specifications stay descriptive", () => {
@@ -282,9 +518,9 @@ test("parameter actions distinguish filling a value from verifying an existing v
   const detail = parameterDiagnostics(workspace, issue)[0];
   assert.equal(detail.value, 100);
   assert.equal(detail.action, "source");
-  assert.match(detail.summary, /R4.*温漂系数.*数值已填写.*来源待核实/);
+  assert.match(detail.summary, /R4.*温漂系数.*数值已填写.*系统未取得保证依据/);
   assert.doesNotMatch(detail.summary, /tcr_ppm|缺项|缺少数值/);
-  assert.match(detail.action_label, /^核实/);
+  assert.match(detail.action_label, /^查看/);
   const missing = parameterDiagnostics(workspace, { ...issue, code: "missing_parameters", parameter_diagnostics: [
     { key: "tcr_ppm", value: null, state: "value_missing", checks: [] }] })[0];
   assert.equal(missing.action, "value");
@@ -343,6 +579,84 @@ test("analysis tasks keep confirmed project values separate from system-owned da
   assert.equal(summary.groups[0].checks.length, 1);
   assert.equal(summary.groups[0].checks[0].actual, 2);
   assert.equal(JSON.stringify(workspace), original);
+  const target = components(workspace).find(device => device.ref === "R4").id;
+  workspace.enrichment = { job: { status: "queued", groups: [{ query: { refs: ["R4"], missing: ["tcr_ppm"] } }],
+    pending_groups: [{ targets: [target], missing: ["tol"] }] } };
+  assert.equal(analysisSummary(workspace, run, run.settings).groups[0].searching, false,
+    "A different-field retry must not be presented as working on this parameter");
+  workspace.enrichment.job.pending_groups[0].missing = ["tcr_ppm"];
+  assert.equal(analysisSummary(workspace, run, run.settings).groups[0].searching, true);
+});
+
+test("next-step guidance separates user decisions, research and genuinely computed results", () => {
+  const source = values => ({ kind: "manual", verified: true, reference: "fixture project", values });
+  let workspace = createWorkspace({ source_image: "readiness-board", blocks: [{
+    id: "B1", topology: "ldo_fixed", input_net: "VIN", output_net: "OUT",
+    components: [{ ref: "U1", role: "regulator", part: "FIXTURE-LDO" }], test_points: [{ id: "TP1", net: "OUT" }],
+  }], external_inputs: [{ block_id: "B1", nominal: 12, tolerance: 0.1, reference: "fixture supply",
+    source: source({ nominal: 12, tolerance: 0.1 }) }] });
+  let settings = conditionSettings(workspace, { mode: "strict", tempMin: "", tempMax: "", load: "" });
+  assert.equal(nextStep(workspace, null, settings).stage, "conditions");
+  workspace = editCondition(workspace, "temperature", { tempMin: -40, tempMax: 85 },
+    { kind: "manual", reference: "fixture temperature", verified: true });
+  settings = conditionSettings(workspace, { mode: "strict", tempMin: "-40", tempMax: "85", load: "" });
+  const issue = { block_id: "B1", code: "missing_parameters", scope: "component",
+    component_ref: "U1", parameter_keys: ["acc_total"], reason: "missing guaranteed limits" };
+  const check = { ...beginRun(workspace, settings), kind: "check", results: {
+    _analysis_status: "unavailable", _issues: [issue], B1: [],
+  } };
+  workspace.check = check;
+  assert.equal(nextStep(workspace, check, settings).stage, "sources");
+  workspace.enrichment = { job: { status: "queued", total: 1, groups: [] } };
+  const querying = nextStep(workspace, check, settings);
+  assert.equal(querying.stage, "research");
+  assert.match(querying.system, /正在查询.*1 组/);
+  assert.equal(nextStep(workspace, check, settings, { researchState: "error" }).stage, "sources");
+  assert.match(nextStep(workspace, check, settings, { researchState: "ended" }).system, /已结束/);
+  workspace.enrichment.job = { status: "complete", groups: [] };
+  workspace.revision++;
+  const changed = nextStep(workspace, check, settings);
+  assert.equal(changed.stage, "analysis");
+  assert.match(changed.result, /尚未重新检查/);
+  assert.equal(changed.calculated, 0);
+  const run = { ...beginRun(workspace, settings), results: {
+    _analysis_status: "complete", B1: [{ tp_id: "TP1", nominal: 5 }],
+  } };
+  assert.equal(nextStep(workspace, run, settings).action, "report");
+  const historical = nextStep(workspace, run, settings, { historical: true });
+  assert.equal(historical.stage, "history");
+  assert.deepEqual(historical.user_tasks, []);
+  assert.equal(nextStep(workspace, run, settings, { busy: true }).stage, "checking");
+  const partial = { ...run, results: { ...run.results, _analysis_status: "partial", _issues: [{
+    block_id: "B1", code: "unsupported_model", scope: "model", reason: "fixture model unavailable",
+  }] } };
+  assert.equal(nextStep(workspace, partial, settings).stage, "partial");
+  assert.equal(nextStep(workspace, partial, settings).calculated, 1);
+  const automatic = { phase: "delivered" };
+  assert.equal(nextStep(workspace, partial, settings, { automatic }).stage, "delivered");
+  workspace.revision++;
+  assert.equal(nextStep(workspace, partial, settings, { automatic }).action, "automatic",
+    "An old automatic delivery cannot be presented as the current conclusion after a saved edit");
+});
+
+test("current-check evidence can be reviewed without manufacturing a numbered round", () => {
+  const model = extraction(); model.blocks[0].components[1].tcr_ppm = 100;
+  const workspace = createWorkspace(model);
+  workspace.check = { ...beginRun(workspace, { mode: "strict" }), kind: "check", results: { _issues: [{
+    block_id: "B1", component_ref: "R4", parameter_diagnostics: [{
+      key: "tcr_ppm", value: 100, state: "source_unverified",
+      checks: [{ code: "confirmation_missing" }],
+      conditions: { temp_min: -40, temp_max: 85, load_a: null, input_min_v: null, input_max_v: null },
+    }],
+  }] } };
+  const review = { run_id: workspace.check.id, device_id: components(workspace).find(device => device.ref === "R4").id,
+    key: "tcr_ppm", reference: "fixture guaranteed specification", guaranteed: true };
+  const originalCheck = JSON.stringify(workspace.check);
+  const reviewed = reviewParameter(workspace, review);
+  assert.equal(reviewed.runs.length, 0);
+  assert.equal(JSON.stringify(reviewed.check), originalCheck);
+  assert.equal(effectiveExtraction(reviewed).blocks[0].components[1].tcr_ppm, 100);
+  assert.throws(() => reviewParameter(reviewed, review), /变化/);
 });
 
 test("module diagnostics group shared root causes and trace actual upstream identifiers without changing a round", () => {

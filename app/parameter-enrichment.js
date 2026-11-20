@@ -1,56 +1,98 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { components, properties, calculationProperties } = require("./component-workspace");
+const { components, properties, calculationProperties, sameData } = require("./component-workspace");
 const { DatasheetCache, documentUrl } = require("./datasheet-cache");
 
 const clone = value => JSON.parse(JSON.stringify(value));
 const normalize = value => String(value || "").trim().toUpperCase().replace(/\s+/g, " ");
 const digest = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 12);
-const validSource = (source, conditions = {}) => source?.reference && source.verified !== false &&
-  ["schematic", "bom", "datasheet", "project", "manual"].includes(source.kind) &&
-  (source.origin !== "online" || Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) &&
+const loadSensitiveKeys = new Set(["acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "dcr_ohm", "vf_min", "vf_max"]);
+const powerKinds = new Set(["buck_adj", "ldo_fixed", "charge_pump_inverter"]);
+function validSource(source, conditions = {}, operating = {}) {
+  const load = Number.isFinite(operating.load_a) ? operating.load_a : conditions.load_current_a;
+  if (!source?.reference || source.verified === false ||
+      !["schematic", "bom", "datasheet", "project", "manual"].includes(source.kind) ||
+      source.kind === "manual" && source.verified !== true ||
+      ["assumed", "typical", "estimated", "unverified"].includes(source.confidence) || source.limit_type === "typical") return false;
+  if (source.origin !== "online") return true;
+  if (source.limit_type !== "guaranteed" ||
+      Object.hasOwn(operating, "part") && normalize(source.matched_part) !== normalize(operating.part)) return false;
+  if (operating.parameter_key === "iout_max_a") return source.spec_kind === "rated_limit" &&
+    source.official === true && source.verified === true && String(source.url || "").startsWith("https://") &&
+    Boolean(source.revision && source.page && source.quote);
+  return source.condition_scope === "full_operating_range" &&
+    Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) &&
     conditions.reference && source.temp_min <= conditions.temp_min && source.temp_max >= conditions.temp_max &&
-    (!source.load_sensitive || Number.isFinite(conditions.load_current_a) && source.load_min_a <= conditions.load_current_a && conditions.load_current_a <= source.load_max_a));
+    (!Object.hasOwn(operating, "part") || normalize(source.matched_part) === normalize(operating.part)) &&
+    (!(source.load_sensitive || operating.requires_load) || Number.isFinite(load) && source.load_min_a <= load && load <= source.load_max_a) &&
+    (!(source.input_sensitive || operating.requires_input) || operating.input_min_v == null && operating.input_max_v == null ||
+      Number.isFinite(operating.input_min_v) && Number.isFinite(operating.input_max_v) &&
+      source.vin_min_v <= operating.input_min_v && operating.input_max_v <= source.vin_max_v);
+}
 const officialDomains = { MICROCHIP: ["microchip.com"], "TEXAS INSTRUMENTS": ["ti.com"], TI: ["ti.com"],
   "ANALOG DEVICES": ["analog.com"], ADI: ["analog.com"], ST: ["st.com"], STMICROELECTRONICS: ["st.com"],
   NXP: ["nxp.com"], ONSEMI: ["onsemi.com"], NEXPERIA: ["nexperia.com"], VISHAY: ["vishay.com"],
   YAGEO: ["yageo.com"], MURATA: ["murata.com"], PANASONIC: ["panasonic.com"], TDK: ["tdk.com"],
   RENESAS: ["renesas.com"], INFINEON: ["infineon.com"], ROHM: ["rohm.com"], BOURNS: ["bourns.com"] };
 
-function buildQueries(workspace, conditions = {}) {
+function buildQueries(workspace, conditions = {}, scope = {}) {
+  const devices = components(workspace);
+  if (scope.device_id && !devices.some(device => device.id === scope.device_id)) throw new Error("未找到待查询器件");
+  if (scope.key && (!scope.device_id || !calculationProperties(workspace, scope.device_id)
+    .some(field => field.key === scope.key && field.engine && field.type === "number"))) throw new Error("本次查询字段不属于该器件计算模型");
   const groups = new Map();
-  for (const device of components(workspace)) {
-    const fields = calculationProperties(workspace, device.id).filter(field => field.engine && field.type === "number");
-    const missing = fields.filter(field => !(field.value === null && !field.conflict && conditions.reference &&
+  const assessment = workspace.check || workspace.runs.at(-1);
+  for (const device of devices) {
+    if (scope.device_id && device.id !== scope.device_id || scope.fields && !scope.fields.has(device.id)) continue;
+    const fields = calculationProperties(workspace, device.id).filter(field => field.engine && field.type === "number" &&
+      (!field.optional || conditions.assessment_mode === "automatic" ||
+        conditions.include_operating_limits === true || scope.key === field.key));
+    const allFields = properties(workspace, device.id);
+    const part = allFields.find(field => field.key === "part")?.value || "";
+    const kind = allFields.find(field => field.key === "kind")?.value;
+    const diagnosed = assessment?.revision === workspace.revision ? (assessment.results?._issues || [])
+      .filter(issue => normalize(issue.component_ref) === normalize(device.ref) &&
+        device.members.some(member => member.block_id === issue.block_id))
+      .flatMap(issue => issue.parameter_diagnostics || []).find(detail =>
+        detail.conditions?.temp_min === conditions.temp_min && detail.conditions.temp_max === conditions.temp_max)?.conditions : null;
+    const operating = { ...diagnosed, part };
+    const sourced = field => validSource(field.source, conditions, { ...operating,
+      parameter_key: field.key,
+      requires_load: loadSensitiveKeys.has(field.key), requires_input: powerKinds.has(kind) });
+    const missing = fields.filter(field => (!scope.key || scope.key === field.key) &&
+      (!scope.fields || scope.fields.get(device.id).has(field.key)) &&
+      !(field.value === null && !field.conflict && conditions.reference &&
       ["tol", "tcr_ppm", "aging"].includes(field.key) && Number.isFinite(conditions.bulk?.[field.key]) &&
       conditions.bulk[field.key] >= 0 && (field.key === "tcr_ppm" || conditions.bulk[field.key] < 1)) &&
       !Object.hasOwn(workspace.overrides[device.id] || {}, field.key) &&
       !workspace.enrichment?.reset_fields?.[device.id]?.includes(field.key) &&
-      (field.value === null || field.conflict || !validSource(field.source, conditions)));
+      (field.value === null || field.conflict || !sourced(field)));
     if (!missing.length) continue;
-    const allFields = properties(workspace, device.id);
     const row = workspace.bom.rows.find(row => row.refs.includes(device.ref) &&
       (!row.board_id || row.board_id === device.board));
-    const part = allFields.find(field => field.key === "part")?.value || "";
     const manufacturer = allFields.find(field => field.key === "manufacturer")?.value || row?.manufacturer || row?.manufacturer_name || row?.properties.manufacturer || "";
     const packageName = allFields.find(field => field.key === "package")?.value || "";
     const required = fields.map(field => ({ key: field.key, label: field.label, unit: field.unit,
-      min: field.min, max: field.max }));
+      min: field.min, max: field.max, ...(field.optional ? { optional: true } : {}) }));
+    const { assessment_mode, include_operating_limits, ...queryConditions } = conditions;
     const identity = { part, manufacturer, package: packageName,
-      kind: allFields.find(field => field.key === "kind")?.value,
+      kind,
       description: String(row?.description || device.members[0]?.component.description || "").slice(0, 400),
-      known: Object.fromEntries(fields.filter(field => field.value !== null && !field.conflict && validSource(field.source, conditions))
-        .map(field => [field.key, field.value])), required, conditions };
+      known: Object.fromEntries(fields.filter(field => field.value !== null && !field.conflict && sourced(field))
+        .map(field => [field.key, field.value])), required, conditions: queryConditions };
     identity.search_terms = [manufacturer, part, identity.kind, packageName,
       ...Object.entries(identity.known).map(([key, value]) => `${value} ${required.find(field => field.key === key)?.unit || ""}`)].filter(Boolean);
-    const id = digest(identity);
-    if (!groups.has(id)) groups.set(id, { id, ...identity, missing: [], targets: [], refs: [] });
-    const query = groups.get(id);
+    const cacheId = digest(identity);
+    const groupKey = scope.device_id || scope.fields ? digest([cacheId, missing.map(field => field.key).sort()]) : cacheId;
+    if (!groups.has(groupKey)) groups.set(groupKey, { id: cacheId, cache_id: cacheId, ...identity, missing: [], targets: [], refs: [], operating_contexts: {} });
+    const query = groups.get(groupKey);
     query.targets.push(device.id); query.refs.push(device.ref);
+    if (diagnosed) query.operating_contexts[device.id] = clone(diagnosed);
     query.missing = Array.from(new Set([...query.missing, ...missing.map(field => field.key)]));
   }
-  return Array.from(groups.values());
+  return Array.from(groups.values()).map(query => scope.device_id || scope.fields
+    ? { ...query, id: digest([query.cache_id, [...query.targets].sort(), [...query.missing].sort()]) } : query);
 }
 
 function convert(value, unit, expected) {
@@ -68,12 +110,14 @@ function validateCandidate(query, candidate) {
   const parameters = {};
   const reasons = [];
   const domains = officialDomains[normalize(candidate.manufacturer)] || [];
-  if (!query.part || !query.manufacturer || normalize(query.part) !== normalize(candidate.part) ||
-      normalize(query.manufacturer) !== normalize(candidate.manufacturer) || candidate.match !== "exact") reasons.push("型号或厂家需要确认");
+  const identityMatches = Boolean(query.part && normalize(query.part) === normalize(candidate.part) &&
+    (!query.manufacturer || normalize(query.manufacturer) === normalize(candidate.manufacturer)) &&
+    candidate.match === "exact" && (!query.package || normalize(query.package) === normalize(candidate.package)));
+  if (!identityMatches) reasons.push("型号、厂家或封装有歧义");
   if (query.package && normalize(query.package) !== normalize(candidate.package)) reasons.push("封装需要确认");
   for (const [key, provided] of Object.entries(candidate.parameters || {})) {
     const field = query.required.find(field => field.key === key);
-    if (!field) throw new Error("不是当前模型所需参数: " + key);
+    if (!field || !query.missing.includes(key)) throw new Error("不是本次查询范围所需参数: " + key);
     const value = convert(provided.value, provided.unit, field.unit);
     if (field.min !== undefined && value < field.min || field.max !== undefined && value >= field.max) throw new Error("联网参数超出范围: " + key);
     if (["vref_nom", "vref_min", "vref_max"].includes(key) && value <= 0 || key === "vout_nom" && value === 0 ||
@@ -84,15 +128,26 @@ function validateCandidate(query, candidate) {
         typeof source.quote !== "string" || source.quote.trim().length < 10 || source.quote.length > 300) throw new Error("参数缺少可追溯规格书证据");
     const official = domains.some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
     const conditions = query.conditions || {};
-    const power = ["buck_adj", "ldo_fixed", "charge_pump_inverter"].includes(query.kind);
-    const loadSensitive = ["acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "dcr_ohm", "vf_min", "vf_max"].includes(key);
-    const inputCovered = !power || Number.isFinite(source.vin_min_v) && Number.isFinite(source.vin_max_v) && source.vin_min_v < source.vin_max_v;
-    const loadCovered = !loadSensitive || Number.isFinite(conditions.load_current_a) && Number.isFinite(source.load_min_a) && Number.isFinite(source.load_max_a) && source.load_min_a <= conditions.load_current_a && conditions.load_current_a <= source.load_max_a;
+    const power = powerKinds.has(query.kind);
+    const loadSensitive = loadSensitiveKeys.has(key);
+    const operating = query.targets.map(target => query.operating_contexts?.[target] || {});
+    const inputCovered = !power || Number.isFinite(source.vin_min_v) && Number.isFinite(source.vin_max_v) &&
+      source.vin_min_v < source.vin_max_v && operating.every(context =>
+        context.input_min_v == null && context.input_max_v == null ||
+        Number.isFinite(context.input_min_v) && Number.isFinite(context.input_max_v) &&
+        source.vin_min_v <= context.input_min_v && context.input_max_v <= source.vin_max_v);
+    const loadCovered = !loadSensitive || operating.every(context => {
+      const current = Number.isFinite(context.load_a) ? context.load_a : conditions.load_current_a;
+      return Number.isFinite(current) && Number.isFinite(source.load_min_a) && Number.isFinite(source.load_max_a) &&
+        source.load_min_a <= current && current <= source.load_max_a;
+    });
     const lifeCovered = key !== "aging" || Number.isFinite(conditions.service_life_years) && Number.isFinite(source.service_life_years) && source.service_life_years >= conditions.service_life_years;
-    const covered = inputCovered && loadCovered && lifeCovered && Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) && conditions.reference &&
+    const rated = key === "iout_max_a" && source.spec_kind === "rated_limit";
+    const covered = rated || inputCovered && loadCovered && lifeCovered && Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) && conditions.reference &&
       Number.isFinite(source.temp_min) && Number.isFinite(source.temp_max) &&
       source.temp_min <= conditions.temp_min && source.temp_max >= conditions.temp_max &&
       source.condition_scope === "full_operating_range";
+    if (key === "iout_max_a" && (!rated || value <= 0)) throw new Error("额定输出电流必须是资料明确列出的额定上限，不能使用参数测试电流");
     const guaranteed = provided.limit_type === "guaranteed" && official && covered && !["assumed", "typical", "unverified"].includes(source.confidence);
     if (!guaranteed) reasons.push(key + " 的保证范围或工况需要确认");
     if (query.known[key] !== undefined && query.known[key] !== value) reasons.push(key + " 与已有规格冲突");
@@ -106,36 +161,49 @@ function validateCandidate(query, candidate) {
     if (bounds[minimum] !== undefined && bounds[maximum] !== undefined && bounds[minimum] > bounds[maximum]) throw new Error("联网参数上下限颠倒");
   }
   if (!Object.keys(parameters).length) reasons.push("未找到可补充的计算参数");
-  return { ...clone(candidate), parameters, automatic: reasons.length === 0, reasons: Array.from(new Set(reasons)) };
+  return { ...clone(candidate), parameters, automatic: reasons.length === 0,
+    automatic_import: identityMatches && Object.keys(parameters).length > 0 &&
+      Object.values(parameters).every(parameter => parameter.source.official) &&
+      !reasons.some(reason => reason.includes("与已有规格冲突")),
+    reasons: Array.from(new Set(reasons)) };
 }
 
 function applyResult(workspace, query, candidate, confirmed = false) {
-  if (!candidate.automatic && !confirmed) throw new Error("候选尚未确认");
+  if (!candidate.automatic && !candidate.automatic_import && !confirmed) throw new Error("候选器件身份尚未确认");
   const next = clone(workspace);
   next.enrichment ||= { values: {}, reset_fields: {} };
   next.enrichment.values ||= {};
   for (const id of query.targets) {
     const fields = properties(workspace, id);
-    next.enrichment.values[id] ||= {};
+    const sourced = field => validSource(field.source, query.conditions, { ...query.operating_contexts?.[id],
+      parameter_key: field.key,
+      part: fields.find(field => field.key === "part")?.value,
+      requires_load: loadSensitiveKeys.has(field.key),
+      requires_input: powerKinds.has(fields.find(field => field.key === "kind")?.value) });
     for (const [key, value] of Object.entries(candidate.parameters)) {
       const current = fields.find(field => field.key === key);
-        if (!current || Object.hasOwn(workspace.overrides[id] || {}, key)) continue;
+        if (!current || !query.missing.includes(key) || workspace.enrichment?.reset_fields?.[id]?.includes(key) ||
+            Object.hasOwn(workspace.overrides[id] || {}, key)) continue;
         if (confirmed && ["value", "vout_nom", "vref_nom"].includes(key) && current.value !== null &&
-          validSource(current.source, query.conditions) && current.value !== value.value) throw new Error("候选标称值与已有规格不一致，请选择匹配器件");
-        if (!confirmed && current.value !== null && validSource(current.source, query.conditions)) continue;
+          sourced(current) && current.value !== value.value) throw new Error("候选标称值与已有规格不一致，请选择匹配器件");
+        if (current.value !== null && !current.conflict && sourced(current)) continue;
       const adopted = clone(value);
       if (confirmed && adopted.source.limit_type === "guaranteed" && adopted.source.conditions_covered) {
         adopted.source.verified = true; adopted.source.verification = "user-reviewed";
       }
+      next.enrichment.values[id] ||= {};
       next.enrichment.values[id][key] = adopted;
     }
-    if (!Object.hasOwn(workspace.overrides[id] || {}, "part")) {
+    if (!Object.hasOwn(workspace.overrides[id] || {}, "part") &&
+        (!query.part || !query.manufacturer || normalize(query.part) !== normalize(candidate.part) ||
+          normalize(query.manufacturer) !== normalize(candidate.manufacturer))) {
       const source = Object.values(candidate.parameters)[0]?.source || {};
+      next.enrichment.values[id] ||= {};
       next.enrichment.values[id].part = { value: candidate.part, source: { ...clone(source), kind: "datasheet", verified: confirmed || candidate.automatic } };
       next.enrichment.values[id].manufacturer = { value: candidate.manufacturer, source: { ...clone(source), kind: "datasheet", verified: confirmed || candidate.automatic } };
     }
   }
-  next.revision++;
+  next.revision += sameData(workspace.enrichment?.values || {}, next.enrichment.values) ? 0 : 1;
   return next;
 }
 
@@ -152,6 +220,29 @@ function atomic(file, value) {
       }
     }
   } finally { fs.rmSync(temporary, { force: true }); }
+}
+
+function cacheCandidates(file, candidates) {
+  if (!candidates.length) return;
+  let saved = [];
+  if (fs.existsSync(file)) {
+    try {
+      const record = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!Array.isArray(record.candidates)) throw new Error("Invalid parameter-cache candidates");
+      saved = record.candidates;
+    }
+    catch (error) { console.warn("Parameter cache cannot be merged:", path.basename(file), error.message); }
+  }
+  const identity = candidate => [candidate.manufacturer, candidate.part, candidate.package, candidate.match].map(normalize).join("|");
+  for (const candidate of candidates) {
+    const matches = saved.filter(previous => identity(previous) === identity(candidate));
+    const previous = matches[0];
+    if (matches.length === 1 && Object.entries(candidate.parameters || {}).every(([key, value]) =>
+      !previous.parameters?.[key] || sameData(previous.parameters[key], value))) {
+      saved[saved.indexOf(previous)] = { ...previous, ...candidate, parameters: { ...previous.parameters, ...candidate.parameters } };
+    } else if (!saved.some(previous => sameData(previous, candidate))) saved.push(candidate);
+  }
+  atomic(file, { candidates: saved, searched_at: new Date().toISOString() });
 }
 
 class DatasheetBroker {
@@ -292,45 +383,90 @@ class ParameterResearch {
       path.resolve(path.dirname(task.archive_file)) === path.resolve(directory) && fs.existsSync(path.join(this.inbox, task.fingerprint + ".request.json")));
   }
 
-  submit(file, revision, conditions, force = false) {
+  submit(file, revision, conditions, force = false, selection = {}) {
     let workspace = this.store.load(file);
     if (workspace.revision !== revision) throw new Error("参数版本已变化");
     const current = this.session();
     if (!current || current.state !== "open") throw new Error("请先连接当前 Copilot 对话");
     const previous = workspace.enrichment?.job;
-    if (previous?.status === "queued" && previous.session_id === current.session_id &&
-      fs.existsSync(path.join(this.inbox, previous.id + ".request.json")) || previous && !force && previous.status !== "queued") return workspace;
-    let groups = buildQueries(workspace, conditions);
+    if (!selection || typeof selection !== "object" || Array.isArray(selection) ||
+        Object.keys(selection).some(key => !["device_id", "key", "group_ids", "failed_only"].includes(key)) ||
+        selection.device_id !== undefined && (typeof selection.device_id !== "string" || !selection.device_id.trim()) ||
+        selection.key !== undefined && (typeof selection.key !== "string" || !selection.key.trim()) ||
+        selection.failed_only !== undefined && selection.failed_only !== true ||
+        selection.group_ids !== undefined && (!Array.isArray(selection.group_ids) || !selection.group_ids.length ||
+          selection.group_ids.length > 200 || selection.group_ids.some(id => typeof id !== "string" || !/^[0-9a-f]{12}$/.test(id)) ||
+          new Set(selection.group_ids).size !== selection.group_ids.length) ||
+        (selection.device_id || selection.key) && (selection.group_ids || selection.failed_only)) throw new Error("补参查询范围无效");
+    const monitorFile = path.join(this.inbox, ".status.json");
+    const monitor = fs.existsSync(monitorFile) ? JSON.parse(fs.readFileSync(monitorFile, "utf8")) : null;
+    const pending = previous?.status === "queued" && previous.session_id === current.session_id &&
+      fs.existsSync(path.join(this.inbox, previous.id + ".request.json"));
+    const failed = pending && monitor?.session_id === current.session_id && monitor.system_state === "error" &&
+      monitor.task_progress?.request_id === previous.id;
+    if (pending && !(force && failed)) {
+      if (force) throw new Error("资料查询仍在进行,不会重复创建查询任务");
+      return workspace;
+    }
+    if (previous && !force && previous.status !== "queued") return workspace;
+    const scope = { ...selection };
+    if (selection.group_ids || selection.failed_only) {
+      scope.fields = new Map();
+      const selected = selection.group_ids ? (previous?.groups || []).filter(group => selection.group_ids.includes(group.id))
+        : failed ? (this.jobs.get(previous.id)?.groups || []).map(query => ({ query, missing: query.missing }))
+        : buildQueries(workspace, conditions).map(query => ({ query, missing: query.missing }));
+      if (selection.group_ids && selected.length !== selection.group_ids.length) throw new Error("未找到待重试的查询组");
+      for (const group of selected) {
+        const keys = group.missing?.length ? group.missing : group.status === "missing" ? group.query.missing : [];
+        for (const target of group.query.targets) {
+          if (!scope.fields.has(target)) scope.fields.set(target, new Set());
+          for (const key of selection.group_ids && !keys.length ? group.query.missing : keys) {
+            const awaitingChoice = !selection.group_ids && !failed && (previous?.groups || []).some(earlier =>
+              earlier.status === "pending" && !earlier.stale && sameData(earlier.query.conditions, group.query.conditions) &&
+              earlier.query.targets.includes(target) && earlier.candidates.some(candidate => candidate.parameters[key]));
+            if (!awaitingChoice) scope.fields.get(target).add(key);
+          }
+        }
+      }
+    }
+    let groups = buildQueries(workspace, conditions, scope);
     fs.mkdirSync(this.cache, { recursive: true });
     const cached = [];
     for (const group of groups) {
-      if (force) continue;
-      const cacheFile = path.join(this.cache, group.id + ".json");
+      const cacheFile = path.join(this.cache, (group.cache_id || group.id) + ".json");
       if (!fs.existsSync(cacheFile)) continue;
       try {
         const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        for (const candidate of raw.candidates || []) {
-          const checked = validateCandidate(group, candidate);
-          if (checked.automatic) cached.push([group, checked]);
-        }
-      } catch {}
+        const checked = (raw.candidates || []).map(candidate => ({
+          ...candidate, parameters: Object.fromEntries(Object.entries(candidate.parameters || {}).filter(([key]) => group.missing.includes(key))),
+        })).filter(candidate => Object.keys(candidate.parameters).length)
+          .map(candidate => validateCandidate(group, candidate)).filter(candidate => candidate.automatic || candidate.automatic_import);
+        const candidates = checked.filter((candidate, index) => !checked.slice(0, index).some(previous => sameData(previous, candidate)));
+        if (candidates.length === 1) cached.push([group, candidates[0]]);
+      } catch (error) { console.warn("Parameter cache entry cannot be reused:", path.basename(cacheFile), error.message); }
     }
     if (cached.length) workspace = this.store.updateEnrichment(file, workspace.revision, next => {
       for (const [group, candidate] of cached) next = applyResult(next, group, candidate);
       return next;
     });
-    groups = buildQueries(workspace, conditions);
+    groups = buildQueries(workspace, conditions, scope);
     const id = crypto.randomBytes(6).toString("hex");
-    if (!groups.length) return this.store.updateEnrichment(file, workspace.revision, next => {
-      next.enrichment ||= { values: {}, reset_fields: {} };
-      next.enrichment.job = { id, status: "complete", groups: [], cached: cached.length, session_id: current.session_id };
-      return next;
-    }, false);
+    if (!groups.length) {
+      if (failed) { fs.rmSync(path.join(this.inbox, previous.id + ".request.json")); this.jobs.delete(previous.id); }
+      const complete = this.store.updateEnrichment(file, workspace.revision, next => {
+        next.enrichment ||= { values: {}, reset_fields: {} };
+        next.enrichment.job = { ...previous, id: previous?.id || id, status: "complete", groups: previous?.groups || [],
+          cached: (previous?.cached || 0) + cached.length, session_id: current.session_id,
+          notice: cached.length ? "已复用适用缓存,没有新增网络查询" : "当前范围没有可自动补充的缺项；手动覆盖和 Reset 项不会重查" };
+        return next;
+      }, false);
+      return complete;
+    }
     const directory = path.join(this.root, "parameter_lookup", id);
     fs.mkdirSync(directory, { recursive: true });
     const request = { type: "parameter_lookup", fingerprint: id, schema_version: 1,
       archive_file: file, base_revision: workspace.revision, session_id: current.session_id,
-      groups, cached: cached.length,
+      groups, cached: (previous?.cached || 0) + cached.length, scope: selection,
       sources: groups.map(group => ({ id: group.id, name: [group.manufacturer, group.part || group.kind].filter(Boolean).join(" / "), purpose: "lookup" })),
       output: path.relative(this.root, path.join(directory, "result.json")),
       document_protocol: { command: "wcca-session.ps1 -Mode Document", directory: path.relative(this.root, path.join(directory, "documents")),
@@ -338,13 +474,30 @@ class ParameterResearch {
         note: "Use the Document command with this session/request/dispatch/claim/source ID and official PDF URL. Cache is reused across project conditions. A document failure is a missing source, not a whole-task failure." },
       note: "Search official manufacturer documents in this same conversation. Search every missing identity; unknown identities become candidates, never guessed actual parts. Preserve target IDs. Return raw values with units, guaranteed/typical type, document URL/revision/page/quote, temperature and operating-condition coverage. Do not upload schematics/BOM or overwrite user values. Follow the parameter_lookup protocol." };
     atomic(path.join(directory, "task.json"), request);
-    workspace = this.store.updateEnrichment(file, workspace.revision, next => {
-      next.enrichment ||= { values: {}, reset_fields: {} };
-      next.enrichment.job = { id, status: "queued", session_id: current.session_id, groups: [],
-        total: groups.length, cached: cached.length, conditions };
-      return next;
-    }, false);
-    atomic(path.join(this.inbox, id + ".request.json"), request);
+    const requestFile = path.join(this.inbox, id + ".request.json");
+    try {
+      workspace = this.store.updateEnrichment(file, workspace.revision, next => {
+        next.enrichment ||= { values: {}, reset_fields: {} };
+        next.enrichment.job = { id, status: "queued", session_id: current.session_id, groups: previous?.groups || [],
+          total: groups.length, cached: request.cached, conditions, scope: selection,
+          pending_groups: groups.map(query => ({ id: query.id, refs: query.refs, targets: query.targets, missing: query.missing })) };
+        return next;
+      }, false);
+      atomic(requestFile, request);
+      if (failed) { fs.rmSync(path.join(this.inbox, previous.id + ".request.json")); this.jobs.delete(previous.id); }
+    } catch (error) {
+      const failures = [];
+      try { fs.rmSync(requestFile, { force: true }); } catch (cleanupError) { failures.push(cleanupError); }
+      try {
+        const latest = this.store.load(file);
+        if (latest.enrichment?.job?.id === id) this.store.updateEnrichment(file, latest.revision, next => {
+          if (previous) next.enrichment.job = clone(previous); else delete next.enrichment.job;
+          return next;
+        }, false);
+      } catch (cleanupError) { failures.push(cleanupError); }
+      if (failures.length) throw new AggregateError([error, ...failures], "补参请求发布失败且回滚不完整,请查看本机日志后重试");
+      throw error;
+    }
     this.jobs.set(id, request);
     return workspace;
   }
@@ -382,19 +535,23 @@ class ParameterResearch {
         const query = task.groups.find(group => group.id === row.id);
         if (!query || !Array.isArray(row.candidates) || row.candidates.length > 10 || groups.some(group => group.id === row.id)) throw new Error("联网候选组无效");
         const candidates = row.candidates.map(candidate => validateCandidate(query, candidate));
-        const automatic = !stale && candidates.length === 1 && candidates[0].automatic;
-        if (row.missing !== undefined && (!Array.isArray(row.missing) || row.missing.some(key => typeof key !== "string" || !query.required.some(field => field.key === key)))) throw new Error("缺参清单无效");
+        const automatic = !stale && candidates.length === 1 && (candidates[0].automatic || candidates[0].automatic_import);
+        if (row.missing !== undefined && (!Array.isArray(row.missing) || row.missing.some(key => typeof key !== "string" || !query.missing.includes(key)))) throw new Error("缺参清单超出本次查询范围");
         const missing = Array.from(new Set([...(row.missing || []), ...query.missing.filter(key => !candidates.some(candidate => candidate.parameters[key]))]));
-        groups.push({ id: row.id, query, candidates, missing, notes: typeof row.notes === "string" ? row.notes.slice(0, 1000) : "",
+        groups.push({ id: row.id, query, candidates, missing, stale, notes: typeof row.notes === "string" ? row.notes.slice(0, 1000) : "",
           adopted: automatic, selected_candidate: automatic ? 0 : null,
           status: automatic ? "applied" : candidates.length ? "pending" : "missing" });
-        atomic(path.join(this.cache, row.id + ".json"), { candidates: row.candidates, searched_at: new Date().toISOString() });
+        cacheCandidates(path.join(this.cache, (query.cache_id || row.id) + ".json"), row.candidates);
       }
       for (const query of task.groups) if (!groups.some(group => group.id === query.id)) groups.push({ id: query.id, query, candidates: [], missing: query.missing, status: "missing", adopted: false });
       const next = this.store.updateEnrichment(task.archive_file, workspace.revision, next => {
         for (const group of groups.filter(group => group.adopted)) next = applyResult(next, group.query, group.candidates[0]);
         next.enrichment ||= { values: {}, reset_fields: {} };
-        next.enrichment.job = { id, status: "complete", groups, session_id: current.session_id,
+        const retained = (next.enrichment.job?.groups || []).filter(previous => !groups.some(group =>
+          group.id === previous.id || previous.query.targets.every(target => group.query.targets.includes(target)) &&
+          previous.query.missing.every(key => group.query.missing.includes(key))))
+          .map(group => ({ ...group, stale: !sameData(group.query.conditions, task.groups[0]?.conditions) }));
+        next.enrichment.job = { id, status: "complete", groups: [...retained, ...groups], session_id: current.session_id, scope: task.scope,
           stale, cached: task.cached || 0, conditions: task.groups[0]?.conditions, completed_at: new Date().toISOString() };
         return next;
       }, groups.some(group => group.adopted));
@@ -408,14 +565,14 @@ class ParameterResearch {
   approve(file, revision, selections) {
     const workspace = this.store.load(file);
     const job = workspace.enrichment?.job;
-    if (!job || !Array.isArray(selections) || selections.length > (job.groups || []).length) throw new Error("没有可确认的联网建议");
+    if (!job || job.status !== "complete" || !Array.isArray(selections) || selections.length > (job.groups || []).length) throw new Error("没有可确认的已完成联网建议");
     if (!selections.length) return workspace;
     if (new Set(selections.map(selection => selection.group_id)).size !== selections.length) throw new Error("候选组重复");
     return this.store.updateEnrichment(file, revision, next => {
       for (const selection of selections) {
         const group = job.groups.find(group => group.id === selection.group_id);
         const candidate = group?.candidates?.[selection.candidate_index];
-        if (!candidate || group.adopted) throw new Error("候选不存在或已经采用");
+        if (!candidate || group.adopted || group.stale) throw new Error("候选不存在、已经采用或工况已变化,请重新查询");
         next = applyResult(next, group.query, candidate, true);
         const saved = next.enrichment.job.groups.find(item => item.id === group.id);
         saved.adopted = true; saved.status = "applied"; saved.selected_candidate = selection.candidate_index;

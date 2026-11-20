@@ -111,7 +111,49 @@ function Test-TaskLease($Request, $Status) {
         (([DateTimeOffset]$lease.expires_at) - ([DateTimeOffset]$lease.updated_at)).TotalSeconds -le 900
 }
 
-function Get-ConnectionState($Request) {
+function Get-AcceptanceDeadline($Progress) {
+    if ($null -ne $Progress.acceptance_deadline_at) { return [DateTimeOffset]$Progress.acceptance_deadline_at }
+    return ([DateTimeOffset]$Progress.started_at).AddSeconds(120)
+}
+
+function Get-DispatchRejection($Request, $Monitor, $TaskPath) {
+    if (-not $Request) { return 'STOPPED' }
+    if ($Monitor.session_id -ne $SessionId -or
+        $Monitor.task_progress.request_id -ne $RequestId -or $Monitor.task_progress.dispatch_id -ne $DispatchId -or
+        -not [IO.File]::Exists($TaskPath)) { return 'STALE_TASK' }
+    if ($Monitor.task_progress.error_code -eq 'CLAIM_EXPIRED') { return 'CLAIM_EXPIRED' }
+    if ($Monitor.system_state -ne 'extracting' -or
+        $Monitor.task_lease.request_file -ne ($RequestId + '.request.json') -or
+        -not (Test-TaskLease $Request $Monitor)) { return 'TASK_INACTIVE' }
+}
+
+function Write-DispatchRejection($Result) {
+    $reason = switch ($Result) {
+        'STOPPED' { 'No matching live application session.' }
+        'STALE_TASK' { 'The request was cancelled or a different dispatch is active.' }
+        'CLAIM_EXPIRED' { 'The takeover deadline passed. Retry explicitly in WCCA; do not reuse this dispatch.' }
+        'TASK_INACTIVE' { 'The matching dispatch is not awaiting processing or lacks a confirmed connection.' }
+        'CLAIM_BUSY' { 'Another progress write still owns this lock. No claim was recorded.' }
+    }
+    Write-Notification @{ result = $Result; session_id = $SessionId; request_id = $RequestId
+        dispatch_id = $DispatchId; message = $reason }
+}
+
+function Open-ProgressLock {
+    $lockPath = Join-Path $inbox '.task-progress.lock'
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            return [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch {
+            $cause = $_.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            if (($cause.HResult -band 0xffff) -notin @(32, 33)) { throw }
+            if ($attempt -lt 19) { [Threading.Thread]::Sleep(10) }
+        }
+    }
+}
+
+function Get-ConnectionState($Request, $Status = $null) {
     $confirmation = Read-Record (Join-Path $inbox '.copilot-confirmation.json')
     $confirmed = $confirmation -and $confirmation.protocol_version -eq 2 -and
         $confirmation.session_id -eq $Request.session_id -and $confirmation.confirmed_by -eq 'copilot' -and
@@ -119,7 +161,7 @@ function Get-ConnectionState($Request) {
         ([DateTimeOffset]$confirmation.confirmed_at) -le [DateTimeOffset]::UtcNow.AddSeconds(5)
     if (-not $confirmed) { return 'CONFIRM_REQUIRED' }
     $ack = Read-Record (Join-Path $inbox '.connection-ack.json')
-    $status = Read-Record (Join-Path $inbox '.status.json')
+    if (-not $Status) { $Status = Read-Record (Join-Path $inbox '.status.json') }
     if (-not $ack -or -not $status -or $ack.protocol_version -ne 2 -or $ack.stage -ne 'ready' -or
         $ack.session_id -ne $Request.session_id -or $status.session_id -ne $Request.session_id -or
         -not $ack.listener_id -or $ack.listener_id -ne $status.vscode_side.listener_id -or
@@ -148,7 +190,7 @@ try {
     $registrationDirectory = if ($env:WCCA_REGISTRY_ROOT) { $env:WCCA_REGISTRY_ROOT }
         else { Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'WCCA-Agent' }
     $registrationPath = Join-Path $registrationDirectory 'runtime.json'
-    $registration = Read-Record $registrationPath
+    $registration = if (-not $DataRoot -or $Mode -eq 'Prepare') { Read-Record $registrationPath } else { $null }
     if (-not $InstallationRoot) {
         if ($env:WCCA_HOME) { $InstallationRoot = $env:WCCA_HOME }
         else { $InstallationRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
@@ -249,17 +291,23 @@ try {
                 if ($monitor.session_id -eq $SessionId -and $monitor.system_state -eq 'extracting' -and
                     $progress.stage -eq 'awaiting_acceptance' -and $progress.request_id -match '^[0-9a-f]{12}$' -and
                     $progress.dispatch_id -and (Test-TaskLease $current $monitor) -and
+                    [DateTimeOffset]::UtcNow -lt (Get-AcceptanceDeadline $progress) -and
                     $lease.request_file -eq ($progress.request_id + '.request.json')) {
                     $taskPath = Join-Path $inbox $lease.request_file
                     $received = Read-Record (Join-Path $inbox ('.' + $progress.request_id + '.progress.json'))
                     $claimed = $received.session_id -eq $SessionId -and
                         $received.dispatch_id -eq $progress.dispatch_id -and $received.claim_id
-                    if (-not $claimed -and [IO.File]::Exists($taskPath) -and (Get-Session)) {
+                    if (-not $claimed -and [IO.File]::Exists($taskPath) -and
+                        (Get-ConnectionState $current $monitor) -eq 'PROCESSING' -and (Get-Session) -and
+                        [DateTimeOffset]::UtcNow -lt (Get-AcceptanceDeadline $progress)) {
                         Write-Notification @{
                             result = 'TRIGGER'; session_id = $SessionId; request_id = $progress.request_id
                             dispatch_id = $progress.dispatch_id; request_file = $taskPath
                             installation_root = $InstallationRoot; data_root = $DataRoot
-                            total_sources = $progress.total_sources; task_type = (Read-Record $taskPath).type
+                            total_sources = $progress.total_sources
+                            task_type = if ($progress.task_type) { $progress.task_type } else { (Read-Record $taskPath).type }
+                            acceptance_deadline_at = (Get-AcceptanceDeadline $progress).ToString('o')
+                            watch_detected_at = [DateTimeOffset]::UtcNow.ToString('o')
                         }
                         return
                     }
@@ -343,27 +391,36 @@ try {
             throw 'Task progress requires explicit session, request and dispatch identities.'
         }
         $taskPath = Join-Path $inbox ($RequestId + '.request.json')
-        $monitor = Read-Record (Join-Path $inbox '.status.json')
-        if (-not [IO.File]::Exists($taskPath) -or $monitor.session_id -ne $SessionId -or
-            $monitor.task_progress.request_id -ne $RequestId -or $monitor.task_progress.dispatch_id -ne $DispatchId -or
-            $monitor.system_state -ne 'extracting' -or
-            -not (Test-TaskLease $request $monitor)) {
-            throw 'Task was cancelled, replaced, expired or is not awaiting processing.'
-        }
-        $claimLock = $null
+        $monitorPath = Join-Path $inbox '.status.json'
+        $claimLock = Open-ProgressLock
+        if (-not $claimLock) { Write-DispatchRejection 'CLAIM_BUSY'; return }
         try {
-            $claimLock = [IO.File]::Open((Join-Path $inbox '.task-progress.lock'),
-                [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $current = Get-Session
+            $monitor = Read-Record $monitorPath
+            $rejected = Get-DispatchRejection $current $monitor $taskPath
+            if ($rejected) { Write-DispatchRejection $rejected; return }
             $progressPath = Join-Path $inbox ('.' + $RequestId + '.progress.json')
             $previous = Read-Record $progressPath
-            if ($Mode -eq 'Claim' -and $previous.dispatch_id -eq $DispatchId -and $previous.claim_id) {
-                [pscustomobject]@{ result = 'ALREADY_CLAIMED'; request_id = $RequestId } | ConvertTo-Json -Compress
-                return
-            }
-            if ($Mode -eq 'Progress' -and (-not $ClaimId -or $previous.dispatch_id -ne $DispatchId -or $previous.claim_id -ne $ClaimId)) {
+            $claimed = $previous.session_id -eq $SessionId -and $previous.request_id -eq $RequestId -and
+                $previous.dispatch_id -eq $DispatchId -and $previous.claim_id
+            if ($Mode -eq 'Claim') {
+                if ($claimed) {
+                    Write-Notification @{ result = 'ALREADY_CLAIMED'; request_id = $RequestId; dispatch_id = $DispatchId }
+                    return
+                }
+                if ([DateTimeOffset]::UtcNow -ge (Get-AcceptanceDeadline $monitor.task_progress)) {
+                    Write-DispatchRejection 'CLAIM_EXPIRED'; return
+                }
+                if ($monitor.task_progress.stage -ne 'awaiting_acceptance' -or
+                    (Get-ConnectionState $current $monitor) -ne 'PROCESSING') {
+                    Write-DispatchRejection 'TASK_INACTIVE'; return
+                }
+            } elseif (-not $claimed -or -not $ClaimId -or $previous.claim_id -ne $ClaimId) {
                 throw 'Progress does not belong to the active task claim.'
             }
             $task = Read-Record $taskPath
+            if (-not $task -or ($task.session_id -and $task.session_id -ne $SessionId) -or
+                ($task.fingerprint -and $task.fingerprint -ne $RequestId)) { Write-DispatchRejection 'STALE_TASK'; return }
             $allowedSources = if ($task.sources) { @($task.sources | ForEach-Object { $_.id }) } else { @('single') }
             if ($SourceId -and $SourceId -notin $allowedSources) { throw 'Source is not part of this task.' }
             $completed = @($previous.completed_sources | Where-Object { $_ })
@@ -375,16 +432,34 @@ try {
             if ($Stage -in @('linking_bom', 'building_model', 'publishing') -and $completed.Count -ne $allowedSources.Count) {
                 throw 'All submitted sources must be completed before building or publishing the joint model.'
             }
-            if (-not (Get-Session) -or -not [IO.File]::Exists($taskPath)) { throw 'Task ended while reporting progress.' }
+            $monitor = Read-Record $monitorPath
+            $rejected = Get-DispatchRejection (Get-Session) $monitor $taskPath
+            if ($rejected) { Write-DispatchRejection $rejected; return }
+            $now = [DateTimeOffset]::UtcNow
+            if ($Mode -eq 'Claim' -and $now -ge (Get-AcceptanceDeadline $monitor.task_progress)) {
+                Write-DispatchRejection 'CLAIM_EXPIRED'; return
+            }
+            $acceptedAt = if ($Mode -eq 'Claim') { $now.ToString('o') }
+                elseif ($previous.accepted_at) { $previous.accepted_at } else { $previous.updated_at }
             Write-Record $progressPath @{
                 protocol_version = 2; session_id = $SessionId; request_id = $RequestId
                 dispatch_id = $DispatchId; claim_id = $ClaimId; stage = $Stage
-                source_id = $SourceId; completed_sources = @($completed); updated_at = [DateTimeOffset]::UtcNow.ToString('o')
+                source_id = $SourceId; completed_sources = @($completed); updated_at = $now.ToString('o')
+                accepted_at = $acceptedAt
                 message = if ($Message) { $Message.Substring(0, [Math]::Min(500, $Message.Length)) } else { $Stage }
             }
-            [pscustomobject]@{ result = if ($Mode -eq 'Claim') { 'CLAIMED' } else { 'PROGRESS_RECORDED' }
-                claim_id = $ClaimId; request_id = $RequestId; stage = $Stage; completed = $completed.Count
-                total = $allowedSources.Count } | ConvertTo-Json -Compress
+            $receipt = @{ result = if ($Mode -eq 'Claim') { 'CLAIMED' } else { 'PROGRESS_RECORDED' }
+                session_id = $SessionId; request_id = $RequestId; dispatch_id = $DispatchId; claim_id = $ClaimId
+                stage = $Stage; completed = $completed.Count; total = $allowedSources.Count; accepted_at = $acceptedAt }
+            if ($Mode -eq 'Claim') {
+                $rejected = Get-DispatchRejection (Get-Session) (Read-Record $monitorPath) $taskPath
+                if ($rejected) { Write-DispatchRejection $rejected; return }
+                $receipt.request_file = $taskPath
+                $receipt.installation_root = $InstallationRoot
+                $receipt.data_root = $DataRoot
+                $receipt.task_type = if ($task.type) { $task.type } else { 'single' }
+            }
+            Write-Notification $receipt
             return
         } finally { if ($claimLock) { $claimLock.Dispose() } }
     }

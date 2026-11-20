@@ -27,8 +27,8 @@
 3. Copilot 读取图片,按下面的 schema 输出提取结果到
    `copilot_outbox/<fp>/extraction.json`(**先创建目录**),删除已处理的
   inbox 文件(`<fp>.png` 和 `<fp>.request.json`),然后由软件自动重新挂监听器
-4. Electron 监听 outbox,`<fp>/extraction.json` 出现即自动加载,
-   用户核对后点"运行 WCCA 分析"
+4. Electron 监听 outbox,`<fp>/extraction.json` 出现即自动加载并进入自动评估:
+   集中收集缺少的实际项目条件和连接选择,再由 Python 检查、查参、自动重算并保存分类评估报告。
 
 PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的 Copilot 按钮明确提交,
 单页产生一项单图请求,多页产生一项联合请求;积压按请求计数,不按页数计数。
@@ -80,7 +80,9 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
   完成当前任务并验证原会话仍有效后,当前对话再挂一次 Watch 等待下一项。
   Watch 使用文件变化等待,最长 8 小时,软件正常关闭、异常退出或会话替换即结束;
   输出使用 ASCII 安全 JSON,中文目录以 Unicode 转义传输,不经 CLI 标准输入转码。
-  当前对话读取通知后必须关闭本次 Watch 终端,再处理任务或重新挂载,不积累空终端。
+  `watch_detected_at` 是本地发现任务的时刻,不是 VS Code 将通知交给当前对话的时刻。
+  当前对话读取 `TRIGGER` 后直接 Claim,无需先 Inspect;释放已完成的 Watch 终端可与 Claim 并行或紧接在 Claim 后,
+  不要先清理终端、读取图纸或读取整套协议才认领。
   只按保存的通知终端 ID 清理,不终止启动软件的终端或其他用户终端。
   已有 VS Code 和登录 Copilot、企业策略一致为交付前提。工具审批仍由 VS Code 控制。
   从现有 Copilot 对话启动时必须传入 `--copilot-managed`,由当前对话完成握手,
@@ -119,35 +121,53 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
 
 用户在 Copilot 聊天中说「**开始监听**」或「**开启WCCA**」时,按精简 Skill
 同步调用会话入口 Prepare 和显式 Confirm,就绪后在当前对话异步挂一个 Watch。
-自动交接消息必须使用 Inspect 并携带原 session_id;旧会话只返回 STOPPED,
-不得通过 Prepare 意外重开软件。图纸处理时才读取本协议的完整 Schema。
+任务通知直接使用 Claim 核对原会话并认领;旧会话只返回 STOPPED,
+不得通过 Prepare 意外重开软件。认领成功后才读取本协议的完整 Schema 或原图。
 监听器默认轮询间隔 2 秒、总超时 8 小时;异常退出由宿主立即清除心跳并记录错误,
 不会无限重启。需要时由用户显式 Confirm 同次会话重连。
 
 ## 联网补参请求
 
 `type: parameter_lookup` 是当前档案计算所需的参数查询,不是图纸识别任务。
-软件在首次识别后自动提交一次缺参查询,也可由“联网补参”明确发起;
+默认自动评估在实际项目条件完整后提交一次缺参查询,也可由高级单步“联网补参”明确发起;
 仍用本次 session_id/request_id/dispatch_id 运行 Claim,只有 CLAIMED 才处理。
 `sources` 只是查询组及 ID,没有 image,不要重新读图或向用户索要逐项手填。
 
 - `groups` 含稳定组 ID、targets、已知型号/厂家/封装、公开 search_terms、模型 required 字段及 missing。
   只将公开型号/厂家/电气规格用于搜索,不上传 BOM/图纸,不查询板卡名、内部料号和位号。
+- 用户可限定当前器件、字段或缺失/失败组。必须使用本次 request 中的组 ID、targets 和 missing;
+  同规格的其他器件不一定属于本次范围。`required` 是模型定义,不是本次允许补回的字段清单。
+  candidates.parameters 与结果 missing 都不得超出本组请求的 missing;不要“顺手”发布其他参数。
+  operating_contexts 若存在,来自当前有效 Python 诊断,其中实际输入/独立负载也须覆盖;
+  不能只核对共用缺省负载而忽略该器件的实际工况。
+  软件优先使用仍适用的缓存,没有网络请求表示已复用资料或当前范围无需自动补参,不能伪造新的查询进度。
+  显式重试失败任务会生成新的请求/交接编号,旧请求和认领一经退休不能继续发布。
 - 优先厂家规格书。型号完整时核对完整型号、输出版本、封装和温度等级;
-  没有完整型号/厂家时也搜索候选,但 match 只能标 family/unknown,不得当成已确认实物。
+  完整已知料号与唯一官网厂家精确对应时,可以记录该厂家及官网依据,不必要求用户重复填写厂家。
+  型号不完整或不能唯一确定时仍搜索候选,match 标 family/unknown,不得把候选当成已确认实物。
 - 只查模型需要的 missing 字段。同规格器件一组处理,值保留原始单位;
   每个参数注明 guaranteed/typical、URL、版本、页码、短引用(10~300字符)及适用温度/输入/负载范围。
 - `condition_scope: full_operating_range` 只能用于确实覆盖所述完整包络的保证值。
   仅25度测试、典型曲线、指定某个负载点的值不能冒充全工况保证值。
   项目 conditions 未提供的负载、温度或寿命不能从经验补造,未找到字段留在 missing 中。
+- 自动评估可能请求可选字段 `iout_max_a`。只有文档明确规定的器件额定输出电流才能填写,
+  使用原始 `A/mA` 单位、`limit_type: guaranteed`、`source.spec_kind: rated_limit` 和明确额定值的短引用。
+  保留“正式分析”数值策略的自动流程也会查询此字段。请求包含它时应写入 candidates.parameters,
+  不要只在 notes 提及额定值,否则 Python 无法据此输出结构化风险。
+  某个压差/精度参数在 500mA 下测试,不证明器件额定输出就是 500mA;不得据此填额定值或判定超载。
+  找不到独立额定依据就保留 missing,不把它变成电压计算的强制缺参。
 - 查询每一组及发布前核验原会话/请求;每实际查完一组报告 source_complete 和该组 SourceId。
   全部完成后报告 building_model 和 publishing,原子写入 request.output 指定位置。
   你不要删除该查询 request,也不写 workspace.json 或修改原始 BOM/extraction。
   软件校验匹配认领回执后自动采用可靠项、保留待确认候选并结束请求。
-- 自动采用要求已知型号与厂家精确匹配、封装无歧义、官方保证参数和项目工况适用。
-  多个候选、典型值或条件不明的组由工程师集中确认;确认不会把典型值升级为保证值。
+- 唯一且精确匹配已知料号、封装无歧义的官网引用数据可自动导入,但导入不等于全部已核实。
+  软件逐字段保留保证/典型类型、引用和工况;Python 独立区分有据结果、参考估算和无法评估项。
+  有引用的典型值/测试点数据不要求工程师逐项批准,也不能被标成全工况保证。
+  多个合理候选或实际型号不明时才集中选择实物身份,不让用户代替系统逐条核对资料。
   所有手动覆盖优先。Reset 删除本档案补充值并回到最初识别值,不会默默再自动补回。
-  正式 Python 计算会重新核对在线参数的型号、温度、输入/负载包络,工况改变后旧值不能被误用。
+  正式 Python 计算仍重新核对在线参数的型号、温度、输入/负载包络。
+  自动模式仅在有引用且规则支持时提供附依据的参考估算,不会编造缺值、忽略已知超负载或修改项目条件。
+  同一次自动操作查询一波后交付剩余未评估项,不反复入队索要确认;查询失败须报告真实原因,不要写假结果。
 
 结果格式如下,所有数据必须来自实际查询,不能照抄示例数字:
 
@@ -206,14 +226,19 @@ PDF 弹窗只确认选择的页,不创建请求。关闭弹窗后由主界面的
 ### 实际接管与任务进度
 
 - 交接发送成功不等于助手已经接管。宿主首先记录 awaiting_acceptance,
-  当前对话必须使用通知中的 session_id、request_id 和 dispatch_id 运行会话入口 Claim。
-  只有返回 CLAIMED 才开始识别,保存 claim_id;重复消息返回 ALREADY_CLAIMED,不得再领取。
+  发布两分钟的 `acceptance_deadline_at`。当前对话使用通知中的 session_id、request_id、dispatch_id 和 data_root
+  直接运行会话入口 Claim;同一次调用检查应用身份、确认记录、任务和截止时间,不读原图或运行 Python。
+  只有返回 CLAIMED 才开始处理,使用返回的 request_file、task_type,保留 claim_id。
+  `ALREADY_CLAIMED` 不重复处理;`CLAIM_EXPIRED` 等待显式重试;`STALE_TASK` 不复用旧交接;
+  `STOPPED` 不重启应用。`TASK_INACTIVE`/`CLAIM_BUSY` 表示此次未认领,不得当作任务开始。
 - 认领和每次 Progress 都检查当前会话、进程身份、任务仍存在及交接编号;
   新任务的会话租期不检查处理时长,旧版本有限租期仅按旧格式兼容验证。
   Progress 还必须提供认领得到的 ClaimId。不得直接改 .status.json 或伪造 listener_alive。
 - Stage 依次反映实际动作:accepted、reading_sources、source_complete、linking_bom、building_model、publishing、error。
   每实际核查一页后报告 source_complete 和准确 SourceId;单图使用 single。
 - 两分钟没有接管确认时明确报错,原请求保留,由用户点击“重试识别”触发新交接编号;
+  临界时宿主只为正在写入的回执短暂等候,以原始 `accepted_at` 判定是否按时;
+  写入锁卡住也会明确超时,不会因此允许截止后发起认领。
   不调用 code chat 或新开对话。接管后只要会话和请求有效即可持续处理,无需续租或伪造心跳。
 - 等待阶段最多每 30 秒报告等待时长和已读来源数量,不编造进展。BOM/模型文件到达以及
   本地计算的开始/完成由软件自行记录。无接管或模型产物时不能把状态称为识别完成。
