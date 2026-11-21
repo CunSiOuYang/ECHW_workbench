@@ -109,6 +109,13 @@ body:not(.backend-waiting) #app-waiting { display: none; }
 #overlay-display option[hidden] { display: none; }
 .component-metadata { padding: 6px 0; border-bottom: 1px solid #e2e8f0; font-size: 12px; overflow-wrap: anywhere; }
 .component-metadata p { margin: 3px 0; }
+.component-supply-flow { margin: 7px 0; padding: 8px; border: 1px solid #bfdbfe; border-radius: 6px; background: #eff6ff; font-size: 12px; overflow-wrap: anywhere; }
+.component-supply-flow h3 { margin: 0 0 5px; font-size: 13px; color: #1e3a8a; }
+.component-supply-flow p { margin: 4px 0 0; line-height: 1.5; }
+.component-supply-row { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 5px; margin: 4px 0; line-height: 1.5; }
+.component-supply-row ul { margin: 0; padding: 0; list-style: none; }
+.component-supply-link, .component-supply-link:not(:disabled):hover { padding: 0; background: transparent; color: #1d4ed8; font: inherit; font-weight: 600; text-decoration: underline; }
+.component-supply-risk { color: #991b1b; }
 #parameter-research-dialog { width: min(780px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-sizing: border-box; overflow: auto; border: 1px solid #cbd5e1; border-radius: 4px; }
 #parameter-research-dialog h2 { font-size: 18px; margin: 0; }
 .research-group { padding: 12px 0; border-bottom: 1px solid #e2e8f0; overflow-wrap: anywhere; }
@@ -316,8 +323,12 @@ select { min-width: 0; padding: 6px; border: 1px solid #cbd5e1; border-radius: 4
   max-width: calc(100vw - 24px); max-height: min(660px, calc(100vh - 100px));
   overflow: auto; box-shadow: 0 5px 25px rgba(0,0,0,.18); padding: 12px;
 }
-.component-popover.pinned { right: 12px; left: auto !important; top: 78px !important; }
+#component-popover { width: 380px; max-height: min(660px, calc(100vh - 100px), var(--component-panel-room, 100vh)); }
 .component-popover-header { display: flex; align-items: center; gap: 6px; position: sticky; top: -12px; background: #fff; padding: 8px 0; z-index: 1; }
+#component-popover > .component-popover-header { cursor: grab; touch-action: none; user-select: none; }
+#component-popover.dragging > .component-popover-header { cursor: grabbing; }
+#component-popover.pinned > .component-popover-header { cursor: default; }
+#component-pin[aria-pressed="true"] { background: #dbeafe; color: #1d4ed8; }
 .component-popover-header strong { font-size: 16px; }
 .component-popover-header span { flex: 1; }
 .component-property { display: grid; grid-template-columns: minmax(0, 1fr) 30px; gap: 4px 8px; padding: 7px 0; border-top: 1px solid #e2e8f0; }

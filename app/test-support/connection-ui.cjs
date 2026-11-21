@@ -139,6 +139,7 @@ async function run(win) {
     await until(async () => !(await view()).waiting);
     await evaluate('document.getElementById("pdf-modal").style.display="none"');
     if (process.argv.includes("--automatic-assessment")) await require("./automatic-assessment.cjs")(win, root);
+    else if (process.argv.includes("--supply-flow-only")) await require("./supply-flow.cjs")(win, root);
     else if (process.argv.includes("--scoped-research-only")) await require("./parameter-workflow.cjs").verifyScopedResearch(win, root, fixtureImage);
     else if (process.argv.includes("--document-only")) await require("./parameter-workflow.cjs").verifyDocuments(win, root, fixtureImage);
     else await require("./parameter-workflow.cjs")(win, root, fixtureImage);

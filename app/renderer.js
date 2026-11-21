@@ -601,6 +601,7 @@ function applyZoom() {
   overlay.canvas.style.transform = "none";
   overlay.canvas.style.width = `${overlay.canvas.width * overlay.scale}px`;
   overlay.canvas.style.height = `${overlay.canvas.height * overlay.scale}px`;
+  if (window.WorkflowUI?.supplyOverlay(overlay)?.nodes.size) drawOverlay(overlay.hoverComp);
   window.WorkflowUI?.drawComparison();
 }
 
@@ -883,6 +884,7 @@ async function initOverlay() {
     else {
       clearIssueSelection();
       clearLocationSelection();
+      if (!target) window.WorkflowUI?.clearSupplyOverlay();
       drawOverlay(component);
     }
   });
@@ -1110,13 +1112,16 @@ function clearLocationSelection() {
 function focusOverlayLocation(location) {
   if (!location?.bbox) return;
   const wrapper = document.querySelector(".overlay-canvas-wrapper");
-  if (location.assessmentFocus && location.assessmentFocus === overlay.selectedLocation?.assessmentFocus) {
+  const assessment = location.assessmentFocus && location.assessmentFocus === overlay.selectedLocation?.assessmentFocus;
+  if (assessment || location.supplyFocus) {
     const [left, top, width, height] = location.bbox;
     wrapper.scrollLeft = Math.max(0, (left + width / 2) * overlay.scale - wrapper.clientWidth / 2);
     wrapper.scrollTop = Math.max(0, (top + height / 2) * overlay.scale - wrapper.clientHeight / 2);
     wrapper.scrollIntoView({ block: "nearest" });
-    location.assessmentFocus.flashUntil = Date.now() + 3000;
-    overlay.blinkOn = true;
+    if (assessment) {
+      location.assessmentFocus.flashUntil = Date.now() + 3000;
+      overlay.blinkOn = true;
+    }
     return;
   }
   overlay.hoverComp = overlay.components.find(component =>
@@ -1531,6 +1536,8 @@ function overlayTargetAt(event, view = overlay) {
   const contains = ([left, top, width, height]) => x >= left && x <= left + width && y >= top && y <= top + height;
   const smallest = boxes => boxes.filter(box => contains(box.bbox))
     .sort((a, b) => a.bbox[2] * a.bbox[3] - b.bbox[2] * b.bbox[3])[0];
+  const supply = view.supplyHits?.findLast(item => contains(item.bbox));
+  if (supply) return supply;
   const device = smallest(view.components.filter(component => component.role !== "connection"));
   if (device) return { component: device };
   const annotation = view.layers && (view.annotationHits || []).findLast(item => contains(item.bbox));
@@ -1547,6 +1554,7 @@ function drawOverlay(hoverComp = null, view = overlay) {
   ctx.clearRect(0, 0, view.canvas.width, view.canvas.height);
   ctx.drawImage(view.img, 0, 0);
   view.annotationHits = [];
+  view.supplyHits = [];
   const showIssues = !view.layers || view.layers.unavailable;
   const locatedRiskBlocks = new Set();
 
@@ -1649,6 +1657,8 @@ function drawOverlay(hoverComp = null, view = overlay) {
     ctx.fillText(label, labelLeft + 4, labelTop + 12);
     ctx.restore();
   }
+  const supply = window.WorkflowUI?.supplyOverlay(view);
+  if (supply?.nodes.size) drawSupplyOverlay(view, supply);
   const selectedLocation = view.selectedLocation;
   if (selectedLocation?.bbox && (!view.data.sources?.length || selectedLocation.source_id === view.sourceId)) {
     if (selectedLocation.assessmentFocus) drawAssessmentFocus(view, selectedLocation);
@@ -1663,6 +1673,137 @@ function drawOverlay(hoverComp = null, view = overlay) {
   }
   if (view === overlay && hoverComp && !window.WorkflowUI?.enabled) drawHoverDetails(hoverComp);
   if (view === overlay && window.WorkflowUI?.enabled) window.WorkflowUI.drawConnector();
+}
+
+function supplyRoute(boxes, canvasSize, obstacles, unit) {
+  let best = null;
+  for (const axis of [0, 1]) {
+    const far = axis + 2;
+    const other = 1 - axis;
+    const start = boxes[0];
+    const low = Math.min(...boxes.map(box => box[axis]));
+    const high = Math.max(...boxes.map(box => box[far]));
+    const lanes = [low - 20 * unit, high + 20 * unit, (low + high) / 2];
+    for (const box of boxes.slice(1)) {
+      if (start[far] < box[axis]) lanes.push((start[far] + box[axis]) / 2);
+      if (box[far] < start[axis]) lanes.push((box[far] + start[axis]) / 2);
+    }
+    for (const lane of new Set(lanes)) {
+      if (lane < 5 * unit || lane > canvasSize[axis] - 5 * unit ||
+          boxes.some(box => lane > box[axis] - 2 * unit && lane < box[far] + 2 * unit)) continue;
+      const xy = (a, b) => axis ? [b, a] : [a, b];
+      const ports = boxes.map(box => {
+        const along = (box[other] + box[other + 2]) / 2;
+        const end = lane < box[axis] ? box[axis] : box[far];
+        return { along, onLane: xy(lane, along), onBox: xy(end, along) };
+      });
+      const alongs = ports.map(port => port.along);
+      const from = xy(lane, Math.min(...alongs)), to = xy(lane, Math.max(...alongs));
+      const segments = [[from, to], ...ports.map(port => [port.onLane, port.onBox])];
+      let penalty = 0;
+      for (let i = 0; i < segments.length; i++) {
+        const [[x1, y1], [x2, y2]] = segments[i];
+        if (x1 === x2 && y1 === y2) continue;
+        for (const box of obstacles) {
+          if (box === boxes[i - 1]) continue;
+          const [left, top, right, bottom] = box;
+          if (Math.max(x1, x2) > left && Math.min(x1, x2) < right &&
+              Math.max(y1, y2) > top && Math.min(y1, y2) < bottom) penalty++;
+        }
+      }
+      const length = segments.reduce((total, [[x1, y1], [x2, y2]]) => total + Math.abs(x2 - x1) + Math.abs(y2 - y1), 0);
+      const cost = length + penalty * (canvasSize[0] + canvasSize[1]);
+      if (!best || cost < best.cost) best = { ports, from, to, cost };
+    }
+  }
+  return best;
+}
+
+function drawSupplyOverlay(view, { nodes, edges, jumps }) {
+  const { ctx, canvas, scale } = view;
+  const unit = 1 / scale;
+  const blue = "#1d4ed8", gray = "#64748b";
+  const outline = ([x, y, w, h], gap) => [Math.max(1, x - gap), Math.max(1, y - gap),
+    Math.min(canvas.width - 1, x + w + gap), Math.min(canvas.height - 1, y + h + gap)];
+  const boxes = new Map([...nodes].map(([id, node]) => [id, outline(node.bbox, (node.current || node.focused ? 5 : 3) * unit)]));
+  const obstacles = [...boxes.values(), ...view.components.filter(item => validOverlayBox(item.bbox))
+    .map(item => outline(item.bbox, 0))];
+  const groups = new Map();
+  for (const edge of edges) {
+    const key = JSON.stringify([edge.from, edge.net]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(edge);
+  }
+  const tags = [];
+  ctx.save();
+  ctx.lineJoin = "round";
+  const stroke = (points, blocked, width = 2) => {
+    ctx.beginPath();
+    points.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = (width + 2) * unit; ctx.setLineDash([]); ctx.stroke();
+    ctx.strokeStyle = blocked ? gray : blue; ctx.lineWidth = width * unit;
+    ctx.setLineDash(blocked ? [5 * unit, 4 * unit] : []); ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  for (const group of groups.values()) {
+    const { from, net } = group[0];
+    const route = supplyRoute([boxes.get(from), ...group.map(edge => boxes.get(edge.to))], [canvas.width, canvas.height], obstacles, unit);
+    if (!route) continue;
+    const [origin, ...branches] = route.ports;
+    const blocked = group.every(edge => edge.blocked);
+    stroke([origin.onBox, origin.onLane], blocked);
+    stroke([route.from, route.to], blocked);
+    for (const [i, port] of branches.entries()) {
+      const dimmed = group[i].blocked;
+      stroke([port.onLane, port.onBox], dimmed);
+      const [x, y] = port.onBox;
+      const dx = Math.sign(x - port.onLane[0]) * unit, dy = Math.sign(y - port.onLane[1]) * unit;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x - dx * 8 + dy * 4, y - dy * 8 - dx * 4);
+      ctx.lineTo(x - dx * 8 - dy * 4, y - dy * 8 + dx * 4);
+      ctx.fillStyle = dimmed ? gray : blue; ctx.fill();
+    }
+    tags.push({ text: `${net}${blocked ? " · 受阻" : ""}`, x: origin.onLane[0] + 5 * unit,
+      y: origin.onLane[1] + 4 * unit, color: blocked ? gray : blue });
+  }
+  const jumpRows = new Map();
+  for (const { id, label, blocked, locate } of jumps) {
+    const [left, top, right, bottom] = boxes.get(id);
+    const row = jumpRows.get(id) || 0;
+    jumpRows.set(id, row + 1);
+    const steps = (row + 1) * 19 * unit;
+    tags.push({ text: `${label} ↗`, x: right + 5 * unit,
+      y: bottom + steps < canvas.height ? bottom + steps - 16 * unit : top - steps,
+      color: blocked ? gray : blue, locate });
+  }
+  for (const [id, node] of nodes) {
+    const [left, top, right, bottom] = boxes.get(id);
+    const strong = node.current || node.focused;
+    const color = node.status === "risk" ? "#dc2626" : node.status === "blocked" ? gray : blue;
+    stroke([[left, top], [right, top], [right, bottom], [left, bottom], [left, top]], node.status === "blocked", strong ? 3 : 2);
+    if (color !== blue && node.status !== "blocked") {
+      ctx.strokeStyle = color; ctx.lineWidth = (strong ? 3 : 2) * unit;
+      ctx.strokeRect(left, top, right - left, bottom - top);
+    }
+    const suffix = node.status === "blocked" ? " · 受阻" : node.status === "risk" ? " · 风险" : "";
+    tags.push({ text: (node.hasDeviceBox ? node.label : `${node.label} 支路`) + suffix,
+      x: left, y: top >= 19 * unit ? top - 19 * unit : bottom + 3 * unit, color, strong });
+  }
+  // Cross-page tags are drawn last so their hit areas match the visible link.
+  for (const { text, x, y, color, strong, locate } of tags.sort((a, b) => Boolean(a.locate) - Boolean(b.locate))) {
+    ctx.font = `${strong ? "bold " : ""}${11 * unit}px sans-serif`;
+    const width = Math.min(ctx.measureText(text).width + 10 * unit, canvas.width);
+    const height = 16 * unit;
+    const left = Math.max(0, Math.min(x, canvas.width - width));
+    const top = Math.max(0, Math.min(y, canvas.height - height));
+    ctx.fillStyle = strong || locate ? color : "#fff";
+    ctx.fillRect(left, top, width, height);
+    ctx.fillStyle = strong || locate ? "#fff" : color;
+    if (width > 10 * unit) ctx.fillText(text, left + 5 * unit, top + 12 * unit, width - 10 * unit);
+    if (locate) view.supplyHits.push({ supplyJump: locate, bbox: [left, top, width, height] });
+  }
+  ctx.restore();
 }
 
 function drawAssessmentFocus(view, location) {

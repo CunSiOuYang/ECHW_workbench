@@ -104,7 +104,7 @@ test("real Electron owns listener handoffs and releases the child on shutdown", 
     console.log("LIFECYCLE_RESOURCES " + JSON.stringify(results));
   });
 
-test("real Electron edits BOM-bound properties and compares immutable analysis rounds", { timeout: 60000 }, async (t) => {
+test("real Electron edits BOM-bound properties and compares immutable analysis rounds", { timeout: 90000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-parameters-"));
   const env = { ...process.env, WCCA_TEST_DATA: root };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -155,6 +155,18 @@ for (const strict of [false, true]) test(strict
   assert.equal(code, 0, output); assert.match(output, /AUTOMATIC_ASSESSMENT_OK/);
   const listener = JSON.parse(fs.readFileSync(path.join(root, "parameter-listener.json"), "utf8"));
   assert.equal(isRunning(listener.pid), false);
+});
+
+test("real Electron shows selected supply arrows independently of filters and navigates cross-page peers", { timeout: 35000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-supply-flow-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--supply-flow-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /SUPPLY_FLOW_OK/);
 });
 
 test("real Electron reads cached official PDF pages and owns download cancellation and retry", { timeout: 45000 }, async t => {

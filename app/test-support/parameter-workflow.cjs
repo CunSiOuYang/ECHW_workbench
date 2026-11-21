@@ -400,7 +400,57 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await evaluate('document.getElementById("bom-search").value="stock-100"; document.getElementById("bom-search").dispatchEvent(new Event("input")); document.querySelector(".component-result").click()');
   await until(() => evaluate('!document.getElementById("component-popover").classList.contains("hidden")'));
   const oldSize = win.getSize();
+  const input = win.webContents.debugger;
   try {
+    // The test window is hidden, so send mouse input without requiring OS focus.
+    input.attach("1.3");
+    win.setContentSize(1100, 720);
+    await evaluate('WorkflowUI.openComponent({ref:"R99", board_id:"board"}, {clientX:550, clientY:106})');
+    const cardLocation = () => evaluate(`(() => {
+      const {left, top} = document.getElementById("component-popover").getBoundingClientRect();
+      return {left, top};
+    })()`);
+    const afterPaint = () => evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    const dragCardBy = async (dx, dy) => {
+      const point = await evaluate(`(() => {
+        const header = document.querySelector("#component-popover > .component-popover-header");
+        const bounds = header.getBoundingClientRect();
+        const x = Math.round(bounds.left + 18), y = Math.round(bounds.top + bounds.height / 2);
+        if (!header.contains(document.elementFromPoint(x, y))) throw new Error("Floating title bar is obscured");
+        return {x, y};
+      })()`);
+      const end = { x: point.x + dx, y: point.y + dy };
+      await input.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      await input.sendCommand("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, ...point });
+      await input.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, ...end });
+      await input.sendCommand("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, ...end });
+      await afterPaint();
+    };
+    const initial = await cardLocation();
+    await dragCardBy(-410, 410);
+    const moved = await cardLocation();
+    assert.ok(moved.left < initial.left - 380 && moved.top > initial.top + 360,
+      `Dragging the heading must move the card from ${JSON.stringify(initial)}, got ${JSON.stringify(moved)}`);
+    await evaluate('document.getElementById("component-pin").click()');
+    assert.equal(await evaluate('document.getElementById("component-pin").getAttribute("aria-pressed")'), "true");
+    assert.deepEqual(await cardLocation(), moved, "Pinning must lock the dragged location without docking at the side");
+    await evaluate('WorkflowUI.openComponent({ref:"U1"}, {clientX:900, clientY:65})');
+    assert.deepEqual(await cardLocation(), moved, "Switching to a taller card must preserve a valid pinned position");
+    assert.equal(await evaluate(`(() => {
+      const card = document.getElementById("component-popover");
+      return card.scrollHeight > card.clientHeight && card.getBoundingClientRect().bottom <= innerHeight;
+    })()`), true, "Taller properties should scroll rather than push the pinned card off-screen");
+    await dragCardBy(70, -120);
+    assert.deepEqual(await cardLocation(), moved, "The heading must not drag while pinned");
+    win.setContentSize(760, 500);
+    await afterPaint();
+    const resized = await cardLocation();
+    assert.ok(resized.top < moved.top, "Shrinking the window must bring the pinned card back into view");
+    await evaluate('document.getElementById("component-pin").click()');
+    assert.deepEqual(await cardLocation(), resized, "Unpinning leaves the card where it is");
+    await dragCardBy(70, -100);
+    assert.ok((await cardLocation()).top < resized.top - 80, "Unpinning must enable dragging again");
+
     for (const [width, height] of [[1280, 900], [760, 820]]) {
       win.setSize(width, height);
       await evaluate('WorkflowUI.openComponent({ref:"U1"}, {clientX:window.innerWidth-10,clientY:window.innerHeight-10})');
@@ -423,7 +473,10 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
         fs.writeFileSync(path.join(process.env.WCCA_CAPTURE_DIR, `parameter-workflow-${width}.png`), (await win.webContents.capturePage()).toPNG());
       }
     }
-  } finally { win.setSize(...oldSize); }
+  } finally {
+    if (input.isAttached()) input.detach();
+    win.setSize(...oldSize);
+  }
   await evaluate('WorkflowUI.openComponent({ref:"U1"},{clientX:700,clientY:240})');
   await evaluate('document.querySelector("[data-reset-for=vout_nom]").click(); document.getElementById("component-save").click()');
   await until(() => evaluate('ComponentWorkspace.properties(WorkflowUI.state.workspace, WorkflowUI.state.panelId).find(field=>field.key==="vout_nom").value === null'));

@@ -328,6 +328,104 @@
       label_voltage: labelVoltage };
   }
 
+  function supplyFlow(model, blockId, results = {}, mode) {
+    const blocks = new Map((model.blocks || []).map(block => [block.id, block]));
+    if (!blocks.has(blockId)) return null;
+    const sheets = new Set((model.sources || []).map(source => source.id));
+    const index = (map, key, value) => {
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(value);
+    };
+    const netKey = (block, net) => JSON.stringify([block.source_id || "", net]);
+    const providers = new Map(), incoming = new Map(), external = new Map(), issues = new Map();
+    for (const block of blocks.values()) if (block.output_net && (!sheets.size || sheets.has(block.source_id))) {
+      index(providers, netKey(block, block.output_net), block);
+    }
+    for (const link of model.connections || []) if (blocks.has(link.to?.block_id)) index(incoming, link.to.block_id, link);
+    for (const entry of model.external_inputs || []) index(external, entry.block_id, entry);
+    for (const issue of results._issues || []) index(issues, issue.block_id, issue);
+
+    const node = id => {
+      const block = blocks.get(id);
+      const local = issues.get(id) || [];
+      const issue = local.find(item => item.severity === "risk") || local[0];
+      const points = (results.results || results)[id];
+      const voltage = Array.isArray(points) ? points.find(point => block.test_points?.some(tp => tp.id === point.tp_id && tp.net === block.output_net) &&
+        Number.isFinite(point.eva_min) && Number.isFinite(point.eva_max) && point.eva_min <= point.eva_max) : null;
+      const warning = voltage && resultLabel(voltage, mode) !== "方案试算" ? voltage.warnings?.[0] : "";
+      const status = issue?.severity === "risk" || warning ? "risk" : issue?.code === "upstream_unavailable" ? "blocked"
+        : issue ? "unassessed" : voltage ? "calculated" : Array.isArray(points) ? "unrecorded" : "pending";
+      return { block, status, issue, warning, voltage: voltage || null };
+    };
+    const validLink = (link, target) => {
+      const from = blocks.get(link.from?.block_id);
+      return from && from !== target && from.output_net && target.input_net &&
+        link.from.net === from.output_net && link.to.net === target.input_net &&
+        (!sheets.size || sheets.has(link.from.source_id) && sheets.has(link.to.source_id));
+    };
+    const inputs = new Map(), parents = new Map();
+    for (const block of blocks.values()) {
+      const links = incoming.get(block.id) || [];
+      const pending = links.filter(link => link.status === "pending");
+      const confirmed = links.filter(link => link.status === "confirmed");
+      const rejected = new Set(links.filter(link => link.status === "rejected").map(link => link.from?.block_id));
+      const local = ((block.input_net && providers.get(netKey(block, block.input_net))) || [])
+        .filter(from => from !== block && !rejected.has(from.id));
+      const entries = external.get(block.id) || [];
+      const net = block.input_net || "";
+      if (pending.length || confirmed.length > 1 || confirmed.some(link => !validLink(link, block))) {
+        const status = pending.length ? "pending" : "conflict";
+        const candidates = [...new Set([...pending, ...confirmed].filter(link => validLink(link, block)).map(link => link.from.block_id))];
+        inputs.set(block.id, { status, net, candidates });
+        continue;
+      }
+      const link = confirmed[0];
+      const candidates = link ? [blocks.get(link.from.block_id)] : local;
+      if (candidates.length > 1 || entries.length > 1 || candidates.length && entries.length) {
+        inputs.set(block.id, { status: "conflict", net, candidates: candidates.map(from => from.id) });
+      } else if (candidates.length) {
+        const from = candidates[0];
+        parents.set(block.id, { from: from.id, to: block.id, net: from.output_net,
+          crossPage: from.source_id !== block.source_id || Boolean(link && link.from.source_id !== link.to.source_id),
+          blocked: (issues.get(block.id) || []).some(issue => issue.code === "upstream_unavailable" && issue.upstream_block_id === from.id) });
+      } else {
+        const saved = entries[0] || (!sheets.size ? { nominal: model.vin_nom, tolerance: model.vin_tol } : null);
+        const nominal = saved?.nominal;
+        const tolerance = saved?.tolerance;
+        inputs.set(block.id, Number.isFinite(nominal) && nominal !== 0
+          ? { status: "external", net, nominal, tolerance: Number.isFinite(tolerance) && tolerance >= 0 && tolerance < 1 ? tolerance : null, source: saved.source }
+          : { status: "unknown", net });
+      }
+    }
+
+    const visited = new Set();
+    for (const id of parents.keys()) {
+      const path = new Set();
+      let step = id;
+      while (parents.has(step) && !visited.has(step)) {
+        path.add(step); visited.add(step);
+        step = parents.get(step).from;
+      }
+      if (!path.has(step)) continue;
+      const first = step;
+      do {
+        const next = parents.get(step).from;
+        parents.delete(step);
+        inputs.set(step, { status: "cycle", net: blocks.get(step).input_net, candidates: [next] });
+        step = next;
+      } while (step !== first);
+    }
+
+    const decorate = edge => ({ ...edge, from: node(edge.from), to: node(edge.to) });
+    const parent = parents.get(blockId);
+    const downstream = [...parents.values()].filter(edge => edge.from === blockId).map(decorate);
+    const unresolved = [...inputs].filter(([, input]) => input.candidates?.includes(blockId))
+      .map(([id, input]) => ({ node: node(id), status: input.status }));
+    const current = node(blockId);
+    return { current, inputs: [parent ? { status: "connected", net: current.block.input_net, edge: decorate(parent) } : inputs.get(blockId)],
+      outputs: current.block.output_net ? [{ net: current.block.output_net, downstream, unresolved }] : [] };
+  }
+
   function assessmentTrial(workspace, settings, model) {
     if (settings.mode !== "automatic") return null;
     const trial = { inputs: [] };
@@ -882,5 +980,5 @@
 
   return { createWorkspace, components, properties, calculationProperties, editProperty, effectiveExtraction,
     beginRun, completeRun, compareRuns, normalizeBom, canonicalRef, issueScope, moduleDiagnostics,
-    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, assessmentTrial, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameData, sameSettings, checkDescription, assessmentSummary, assessmentConclusion, resultLabel };
+    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, assessmentTrial, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameData, sameSettings, checkDescription, assessmentSummary, assessmentConclusion, resultLabel };
 });

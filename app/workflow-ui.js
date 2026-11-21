@@ -1,11 +1,11 @@
-/* global ComponentWorkspace, state, overlay, $, log, drawOverlay, extractComponents, collectOverlayComponents, collectOverlayIssues, blockIssueLocations, assessmentItemLocation, renderJointControls, applyResultsJson, jumpToLocation, updateOverlayPanels, selectIssueBlock, clearIssueSelection, clearLocationSelection */
+/* global ComponentWorkspace, state, overlay, $, log, drawOverlay, extractComponents, collectOverlayComponents, collectOverlayIssues, blockIssueLocations, assessmentItemLocation, itemLocations, validOverlayBox, renderJointControls, applyResultsJson, jumpToLocation, updateOverlayPanels, selectIssueBlock, clearIssueSelection, clearLocationSelection */
 (function () {
   const api = ComponentWorkspace;
   const workflow = { enabled: false, workspace: null, file: null, currentId: null,
     previousId: null, panelId: null, panelReadonly: false, panelWorkspace: null, pinned: false, busy: false,
     failure: "", comparison: null, selectedDifference: null, backendStatus: null,
     moduleId: null, moduleRunId: null, moduleReadonly: false, conditionEditor: null, conditionNotice: "",
-    panelTarget: null, panelMarker: null, panelRun: null, researchFocus: null, evidenceEditing: false, documents: [], projectEditing: false,
+    panelTarget: null, panelMarker: null, panelRun: null, panelBefore: false, researchFocus: null, evidenceEditing: false, documents: [], projectEditing: false,
     automatic: null, pendingAutomatic: null, delivery: null };
   const hints = {
     "p-temp-min": "分析温度下限。当前影响电阻温漂；不代表所有芯片温度特性均已建模。正式分析需要工况依据。",
@@ -26,6 +26,8 @@
   const staleSnapshot = snapshot => Boolean(snapshot && !historicalSnapshot(snapshot) &&
     (workflow.workspace.revision !== snapshot.revision || !api.sameSettings(settingsFromForm(), snapshot.settings)));
   let comparisonView = null;
+  let supplySelection = null;
+  const supplyLinkState = { pending: "供电连接待确认", conflict: "供电来源有冲突", cycle: "供电关系存在环路", unknown: "供电来源未记录" };
   function comparison() {
     let previous = workflow.workspace?.runs.find(run => run.id === workflow.previousId);
     const current = currentRun();
@@ -355,6 +357,7 @@
     const run = findSnapshot(id);
     if (!run) return;
     closeModule();
+    supplySelection = null;
     workflow.currentId = id;
     overlay.hoverComp = null;
     clearLocationSelection();
@@ -710,7 +713,7 @@
     }
   }
 
-  function renderPanel() {
+  function renderPanel(activateSupply = false) {
     const workspace = workflow.panelWorkspace || workflow.workspace;
     const marker = workflow.panelMarker;
     if (!workspace || !marker) return;
@@ -741,6 +744,7 @@
     const context = [marker.board_id || device?.board, source?.name || (source?.pdf?.page_no ? `PDF 第 ${source.pdf.page_no} 页` : sourceId)].filter(Boolean);
     if (context.length) para(context.join(" · "), "muted component-detail-status");
     if (stale) para(`图上仍是${snapshot.number ? `第 ${snapshot.number} 轮` : "上次检查"}结果 · 待重算`, "diagnostic-pending component-detail-status");
+    renderSupplyCard(body, marker, device, snapshot, stale, activateSupply);
     if (marker.role === "testpoint") {
       const result = resultForMarker(snapshot, marker);
       const issue = snapshot?.results?._issues?.find(item => item.block_id === marker.blockId);
@@ -916,6 +920,197 @@
     icons();
   }
 
+  function renderSupplyCard(body, marker, device, snapshot, stale, activate) {
+    const previous = supplySelection;
+    supplySelection = null;
+    const model = snapshot?.extraction || overlay.data;
+    if (!model || marker.role === "connection") return;
+    const ref = api.canonicalRef(marker.ref);
+    const board = marker.board_id || device?.board;
+    const boardOf = (item, block) => item?.board_id || block.board_id || model.source_image || "board";
+    const owners = (model.blocks || []).filter(block => marker.role === "testpoint"
+      ? (!board || board === boardOf(null, block)) && block.test_points?.some(point => point.id === marker.ref)
+      : block.components?.some(component => api.canonicalRef(component.ref) === ref && (!board || boardOf(component, block) === board)));
+    const block = owners.find(item => item.id === marker.blockId) || (owners.length === 1 ? owners[0] : null);
+    const flow = block && api.supplyFlow(model, block.id, snapshot?.results, snapshot?.settings?.mode);
+    const card = document.createElement("section");
+    card.className = "component-supply-flow";
+    card.setAttribute("aria-label", "供电影响链");
+    const title = document.createElement("h3"); title.textContent = "供电影响链";
+    card.appendChild(title);
+    body.appendChild(card);
+    const note = (text, className = "muted") => {
+      const row = document.createElement("p"); row.className = className; row.textContent = text; card.appendChild(row);
+    };
+    if (!flow) {
+      note(owners.length > 1 ? "关联多条供电支路，当前图上无法确定所属支路。" : "未关联供电支路。");
+      return;
+    }
+
+    const incoming = flow.inputs.flatMap(input => input.edge ? [input.edge] : []);
+    const edges = [...incoming, ...flow.outputs.flatMap(output => output.downstream)];
+    const modeled = new Map([[block.id, flow.current]]);
+    for (const edge of edges) {
+      modeled.set(edge.from.block.id, edge.from); modeled.set(edge.to.block.id, edge.to);
+    }
+    const regulator = block => {
+      const matches = block.components?.filter(component => component.role === "regulator") || [];
+      return matches.length === 1 ? matches[0] : null;
+    };
+    const sourceById = new Map((model.sources || []).map(source => [source.id, source]));
+    const usable = item => validOverlayBox(item.bbox) && (!sourceById.size || sourceById.has(item.source_id));
+    const nodes = new Map([...modeled].map(([id, node]) => {
+      const subject = regulator(node.block);
+      const locationsOf = item => itemLocations(item, node.block, model, null).filter(usable);
+      let locs = subject ? locationsOf(subject) : [];
+      if (subject && !locs.length) {
+        const key = api.canonicalRef(subject.ref);
+        const board = boardOf(subject, node.block);
+        locs = (model.inventory || []).filter(item => boardOf(item, {}) === board && api.canonicalRef(item.ref) === key)
+          .flatMap(item => itemLocations(item, {}, model, null).filter(usable));
+      }
+      const hasDeviceBox = locs.length > 0;
+      const locations = (hasDeviceBox ? locs : blockIssueLocations(node.block, model).filter(usable))
+        .map(item => ({ ...item, source_id: sourceById.size ? item.source_id : "", blockId: id }));
+      const rail = node.block.output_net || node.block.name || id;
+      return [id, { ...node, rail, label: subject?.ref || node.block.name || rail, locations, hasDeviceBox }];
+    }));
+    const current = nodes.get(block.id);
+    const selected = {
+      file: workflow.file, snapshotId: snapshot?.id, before: workflow.panelBefore, marker, blockId: block.id,
+      visible: activate || Boolean(previous?.visible && previous.marker === marker && previous.snapshotId === snapshot?.id),
+      focus: previous?.marker === marker ? previous.focus : null, nodes, edges, sourceById, pages: new Map(),
+    };
+    supplySelection = selected;
+    if (marker.role === "testpoint" || api.canonicalRef(regulator(block)?.ref) !== ref) {
+      note(`所属支路：${current.label} · ${current.rail}（不是器件引脚连线）`);
+    }
+    const place = (node, preferred = overlay.sourceId) =>
+      node.locations.find(item => item.source_id === preferred) ||
+      node.locations.find(item => item.source_id === node.block.source_id) || node.locations[0];
+    const pageName = location => {
+      const source = location && sourceById.get(location.source_id);
+      return source?.pdf?.page_no ? `第 ${source.pdf.page_no} 页` : source?.name || location?.source_id || "";
+    };
+    const section = (label, net) => {
+      const row = document.createElement("div"); row.className = "component-supply-row";
+      const name = document.createElement("strong"); name.textContent = label;
+      const list = document.createElement("ul");
+      if (net) list.dataset.supplyNet = net;
+      row.append(name, list); card.appendChild(row);
+      return list;
+    };
+    const add = (list, text) => {
+      const entry = document.createElement("li"); entry.textContent = text; list.appendChild(entry); return entry;
+    };
+    const target = (list, node, text, preferred) => {
+      const loc = place(node, preferred);
+      const page = loc && loc.source_id !== marker.source_id ? pageName(loc) : "";
+      const entry = add(list, "");
+      if (!loc) entry.append(node.label, ` · ${text} · 图纸位置未记录`);
+      else {
+        const button = document.createElement("button");
+        button.type = "button"; button.className = "ghost component-supply-link";
+        button.dataset.supplyTarget = node.block.id;
+        button.textContent = node.label;
+        button.title = `${node.hasDeviceBox ? "定位器件" : "定位所属支路"}${page ? ` · ${page}` : ""}`;
+        button.onclick = () => locateSupplyNode(selected, node.block.id, loc.source_id);
+        entry.append(button, ` · ${text}${page ? ` · ${page}` : ""}`);
+      }
+    };
+    const supplyState = node => {
+      if (node.status === "risk") return "已发现风险";
+      if (node.status === "blocked") return "受上游阻塞";
+      if (node.status === "unassessed") return "未评估";
+      if (node.voltage) return `${api.resultLabel(node.voltage, snapshot?.settings?.mode)} ${changeValue(node.voltage.eva_min)}～${changeValue(node.voltage.eva_max)} V`;
+      return node.status === "unrecorded" ? "未记录输出电压" : "尚无计算结果";
+    };
+    for (const input of flow.inputs) {
+      const list = section("输入来源", input.net);
+      if (input.edge) {
+        const from = nodes.get(input.edge.from.block.id);
+        const net = input.net === from.rail ? from.rail : `${from.rail} → ${input.net}`;
+        target(list, from, `${net} · ${supplyState(from)}`, input.edge.crossPage ? from.block.source_id : overlay.sourceId);
+      } else if (input.status === "external") {
+        const tolerance = input.tolerance == null ? " · 容差未记录" : ` ±${changeValue(input.tolerance * 100)}%`;
+        const trial = input.source?.kind === "proposal" ? " · 试算条件" : "";
+        add(list, `${input.net ? `${input.net} · ` : ""}外部供电：设定 ${changeValue(input.nominal)} V${tolerance}${trial}`);
+      } else add(list, `${input.net ? `${input.net} · ` : ""}${supplyLinkState[input.status]}`);
+    }
+    if (!flow.outputs.length) add(section("输出去向"), "未记录输出网络");
+    for (const output of flow.outputs) {
+      const list = section("输出去向", output.net);
+      add(list, `网络：${output.net}${output.downstream.length ? "" : " · 未记录已确认的直接下游"}`);
+      for (const edge of output.downstream) {
+        const to = nodes.get(edge.to.block.id);
+        target(list, to, `${to.rail} 支路${edge.blocked ? " · 受上游阻塞" : ""}`, edge.crossPage ? to.block.source_id : overlay.sourceId);
+      }
+      if (output.unresolved.length) add(list, "另有未确定的下游关系，未画箭头。");
+    }
+    const blocked = flow.outputs.flatMap(output => output.downstream.filter(edge => edge.blocked)
+      .map(edge => nodes.get(edge.to.block.id).label));
+    const impact = current.issue && !current.voltage ? `${supplyState(current)}，无有效输出结果` : supplyState(current);
+    note(`${stale ? "上次结果" : "分析结果"}：${impact}${blocked.length ? `；${blocked.join("、")} 受上游阻塞` : ""}。`,
+      current.status === "risk" ? "component-supply-risk" : "muted");
+  }
+
+  function locateSupplyNode(selection, id, preferred) {
+    if (selection !== supplySelection || workflow.file !== selection.file || $("component-popover").classList.contains("hidden")) return;
+    const node = selection.nodes.get(id);
+    const location = node.locations.find(item => item.source_id === preferred) || node.locations[0];
+    if (!location) return;
+    selection.visible = true;
+    selection.focus = id;
+    jumpToLocation({ ...location, supplyFocus: true });
+    drawComparison();
+  }
+
+  function supplyOverlay(view) {
+    const selection = supplySelection;
+    if (!selection?.visible || selection.file !== workflow.file || $("component-popover").classList.contains("hidden")) return null;
+    const before = view.canvas === $("comparison-canvas");
+    if (before !== selection.before || (before ? view.run?.id : workflow.currentId || undefined) !== selection.snapshotId) return null;
+    const page = view.sourceId;
+    const existing = selection.pages.get(page);
+    if (existing && existing.focus === selection.focus) return existing.trace;
+    const onPage = new Map();
+    for (const [id, node] of selection.nodes) {
+      const locations = node.locations.filter(item => item.source_id === page);
+      const exact = id === selection.blockId && locations.find(item => JSON.stringify(item.bbox) === JSON.stringify(selection.marker.bbox));
+      const location = exact || locations[0];
+      if (location) onPage.set(id, { ...node, bbox: location.bbox, current: id === selection.blockId, focused: id === selection.focus });
+    }
+    const edges = [], jumps = [];
+    for (const edge of selection.edges) {
+      const a = edge.from.block.id, b = edge.to.block.id;
+      if (!edge.crossPage && onPage.has(a) && onPage.has(b)) {
+        edges.push({ from: a, to: b, net: edge.net, blocked: edge.blocked });
+        continue;
+      }
+      for (const [id, peer, label] of [[a, b, "下游"], [b, a, "上游"]]) {
+        if (!onPage.has(id)) continue;
+        const node = selection.nodes.get(peer);
+        const location = node.locations.find(item => item.source_id !== page && item.source_id === node.block.source_id) ||
+          node.locations.find(item => item.source_id !== page);
+        if (!location) continue;
+        const source = selection.sourceById.get(location.source_id);
+        const pageLabel = source?.pdf?.page_no ? `第 ${source.pdf.page_no} 页` : source?.name || location.source_id;
+        jumps.push({ id, label: `${label} ${node.label} · ${pageLabel}${edge.blocked ? " · 受阻" : ""}`, blocked: edge.blocked,
+          locate: () => locateSupplyNode(selection, peer, location.source_id) });
+      }
+    }
+    const trace = { nodes: onPage, edges, jumps };
+    selection.pages.set(page, { focus: selection.focus, trace });
+    return trace;
+  }
+
+  function clearSupplyOverlay() {
+    if (!supplySelection?.visible) return;
+    supplySelection.visible = false;
+    drawOverlay(overlay.hoverComp);
+    drawComparison();
+  }
+
   function resultForMarker(snapshot, marker) {
     return snapshot?.results?.[marker.blockId]?.find(point => point.tp_id === marker.ref);
   }
@@ -1080,6 +1275,7 @@
 
   async function openComponent(marker, event, readonly = false, target = null) {
     const clickedCanvas = event?.currentTarget === overlay.canvas;
+    const clickedComparison = event?.currentTarget === $("comparison-canvas");
     if (!workflow.enabled || !workflow.workspace || !await savePanel()) return;
     const run = typeof readonly === "object" ? readonly : currentSnapshot();
     workflow.panelReadonly = Boolean(readonly) || historicalSnapshot(run);
@@ -1091,9 +1287,12 @@
           (!marker.blockId || item.members.some(member => member.block_id === marker.blockId)));
     const device = candidates.length === 1 ? candidates[0] : null;
     closeModule();
+    supplySelection = null;
     workflow.panelId = device?.id || null;
     workflow.panelMarker = marker;
     workflow.panelRun = run;
+    workflow.panelBefore = clickedComparison || Boolean(typeof readonly === "object" && run?.id &&
+      run.id === workflow.previousId && run.id !== workflow.currentId);
     workflow.panelTarget = target;
     workflow.evidenceEditing = false;
     workflow.selectedDifference = null;
@@ -1108,24 +1307,26 @@
         } else jumpToLocation({ ...location, deviceFocus: true, blockId: marker.blockId || marker.block_id }, key);
       }
     }
-    renderPanel();
+    renderPanel(true);
     const panel = $("component-popover");
     panel.classList.remove("hidden");
-    const width = Math.min(380, window.innerWidth - 24);
-    panel.style.width = width + "px";
-    const height = Math.min(panel.getBoundingClientRect().height, window.innerHeight - 24);
-    panel.style.left = Math.max(12, Math.min(event?.clientX + 16 || window.innerWidth - width - 16, window.innerWidth - width - 12)) + "px";
-    panel.style.top = Math.max(12, Math.min(event?.clientY + 12 || 80, window.innerHeight - height - 12)) + "px";
-    panel.classList.toggle("pinned", workflow.pinned);
+    if (workflow.pinned) constrainPanel();
+    else {
+      const left = Number.isFinite(event?.clientX) ? event.clientX + 16 : window.innerWidth - panel.offsetWidth - 16;
+      const top = Number.isFinite(event?.clientY) ? event.clientY + 12 : 80;
+      constrainPanel(left, top, true);
+    }
     if (target?.action === "value") {
       const input = Array.from($("component-fields").querySelectorAll("[data-property]")).find(field => field.dataset.property === target.key);
       input?.closest(".component-property")?.scrollIntoView({ block: "nearest" });
       if (!input?.disabled) input?.focus({ preventScroll: true });
     }
-    drawConnector();
+    drawOverlay(overlay.hoverComp);
+    drawComparison();
   }
 
   async function openOverlayTarget(target, event, run = false) {
+    if (target.supplyJump) { target.supplyJump(); return; }
     if (target.component) return openComponent(target.component, event, run);
     if (!target.frame) return;
     const blockId = target.frame.blockId;
@@ -1137,17 +1338,68 @@
     $("component-popover").classList.add("hidden");
     workflow.selectedDifference = null;
     if (overlay.selectedLocation?.deviceFocus) clearLocationSelection();
+    supplySelection = null;
     drawOverlay(overlay.hoverComp);
+    drawComparison();
   }
 
-  function constrainPanel() {
+  function constrainPanel(left, top, fitFullCard = false) {
     const panel = $("component-popover");
     if (panel.classList.contains("hidden")) return;
-    panel.style.width = Math.min(380, window.innerWidth - 24) + "px";
-    if (workflow.pinned) { panel.style.left = ""; return; }
+    if (fitFullCard) panel.style.removeProperty("--component-panel-room");
     const bounds = panel.getBoundingClientRect();
-    panel.style.left = Math.max(12, Math.min(bounds.left, window.innerWidth - bounds.width - 12)) + "px";
-    panel.style.top = Math.max(12, Math.min(bounds.top, window.innerHeight - bounds.height - 12)) + "px";
+    const height = fitFullCard ? bounds.height : Math.min(bounds.height, 120);
+    const x = Math.max(12, Math.min(left ?? bounds.left, window.innerWidth - bounds.width - 12));
+    const y = Math.max(12, Math.min(top ?? bounds.top, window.innerHeight - height - 12));
+    panel.style.left = x + "px";
+    panel.style.top = y + "px";
+    panel.style.setProperty("--component-panel-room", Math.max(0, window.innerHeight - y - 12) + "px");
+  }
+
+  function bindComponentPanelPosition() {
+    const panel = $("component-popover");
+    const header = panel.querySelector(".component-popover-header");
+    const pin = $("component-pin");
+    let drag = null;
+
+    function finishDrag(pointerId) {
+      if (!drag || drag.pointerId !== pointerId) return;
+      drag = null;
+      panel.classList.remove("dragging");
+      if (header.hasPointerCapture(pointerId)) header.releasePointerCapture(pointerId);
+      drawConnector();
+    }
+
+    header.addEventListener("pointerdown", event => {
+      if (workflow.pinned || drag || !event.isPrimary || event.button !== 0 || event.target.closest("button")) return;
+      const { left, top } = panel.getBoundingClientRect();
+      header.setPointerCapture(event.pointerId);
+      drag = { pointerId: event.pointerId, x: event.clientX - left, y: event.clientY - top };
+      panel.classList.add("dragging");
+      event.preventDefault();
+    });
+    // Keep dragging if the browser retargets a move to the drawing canvas.
+    window.addEventListener("pointermove", event => {
+      if (drag?.pointerId !== event.pointerId) return;
+      if (panel.classList.contains("hidden") || event.pointerType === "mouse" && !(event.buttons & 1)) {
+        finishDrag(event.pointerId);
+        return;
+      }
+      constrainPanel(event.clientX - drag.x, event.clientY - drag.y);
+    }, true);
+    for (const type of ["pointerup", "pointercancel"]) {
+      window.addEventListener(type, event => finishDrag(event.pointerId), true);
+    }
+    header.addEventListener("lostpointercapture", event => finishDrag(event.pointerId));
+    window.addEventListener("blur", () => finishDrag(drag?.pointerId));
+    pin.onclick = () => {
+      workflow.pinned = !workflow.pinned;
+      finishDrag(drag?.pointerId);
+      panel.classList.toggle("pinned", workflow.pinned);
+      pin.setAttribute("aria-pressed", String(workflow.pinned));
+      pin.title = workflow.pinned ? "取消钉住" : "钉住当前位置";
+      header.title = workflow.pinned ? "已钉住当前位置，取消钉住后可拖动" : "拖动标题栏移动属性卡";
+    };
   }
 
   function renderSearch() {
@@ -1946,6 +2198,7 @@
     workflow.conditionEditor = null; workflow.conditionNotice = "";
     workflow.moduleReadonly = Boolean(readonly) || historicalSnapshot(run);
     $("component-popover").classList.add("hidden");
+    clearSupplyOverlay();
     if (overlay.selectedLocation?.assessmentFocus) {
       clearLocationSelection();
       drawOverlay(overlay.hoverComp);
@@ -2012,6 +2265,8 @@
     if (state.jsonPath !== file) return;
     if (workflow.file !== file) {
       workflow.automatic = null; workflow.delivery = null;
+      supplySelection = null;
+      $("component-popover").classList.add("hidden");
       overlay.detailsVisible = false;
     }
     clearError();
@@ -2077,6 +2332,7 @@
     workflow.workspace = null; workflow.file = null; workflow.currentId = null; workflow.previousId = null; workflow.panelId = null;
     workflow.comparison = null; workflow.selectedDifference = null; drawConnector();
     workflow.automatic = null; workflow.pendingAutomatic = null; workflow.delivery = null;
+    supplySelection = null;
     comparisonView = null; workflow.panelMarker = null; workflow.panelRun = null;
     $("assessment-delivery").classList.add("hidden");
     closeModule();
@@ -2143,7 +2399,7 @@
   }
 
   window.WorkflowUI = { get enabled() { return workflow.enabled; }, get state() { return workflow; }, comparison,
-    selectDifference, drawConnector, changeNumber, issueText, startAutomatic,
+    selectDifference, drawConnector, changeNumber, issueText, startAutomatic, supplyOverlay, clearSupplyOverlay,
     openArchive, openComponent, openOverlayTarget, openModule, renderIssueGroups, saveChoices, drawComparison, reset, analyze, submitSources, prepareNavigation,
     renderImportStep, clearError, showError: error };
   window.wcca.workflowInfo().then(info => {
@@ -2263,11 +2519,7 @@
     $("btn-add-bom").onclick = addBom;
     $("component-save").onclick = savePanel;
     $("component-close").onclick = async () => { if (await savePanel()) hideComponent(); };
-    $("component-pin").onclick = () => {
-      workflow.pinned = !workflow.pinned; $("component-popover").classList.toggle("pinned", workflow.pinned);
-      $("component-pin").setAttribute("aria-pressed", String(workflow.pinned));
-      $("component-pin").title = workflow.pinned ? "取消固定" : "固定到侧边";
-    };
+    bindComponentPanelPosition();
     $("bom-search").oninput = renderSearch;
     $("current-round").onchange = async () => {
       if (!await savePanel()) { $("current-round").value = workflow.currentId; return; }
@@ -2311,6 +2563,7 @@
       if (!comparisonView || comparisonView.run.id !== workflow.previousId || comparisonView.sourceId !== overlay.sourceId) return;
       const target = overlayTargetAt(event, comparisonView);
       if (target) void openOverlayTarget(target, event, comparisonView.run).catch(error);
+      else clearSupplyOverlay();
     };
     $("comparison-canvas").onmousemove = event => {
       if (!comparisonView || comparisonView.sourceId !== overlay.sourceId) return;

@@ -6,7 +6,7 @@ const path = require("node:path");
 const { WorkspaceStore, renderAssessmentReport } = require("../workspace-store");
 const { createWorkspace, components, properties, editProperty, effectiveExtraction,
   beginRun, completeRun, compareRuns, calculationProperties, issueScope, moduleDiagnostics,
-  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary } = require("../component-workspace");
+  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary } = require("../component-workspace");
 
 function extraction() {
   return { source_image: "board", blocks: [{ id: "B1", topology: "buck_adj", source_id: "S1",
@@ -657,6 +657,65 @@ test("current-check evidence can be reviewed without manufacturing a numbered ro
   assert.equal(JSON.stringify(reviewed.check), originalCheck);
   assert.equal(effectiveExtraction(reviewed).blocks[0].components[1].tcr_ppm, 100);
   assert.throws(() => reviewParameter(reviewed, review), /变化/);
+});
+
+test("supply flow distinguishes a single rail's branches, recorded output voltages and actual downstream blocking", () => {
+  const block = (id, input_net, output_net, source_id = "S1") => ({
+    id, input_net, output_net, source_id, test_points: [{ id: `${id}_OUT`, net: output_net }],
+  });
+  const model = { sources: [{ id: "S1" }, { id: "S2" }], blocks: [
+    block("A", "VIN", "V6P3"), block("B", "V6P3", "V5"), block("C", "V6P3", "V3P3"),
+    block("D", "V6P3", "NEG6"), block("E", "VIN_NEG", "NEG5", "S2"),
+    block("F", "V6P3", "AUX", "S2"),
+  ], external_inputs: [{ block_id: "A", nominal: 24, tolerance: 0.1 }], connections: [
+    { status: "confirmed", from: { block_id: "D", source_id: "S1", net: "NEG6" },
+      to: { block_id: "E", source_id: "S2", net: "VIN_NEG" } },
+  ] };
+  model.blocks[0].test_points.push({ id: "A_IN", net: "VIN" });
+  const results = { A: [{ tp_id: "A_IN", eva_min: 21, eva_max: 25 }, { tp_id: "A_OUT", eva_min: 6, eva_max: 7 }],
+    D: [], E: [], _issues: [
+      { block_id: "D", severity: "risk", code: "output_current_rating_exceeded" },
+      { block_id: "E", code: "upstream_unavailable", upstream_block_id: "D" },
+    ] };
+  const original = JSON.stringify([model, results]);
+  const root = supplyFlow(model, "A", results);
+  assert.equal(root.inputs[0].nominal, 24);
+  assert.deepEqual(root.outputs.map(rail => rail.net), ["V6P3"]);
+  assert.deepEqual(root.outputs[0].downstream.map(edge => edge.to.block.id), ["B", "C", "D"]);
+  assert.equal(root.current.voltage.tp_id, "A_OUT", "Auxiliary input voltage must not be used as the output result");
+  const converter = supplyFlow(model, "D", results);
+  assert.equal(converter.current.status, "risk");
+  assert.equal(converter.current.voltage, null);
+  assert.equal(converter.inputs[0].edge.from.block.id, "A");
+  assert.equal(converter.inputs[0].edge.blocked, false, "An independent overload is not itself an upstream blockage");
+  const output = converter.outputs[0].downstream[0];
+  assert.deepEqual([output.to.block.id, output.crossPage, output.blocked], ["E", true, true]);
+  assert.equal(supplyFlow(model, "F", results).inputs[0].status, "unknown");
+  assert.equal(supplyFlow(model, "unknown"), null);
+  assert.equal(JSON.stringify([model, results]), original);
+});
+
+test("supply flow does not turn pending, rejected, conflicting or cyclic model links into arrows", () => {
+  const model = { blocks: [
+    { id: "A", input_net: "VIN", output_net: "VOUT" },
+    { id: "B", input_net: "VIN2", output_net: "VOUT" },
+    { id: "C", input_net: "VOUT", output_net: "3V" },
+    { id: "D", input_net: "E_OUT", output_net: "D_OUT" },
+    { id: "E", input_net: "D_OUT", output_net: "E_OUT" },
+  ] };
+  const connection = (id, status) => ({ status, from: { block_id: id, net: "VOUT" }, to: { block_id: "C", net: "VOUT" } });
+  assert.equal(supplyFlow(model, "C").inputs[0].status, "conflict");
+  assert.equal(supplyFlow(model, "A").outputs[0].downstream.length, 0);
+  model.connections = [connection("A", "confirmed"), connection("B", "pending")];
+  assert.equal(supplyFlow(model, "C").inputs[0].status, "pending");
+  assert.deepEqual(supplyFlow(model, "A").outputs[0].unresolved.map(item => item.node.block.id), ["C"]);
+  model.connections[0].status = "rejected";
+  model.connections[1].status = "rejected";
+  assert.equal(supplyFlow(model, "C").inputs[0].status, "unknown");
+  model.connections[1].status = "confirmed";
+  assert.equal(supplyFlow(model, "C").inputs[0].edge.from.block.id, "B");
+  assert.equal(supplyFlow(model, "D").inputs[0].status, "cycle");
+  assert.equal(supplyFlow(model, "D").outputs[0].downstream.length, 0);
 });
 
 test("module diagnostics group shared root causes and trace actual upstream identifiers without changing a round", () => {
