@@ -76,9 +76,13 @@ class Extraction:
 
     @staticmethod
     def load(path: str | Path) -> "Extraction":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return Extraction.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @staticmethod
+    def from_dict(data: dict) -> "Extraction":
         blocks = []
-        for b in data.get("blocks", []):
+        for entry in data.get("blocks", []):
+            b = dict(entry)
             comps = [Component(**c) for c in b.pop("components", [])]
             tps = [TestPoint(**t) for t in b.pop("test_points", [])]
             blocks.append(CircuitBlock(**b, components=comps, test_points=tps))
@@ -119,6 +123,7 @@ class AnalysisResults(dict[str, list["TPResult"]]):
     def __init__(self):
         super().__init__()
         self.issues: list[AnalysisIssue] = []
+        self.supply_graph: dict = {}
 
 
 class AnalysisUnavailable(ValueError):

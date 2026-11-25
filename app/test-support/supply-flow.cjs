@@ -20,7 +20,7 @@ module.exports = async function verifySupplyFlow(win, root) {
     blocks: [
       block("A", "U7", "VIN", "V6P3", [126, 238, 50, 36]),
       block("B", "U8", "V6P3", "V5", [495, 82, 50, 36]),
-      block("C", "U10", "V6P3", "V3P3", [495, 238, 50, 36]),
+      block("C", "U10", "V6P3", "+3.3V", [495, 238, 50, 36]),
       block("D", "U11", "V6P3", "NEG6", [495, 395, 50, 36]),
       block("E", "U12", "NEG6", "NEG5", [800, 395, 50, 36]),
       block("F", "U20", "VIN_NEG", "OUT20", [250, 140, 50, 36], "S2"),
@@ -37,7 +37,13 @@ module.exports = async function verifySupplyFlow(win, root) {
       { block_id: "D", component_ref: "U11", severity: "risk", code: "output_current_rating_exceeded", reason: "Synthetic overload" },
       ...["E", "F"].map(block_id => ({ block_id, scope: "upstream", upstream_block_id: "D", code: "upstream_unavailable", reason: "Synthetic blocked supply" })),
     ] : [];
+    const connected = (upstream, blocked = false, cross_page = false) => ({ status: "connected", upstream, blocked, cross_page });
+    const graph = { schema_version: 1, inputs: {
+      A: { status: "external", nominal: 24, tolerance: 0.1 }, B: connected("A"), C: connected("A"), D: connected("A"),
+      E: connected("D", true), F: connected("D", true, true), G: { status: "pending", candidates: ["D"] },
+    } };
     return completeRun(workspace, run, { _model: run.extraction, _analysis_status: "partial", _issues: issues,
+      ...(linked ? { _supply_graph: graph } : {}),
       A: [{ tp_id: "A_OUT", block_id: "A", nominal: 6.3, eva_min: 6.1, eva_max: 6.5 }] });
   };
   const old = saved(createWorkspace(model), false);
@@ -92,6 +98,8 @@ module.exports = async function verifySupplyFlow(win, root) {
     const [x, y, w, h] = item.bbox;
     await clickAt(x + w / 2, y + h / 2, before);
     await until(() => evaluate(`!$("component-popover").classList.contains("hidden") && $("component-title").textContent === "${ref}"`));
+    await until(async () => !/正在本地核对/.test(await card()));
+    assert.doesNotMatch(await card(), /未能核对供电关系/);
   }
 
   await evaluate(`loadJson(${JSON.stringify(file)})`);
@@ -152,12 +160,34 @@ module.exports = async function verifySupplyFlow(win, root) {
   await open("C7");
   assert.match(await card(), /未关联供电支路/);
   assert.equal(await trace(), null);
+  assert.equal(await evaluate('$("schematic-module-count").textContent'), "模块（7）");
+  await evaluate(`$("schematic-modules").open = true`);
+  assert.match(await evaluate(`document.querySelector("[data-locate-module=C]").textContent`), /U10 · \+3\.3 V LDO · 第 1 页/);
+  await evaluate(`document.querySelector("[data-locate-module=F]").click()`);
+  await until(() => evaluate(`overlay.sourceId === "S2" && overlay.img?.complete && overlay.selectedLocation?.moduleFocus?.flashUntil > Date.now()`));
+  assert.equal(await evaluate(`document.querySelector("[data-locate-module=F]").getAttribute("aria-pressed")`), "true");
+  const modulePixel = await evaluate(`(() => {
+    const {ctx, scale, selectedLocation} = overlay;
+    const [x, y, , height] = selectedLocation.bbox;
+    return [...ctx.getImageData(Math.round(Math.max(4, x * scale - 7) / scale), Math.round(y + height / 2), 1, 1).data];
+  })()`);
+  assert.ok(modulePixel[2] > modulePixel[0] + 20, "The whole-module frame must be painted even when permanent annotations are off");
+  await evaluate(`document.querySelector("[data-locate-module=A]").click()`);
+  await until(() => evaluate(`overlay.sourceId === "S1" && overlay.img?.complete && overlay.selectedLocation?.moduleFocus?.flashUntil > Date.now()`));
+  assert.ok(await evaluate(`overlay.selectedLocation.bbox[1] + overlay.selectedLocation.bbox[3] > 340`),
+    "The module outline must include feedback components, not just the selected regulator");
+  assert.equal(await evaluate(`$("overlay-display").value`), "none");
+  await evaluate(`$("schematic-modules").open = false`);
   await evaluate(`$("previous-round").value = ${JSON.stringify(workspace.runs[0].id)}; $("previous-round").onchange()`);
+  assert.equal(await evaluate(`!WorkflowUI.checkedSupplyGraph(WorkflowUI.state.workspace.runs[0].extraction, WorkflowUI.state.workspace.runs[0])`), true,
+    "Displaying a saved round must not run topology inspection when the archive has no recorded graph");
   await changeFilter("changes");
   await open("U11", { before: true });
   assert.match(await evaluate(`$("component-round").textContent`), /历史只读/);
   assert.deepEqual(await peers(), ["U7", "U12"]);
   assert.deepEqual((await trace(true)).edges, [["A", "D", false], ["D", "E", false]]);
+  assert.equal(await evaluate(`WorkflowUI.checkedSupplyGraph(WorkflowUI.state.workspace.runs[0].extraction, WorkflowUI.state.workspace.runs[0]).inputs.F.status`), "pending",
+    "A legacy inspection must use its exact saved connections, not the current round's confirmation");
   assert.equal(await trace(), null, "An old round's arrows must not be painted in the current pane");
   assert.equal(await evaluate(`$("overlay-display").value`), "changes");
   await evaluate(`$("component-close").onclick()`);

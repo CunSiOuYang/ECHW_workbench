@@ -2,10 +2,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const { dialog, nativeImage } = require("electron");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, execFile } = require("node:child_process");
+const { makePdf } = require("./preview-switching.cjs");
 
 module.exports = async function verifyAutomaticAssessment(win, root) {
   const strict = process.argv.includes("--strict-automatic");
+  const noSupported = process.argv.includes("--no-supported-auto");
   const evaluate = source => win.webContents.executeJavaScript(source);
   const inbox = path.join(root, "copilot_inbox");
   const progressText = kind => evaluate(`(() => {
@@ -34,8 +36,18 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   assert.deepEqual(await screen(), { step: "import", primary: ["btn-import-schematic"], advanced: [] });
   if (strict) await evaluate('document.getElementById("analysis-mode").value = "strict"');
   const sourceFile = path.join(root, strict ? "synthetic-schematic.pdf" : "synthetic-automatic.png");
+  const bomFile = path.join(root, "synthetic-bom.pdf");
+  const regulatorPart = "MIC5209-5.0";
+  const stockCode = "FIXTURE-STOCK-100";
   const image = nativeImage.createFromBitmap(Buffer.alloc(480 * 240 * 4, 255), { width: 480, height: 240 }).toPNG();
-  fs.writeFileSync(sourceFile, strict ? require("./preview-switching.cjs").makePdf([[1080, 684], [1080, 690]]) : image);
+  const drawing = strict ? makePdf([[1080, 684], [1080, 690]], [
+    [[20, 650, "U1"]], [[20, 650, "U8"]],
+  ]) : image;
+  const bomDocument = strict ? makePdf([[640, 400]], [[
+    [20, 360, "Qty"], [90, 360, "Part Number"], [240, 360, "Manufacturer Part Number"], [420, 360, "Part Reference"],
+    [20, 340, "1"], [90, 340, stockCode], [240, 340, regulatorPart], [420, 340, "U1"],
+  ]]) : null;
+  fs.writeFileSync(sourceFile, drawing);
   const previousDialog = dialog.showOpenDialog;
   try {
     dialog.showOpenDialog = async options => {
@@ -45,11 +57,20 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     await evaluate('document.getElementById("btn-import-schematic").onclick()');
   } finally { dialog.showOpenDialog = previousDialog; }
   if (strict) {
-    await until(() => evaluate('pdfState.pages.length === 2 && pdfState.pages.every(page => page.hiSaved)'));
+    await until(() => evaluate('pdfState.pages.length === 2 && pdfState.pages.some(page => page.thumbnail)'));
+    assert.equal(await evaluate('pdfState.pages.some(page => page.hiSaved)'), false);
     await evaluate('document.getElementById("pdf-close").click()');
     assert.deepEqual(await screen(), { step: "import", primary: ["btn-choose-pdf-pages"], advanced: [] });
     await evaluate('document.getElementById("btn-choose-pdf-pages").click()');
     await evaluate('document.getElementById("pdf-confirm").onclick()');
+    const timings = await evaluate('document.getElementById("log").textContent');
+    assert.match(timings, /\[耗时\] PDF 首张缩略图：\d+ ms/);
+    assert.match(timings, /\[耗时\] PDF 选中页高清准备：\d+ ms（新渲染 2 页，复用 0 页）/);
+    fs.writeFileSync(bomFile, bomDocument);
+    try {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [bomFile] });
+      await evaluate('document.getElementById("btn-add-bom").onclick()');
+    } finally { dialog.showOpenDialog = previousDialog; }
   }
   assert.deepEqual(await screen(), { step: "import", primary: ["btn-copilot"], advanced: [] });
   assert.equal(await progressText("recognition"), "", "Selecting a file must not start showing task progress");
@@ -60,6 +81,16 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     "A submitted drawing must not keep the start action visible while the assistant works");
   const request = JSON.parse(fs.readFileSync(path.join(inbox,
     fs.readdirSync(inbox).find(name => name.endsWith(".request.json"))), "utf8"));
+  if (strict) {
+    assert.deepEqual(request.sources.map(source => [source.purpose, source.pdf.page_no]), [["circuit", 1], ["circuit", 2], ["bom", 1]]);
+    const [sheet1, sheet2, bom] = request.local_pdf.pages;
+    assert.deepEqual([sheet1.refs, sheet2.refs], [["U1"], ["U8"]]);
+    assert.equal(bom.source_id, request.sources[2].id);
+    assert.notEqual(bom.doc_fp, sheet1.doc_fp, "Circuit page 1 and BOM page 1 belong to different documents");
+    const [{ row_y, ...row }] = bom.rows;
+    assert.deepEqual(row, { refs: ["U1"], quantity: 1, listed_part: stockCode, manufacturer_part: regulatorPart });
+    assert.ok(row_y > 0 && row_y < 1);
+  }
   const monitorFor = async id => {
     await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8")).task_progress?.request_id === id);
     return JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
@@ -80,10 +111,17 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     ["-ClaimId", claim.claim_id, "-Stage", "source_complete", "-SourceId", source.id]);
   await until(async () => (await progressText("recognition")).includes(`已读取 ${sources.length}/${sources.length} 个来源`));
   assert.match(await progressText("recognition"), /已完成来源核查/);
+  if (strict) command(monitor, request.fingerprint, "Progress", ["-ClaimId", claim.claim_id, "-Stage", "linking_bom"]);
   command(monitor, request.fingerprint, "Progress", ["-ClaimId", claim.claim_id, "-Stage", "publishing"]);
   await until(async () => /正在保存 BOM 与识别模型/.test(await progressText("recognition")));
   const directory = path.join(root, "copilot_outbox", request.fingerprint);
   const manifest = request.sources && JSON.parse(fs.readFileSync(path.join(directory, "task.json"), "utf8"));
+  const bomSource = manifest?.sources.find(source => source.purpose === "bom");
+  const bomFilePath = path.join(directory, "bom.json");
+  const publishedBom = strict ? JSON.stringify({ schema_version: 1, rows: [{
+    id: "fixture-bom-u1", refs: ["U1"], part_number: stockCode, manufacturer_part: regulatorPart, manufacturer: "Microchip",
+    quantity: 1, source: { source_id: bomSource.id, page_no: bomSource.pdf.page_no, reference: "Synthetic BOM page 1" },
+  }] }) : null;
   const manual = { kind: "manual", verified: true, reference: "Synthetic fixture known specification" };
   const refs = ["U1", "U8", "U9", "U4", ...(strict ? ["U10", "U11"] : [])];
   const blocks = refs.map((ref, index) => ({
@@ -91,7 +129,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     topology: "ldo_fixed", input_net: ["U8", "U9"].includes(ref) ? "VIN" + index : "12V", output_net: "OUT" + index,
     ...(["U1", "U8"].includes(ref) ? { load_current_a: ref === "U8" ? 2 : 0.02, parameter_sources: {
       load_current_a: { ...manual, values: { load: ref === "U8" ? 2 : 0.02 } } } } : {}),
-    components: [{ ref, role: "regulator", part: ref === "U9" ? "UNIDENTIFIED-FIXTURE" : "MIC5209-5.0",
+    components: [{ ref, role: "regulator", part: ref === "U9" ? "UNIDENTIFIED-FIXTURE" : strict && ref === "U1" ? "" : regulatorPart,
       bbox: strict ? index < 4 ? [402, 295 + index * 215, 24, 16] : [1240, 510 + (index - 4) * 215, 24, 16]
         : [20 + index * 100, 55, 40, 30], ...(index >= 3 ? {
         parameters: { vout_nom: 5, acc_total: 0.01, dropout_max_v: 0.3, iout_max_a: 0.5 },
@@ -103,10 +141,84 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   }));
   fs.mkdirSync(directory, { recursive: true });
   const extraction = { schema_version: manifest ? 2 : 1, source_image: "automatic-fixture",
-    ...(manifest ? { sources: manifest.sources } : {}), blocks, connections: [] };
+    ...(manifest ? { sources: manifest.sources } : {}), blocks: noSupported ? [] : blocks, connections: [],
+    ...(noSupported ? { inventory: [{ ref: "U1", part: regulatorPart, source_id: manifest.sources[0].id, bbox: [30, 30, 15, 10] }] } : {}) };
   const file = path.join(directory, "extraction.json");
-  fs.writeFileSync(file, JSON.stringify(extraction));
-  fs.unlinkSync(path.join(inbox, request.fingerprint + ".request.json"));
+  assert.equal(claim.recognition_version, 2);
+  const expectedRegions = request.recognition.pages.flatMap(page => page.regions);
+  for (const region of expectedRegions) assert.ok(fs.existsSync(path.join(claim.archive_dir, region.image)));
+  if (strict) assert.ok(expectedRegions.some(region => region.kind === "tile"));
+  for (const block of extraction.blocks) {
+    const region = (block.source_id || "single") + ".overview";
+    block.anchors = [
+      { kind: "input", region_id: region, pin: "IN", net: block.input_net, bbox: [10, 10, 10, 10] },
+      { kind: "output", region_id: region, pin: "OUT", net: block.output_net, bbox: [20, 20, 10, 10] },
+    ];
+  }
+  const submit = async (round, regions, model) => {
+    const output = path.join(claim.candidate_dir, `candidate-${round}.json`);
+    fs.writeFileSync(`${output}.tmp`, JSON.stringify({
+      session_id: claim.session_id, request_id: claim.request_id, dispatch_id: claim.dispatch_id, claim_id: claim.claim_id,
+      round, coverage: regions.map(region => ({ region_id: region.id, status: "readable" })), extraction: model,
+      ...(round === 1 && publishedBom ? { bom: JSON.parse(publishedBom) } : {}),
+    }));
+    fs.renameSync(`${output}.tmp`, output);
+    const args = ["-NoProfile", "-NonInteractive",
+      "-File", path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", "SubmitDrawing", "-DataRoot", root,
+      "-SessionId", claim.session_id, "-RequestId", claim.request_id, "-DispatchId", claim.dispatch_id,
+      "-ClaimId", claim.claim_id, "-Round", String(round)];
+    const stdout = await new Promise((resolve, reject) => execFile("powershell.exe", args,
+      { encoding: "utf8", timeout: 22000 }, (error, output) => error ? reject(new Error(output, { cause: error })) : resolve(output)));
+    return JSON.parse(stdout);
+  };
+  const first = await submit(1, expectedRegions, extraction);
+  if (noSupported) {
+    assert.equal(first.result, "REVIEW_REQUIRED");
+    assert.equal(fs.existsSync(file), false, "The first empty result must not start calculation");
+    assert.ok(first.regions.length > 0 && first.regions.every(region =>
+      region.source_id !== bomSource.id && fs.existsSync(path.join(directory, region.image))));
+    const reviewed = await submit(2, first.regions, { blocks: [], connections: [] });
+    assert.equal(reviewed.result, "DRAWING_ACCEPTED");
+    assert.equal(reviewed.recognition_status, "unconfirmed");
+    await until(() => evaluate('WorkflowUI.state.automatic?.phase === "delivered"'));
+    assert.equal((await screen()).step, "result");
+    assert.match(await evaluate('document.getElementById("condition-overview").textContent'), /未识别到受支持的电源模块.*本次未计算电压/);
+    const summary = await evaluate('document.querySelector("#assessment-delivery").textContent');
+    assert.match(summary, /电压结果 0 个.*未评估 1 项/);
+    assert.equal(await evaluate('document.querySelector("#assessment-delivery .assessment-location")'), null);
+    assert.equal(await evaluate('document.getElementById("workbench-error").hidden'), true);
+    const workspace = JSON.parse(fs.readFileSync(path.join(directory, "workspace.json"), "utf8"));
+    assert.equal(workspace.baseline.inventory[0].ref, "U1");
+    assert.equal(workspace.runs.length, 0);
+    assert.equal(workspace.check.results._analysis_status, "unavailable");
+    assert.equal(workspace.enrichment?.job, undefined);
+    const deliveredPath = await evaluate("WorkflowUI.state.delivery.path");
+    assert.match(fs.readFileSync(deliveredPath, "utf8"),
+      /未识别到受支持的电源模块/);
+    await evaluate(`(() => {
+      const mode = document.getElementById("analysis-mode");
+      mode.value = "exploratory";
+      mode.dispatchEvent(new Event("input"));
+      return document.getElementById("btn-reanalyze").onclick();
+    })()`);
+    assert.equal(await evaluate("WorkflowUI.state.workspace.runs.length"), 0);
+    assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 2);
+    await evaluate(`(() => {
+      const select = document.getElementById("previous-round");
+      select.value = ${JSON.stringify(workspace.check.id)};
+      select.onchange();
+    })()`);
+    assert.equal(await evaluate('document.getElementById("previous-round").disabled'), false,
+      "Two diagnostic records must be comparable without any numbered voltage round");
+    assert.match(await evaluate('document.getElementById("comparison-summary").textContent'),
+      /1 项输入变化.*两次均未算出电压/);
+    console.log("NO_SUPPORTED_MODULE_ASSESSMENT_OK");
+    return;
+  }
+  assert.equal(first.result, "DRAWING_ACCEPTED");
+  assert.equal(first.recognition_status, "accepted");
+  const savedExtraction = fs.readFileSync(file, "utf8");
+  assert.deepEqual(JSON.parse(savedExtraction).blocks.map(block => block.id), blocks.map(block => block.id));
   if (strict) {
     await until(() => evaluate('WorkflowUI.state.automatic?.phase === "needs-input"'));
     assert.deepEqual(await screen(), { step: "analysis", primary: ["conditions"], advanced: [] });
@@ -114,6 +226,8 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     await evaluate('document.querySelector("[data-workflow-action=conditions]").click()');
     assert.match(await evaluate('document.querySelector("[data-analysis-apply]").textContent'), /保存并继续/);
     assert.equal(await evaluate('document.querySelector("[data-analysis-mode]").closest("details").open'), false);
+    assert.equal(await evaluate('document.querySelector("[data-analysis-field=tempMin]").getAttribute("aria-invalid")'), "true",
+      "The formal mode cannot use the automatic temperature assumption");
     await evaluate(`(() => {
     for (const [key, value] of Object.entries({tempMin:"-40",tempMax:"85",load:"0.02"})) {
       const input=document.querySelector('[data-analysis-field="'+key+'"]');input.value=value;input.dispatchEvent(new Event("input"));
@@ -125,6 +239,8 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     })()`);
   }
   await until(() => evaluate('WorkflowUI.state.automatic?.phase === "researching"'));
+  assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 0,
+    "The first engine result only scopes research; it must not be recorded as history");
   assert.equal(await progressText("recognition"), "");
   assert.deepEqual(await screen(), { step: "analysis", primary: [], advanced: [] },
     "Querying should progress automatically instead of asking the user to select another action");
@@ -137,10 +253,33 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     assert.equal(await evaluate('document.querySelector("[data-analysis-field=tempMin]").value'), "");
     assert.match(await evaluate('document.querySelector("[data-analysis-field=tempMin]").placeholder'), /试算/);
     await evaluate('document.getElementById("analysis-conditions-close").click()');
+    await evaluate('WorkflowUI.openModule("B3")');
+    await evaluate('document.querySelector("[data-analysis-conditions]").click()');
+    await until(() => evaluate('document.getElementById("analysis-conditions-dialog").open'));
+    const missing = () => evaluate(`Array.from(document.querySelectorAll('#analysis-conditions-form input[aria-invalid="true"]'),
+      input => input.dataset.analysisField).sort()`);
+    assert.deepEqual(await missing(), ["input.B3.nominal", "input.B3.tolerance", "load"],
+      "Only the selected module's unknown input and actual load are red; trial temperature and another module's fields are not");
+    assert.equal(await evaluate("document.activeElement.dataset.analysisField"), "input.B3.nominal");
+    assert.equal(await evaluate(`getComputedStyle(document.activeElement).borderTopColor`), "rgb(220, 38, 38)");
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-analysis-field="input.B3.nominal"]');
+      input.value = "12"; input.dispatchEvent(new Event("input"));
+    })()`);
+    assert.deepEqual(await missing(), ["input.B3.tolerance", "load"], "Filling one field must leave the other missing fields marked");
+    await evaluate('document.getElementById("analysis-conditions-close").click(); document.getElementById("module-diagnostic-close").click()');
   }
   assert.equal(await evaluate("WorkflowUI.state.workspace.loadChoices.B2?.value || WorkflowUI.state.workspace.baseline.blocks[1].load_current_a"), 2);
   const id = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
   const lookup = JSON.parse(fs.readFileSync(path.join(inbox, id + ".request.json"), "utf8"));
+  if (strict) {
+    assert.deepEqual(await evaluate("WorkflowUI.state.workspace.bom.rows[0].source"),
+      { source_id: bomSource.id, page_no: 1, reference: "Synthetic BOM page 1" });
+    const query = lookup.groups.find(group => group.refs.includes("U1"));
+    assert.equal(query.part, regulatorPart, "Use the bound manufacturer part from the BOM for otherwise unnamed U1");
+    assert.ok(query.search_terms.includes(regulatorPart));
+    assert.ok(!query.search_terms.some(term => term.includes(stockCode)), "Do not search for a private stock code");
+  }
   assert.ok(lookup.groups.every(group => group.required.some(field => field.key === "iout_max_a")),
     "Automatic limit checks must still run when numerical mode is strict");
   const lookupMonitor = await monitorFor(id);
@@ -174,19 +313,24 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       }] }),
   }));
   await until(() => evaluate('WorkflowUI.state.automatic?.phase === "delivered"'));
+  const timings = await evaluate('document.getElementById("log").textContent');
+  for (const phase of ["图纸识别", "资料查询"]) {
+    assert.match(timings, new RegExp(`\\[耗时\\] ${phase} · 等待接管：\\d+ ms`));
+    assert.match(timings, new RegExp(`\\[耗时\\] ${phase} · 处理：\\d+ ms`));
+    assert.equal(timings.split(`[耗时] ${phase} · 等待接管：`).length - 1, 1, "Each dispatch is timed only once");
+  }
+  assert.match(timings, /\[耗时\] Python 检查与计算：\d+ ms（已完成/);
   assert.deepEqual(await screen(), { step: "result", primary: ["report"], advanced: [] });
   assert.equal(await progressText("research"), "", "Finished lookup progress must not carry over to the report");
   assert.equal(await evaluate('document.getElementById("comparison-pane").classList.contains("hidden")'), true);
   assert.equal(await evaluate('document.getElementById("overlay-inspector").classList.contains("hidden")'), true);
   await evaluate('document.querySelector("#workbench-tools > summary").click()');
   assert.deepEqual((await screen()).advanced, ["analysis-mode", "btn-parameter-research"]);
-  await evaluate(`document.getElementById("previous-round").closest("details").querySelector("summary").click();
-    const previous = document.getElementById("previous-round");
-    previous.value = WorkflowUI.state.workspace.runs[0].id; previous.onchange();`);
-  assert.equal(await evaluate('document.getElementById("comparison-pane").classList.contains("hidden")'), false,
-    "Side-by-side history remains available when explicitly selected");
-  await evaluate(`document.getElementById("previous-round").value="";document.getElementById("previous-round").onchange();
-    document.querySelector("#workbench-tools > summary").click();`);
+  await evaluate('document.getElementById("previous-round").closest("details").querySelector("summary").click()');
+  assert.equal(await evaluate('document.getElementById("previous-round").disabled'), true);
+  assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 1,
+    "An automatic assessment with local preflight and a later recalculation must deliver exactly one record");
+  await evaluate('document.querySelector("#workbench-tools > summary").click()');
   assert.deepEqual((await screen()).advanced, []);
   const summary = await evaluate("WorkflowUI.state.delivery.summary");
   assert.equal(summary.supported.length, strict ? 1 : 0);
@@ -234,7 +378,12 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   } finally { dialog.showSaveDialog = previousSave; }
   assert.equal(fs.readFileSync(exported, "utf8"), report);
   await evaluate('document.getElementById("report-close").click()');
-  assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(extraction));
+  assert.equal(fs.readFileSync(file, "utf8"), savedExtraction);
+  if (strict) {
+    assert.equal(fs.readFileSync(bomFilePath, "utf8"), publishedBom, "Analysis must not rewrite the verified BOM");
+    assert.equal(fs.readFileSync(sourceFile, "utf8"), drawing);
+    assert.equal(fs.readFileSync(bomFile, "utf8"), bomDocument);
+  }
   if (process.env.WCCA_CAPTURE_DIR) {
     fs.mkdirSync(process.env.WCCA_CAPTURE_DIR, { recursive: true });
     const size = win.getSize();
@@ -253,17 +402,36 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     } finally { win.setSize(...size); }
   }
   if (strict) {
+    const calculateOnce = () => evaluate('document.getElementById("btn-reanalyze").onclick()');
     const overload = async (...blockIds) => {
       const source = { kind: "manual", verified: true, reference: "Synthetic fixture actual load" };
       const loads = Object.fromEntries(blockIds.map(id => [id, { value: 2, source }]));
       await evaluate(`WorkflowUI.saveChoices(${JSON.stringify({ loads })})`);
-      await evaluate("WorkflowUI.analyze()");
+      await calculateOnce();
     };
     const visibleRisks = () => evaluate(String.raw`Array.from(document.querySelectorAll("#assessment-delivery .assessment-location"))
       .filter(button => button.getClientRects().length && !button.closest("details:not([open])"))
       .map(button => /· (U\d+)（/.exec(button.textContent)?.[1])`);
     const clickRisk = ref => evaluate(`Array.from(document.querySelectorAll(".assessment-location"))
       .find(button => button.textContent.includes(${JSON.stringify(`· ${ref}（`)})).click()`);
+    const openLoadConditions = async () => {
+      await evaluate('WorkflowUI.openModule("B2")');
+      assert.equal(await evaluate('Boolean(document.querySelector("[data-analysis-conditions]"))'), true,
+        "A load risk must lead to the condition editor even when no conditions are missing");
+      await evaluate('document.querySelector("[data-analysis-conditions]").onclick()');
+    };
+    const assertLoadRisk = async (field, status) => {
+      const risks = await evaluate(`Array.from(document.querySelectorAll("#analysis-conditions-form [data-analysis-risk]"), input => ({
+        field: input.dataset.analysisField, status: input.dataset.analysisRisk,
+        focused: document.activeElement === input, visible: Boolean(input.getClientRects().length),
+        color: getComputedStyle(input).borderTopColor, note: input.parentElement.textContent,
+      }))`);
+      assert.equal(risks.length, 1, "Only the load used by this module is a risk field");
+      const [{ note, ...state }] = risks;
+      assert.deepEqual(state, { field, status, focused: true, visible: true, color: "rgb(220, 38, 38)" });
+      assert.match(note, status === "current" ? /本轮风险/ : /上次风险（待重算）/);
+      assert.match(note, /实际负载 2 A；器件额定输出 0\.5 A/);
+    };
     const overflowSummary = "#assessment-delivery details > summary";
     const firstThree = ["U8", "U4", "U10"];
     await overload("B4", "B5");
@@ -348,6 +516,16 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     await toggleOverflow();
     assert.deepEqual(await visibleRisks(), firstThree, "Collapsing the details must not hide the first three risks");
 
+    await openLoadConditions();
+    await assertLoadRisk("load.B2", "current");
+    await evaluate(`(() => {
+      const input = document.querySelector('[data-analysis-field="load.B2"]');
+      input.value = "0.02";
+      input.dispatchEvent(new Event("input"));
+    })()`);
+    await assertLoadRisk("load.B2", "stale");
+    await evaluate('document.getElementById("analysis-conditions-close").click()');
+
     const openFromDiagram = async (ref, blockId) => {
       await evaluate(`(() => {
         const marker = overlay.components.find(item => item.ref === ${JSON.stringify(ref)} && item.blockId === ${JSON.stringify(blockId)});
@@ -370,8 +548,9 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       const row = input.closest(".component-property");
       return { visible: input.getClientRects().length > 0 && !input.closest("details:not([open])"),
         badge: row.querySelector(".component-risk-badge").textContent,
-        note: document.getElementById(input.getAttribute("aria-describedby")).textContent };
-    })()`), { visible: true, badge: "! 本轮风险", note: "本轮检查：实际负载 2 A；器件额定输出 0.5 A" });
+        note: document.getElementById(input.getAttribute("aria-describedby")).textContent,
+        color: getComputedStyle(input).borderTopColor };
+    })()`), { visible: true, badge: "! 本轮风险", note: "本轮检查：实际负载 2 A；器件额定输出 0.5 A", color: "rgb(220, 38, 38)" });
     await evaluate(`(() => {
       const input = document.querySelector('#component-fields [data-property="iout_max_a"]');
       input.value = '0.45';
@@ -393,12 +572,70 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     assert.equal(await evaluate('document.getElementById("component-round").textContent'), "历史只读");
     assert.match(await evaluate('document.querySelector("#component-fields [data-readonly-property=iout_max_a]").textContent'),
       /本轮风险.*额定输出.*0\.5 A/, "A historical risk should still point to the rating used in that run");
+    await evaluate(`(() => {
+      const rounds = document.getElementById("current-round");
+      rounds.value = WorkflowUI.state.workspace.check.id;
+      return rounds.onchange();
+    })()`);
+    await openLoadConditions();
+    await evaluate(`(() => {
+      document.querySelector('[data-analysis-load="B2"]').click();
+      const shared = document.querySelector('[data-analysis-field="load"]');
+      shared.value = "2";
+      shared.dispatchEvent(new Event("input"));
+      document.querySelector("[data-analysis-apply]").click();
+    })()`);
+    await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
+    await calculateOnce();
+    await openLoadConditions();
+    await assertLoadRisk("load", "current");
+    const overloadedCheck = await evaluate("WorkflowUI.state.workspace.check.id");
+    const overloadedSnapshot = await evaluate("JSON.stringify(WorkflowUI.state.workspace.check)");
+    await evaluate('document.getElementById("analysis-conditions-close").click()');
+    const savedCount = () => evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length");
+    const count = await savedCount();
+    await calculateOnce();
+    assert.equal(await savedCount(), count, "An unchanged one-shot calculation must not duplicate the check");
+    await openLoadConditions();
+    await evaluate(`(() => {
+      const shared = document.querySelector('[data-analysis-field="load"]');
+      shared.value = "0.1";
+      shared.dispatchEvent(new Event("input"));
+      document.querySelector("[data-analysis-apply]").click();
+    })()`);
+    await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
+    assert.equal(await savedCount(), count, "Saving the load alone must not create history");
+    await calculateOnce();
+    assert.equal(await savedCount(), count + 1);
+    assert.ok(await evaluate("WorkflowUI.state.workspace.check.results._issues.some(issue => issue.block_id === 'B2' && issue.severity !== 'risk')"));
+    assert.equal(await evaluate(`JSON.stringify(WorkflowUI.state.workspace.checks.find(check => check.id === ${JSON.stringify(overloadedCheck)}))`), overloadedSnapshot);
+    await evaluate(`(() => {
+      const previous = document.getElementById("previous-round");
+      previous.value = ${JSON.stringify(overloadedCheck)}; previous.onchange();
+    })()`);
+    assert.equal(await evaluate('document.getElementById("previous-round").disabled'), false);
+    assert.equal(await evaluate('document.getElementById("comparison-pane").classList.contains("hidden")'), false);
+    const comparison = await evaluate('document.getElementById("comparison-summary").textContent');
+    assert.match(comparison, /共用负载：2 A → 0.1 A/);
+    assert.match(comparison, /本次未再报告的风险.*负载电流超出/);
+    assert.match(comparison, /本次报告的未评估/);
+    assert.match(comparison, /两次均未算出电压/);
     console.log("AUTOMATIC_ASSESSMENT_OK"); return;
   }
   const savedRuns = await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)");
-  await evaluate('document.getElementById("btn-auto-assess").onclick()');
+  try {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [sourceFile] });
+    await evaluate('document.getElementById("btn-import-schematic").onclick()');
+  } finally { dialog.showOpenDialog = previousDialog; }
+  assert.deepEqual(await screen(), { step: "import", primary: ["btn-copilot"], advanced: [] });
+  assert.equal(fs.readdirSync(inbox).some(name => name.endsWith(".request.json")), false);
+  await evaluate('document.getElementById("btn-copilot").onclick()');
   await until(() => evaluate('WorkflowUI.state.automatic?.phase === "researching"'));
+  assert.equal(await evaluate("WorkflowUI.state.file"), file, "An explicit cached import must advance on the saved extraction");
   const failedId = await evaluate("WorkflowUI.state.automatic.waitingId");
+  const followup = JSON.parse(fs.readFileSync(path.join(inbox, failedId + ".request.json"), "utf8"));
+  assert.ok(followup.groups.every(group => !group.refs.includes("U8")),
+    "The current Python overload finding and already sourced rating eliminate redundant U8 voltage lookup");
   const failedMonitor = await monitorFor(failedId);
   const failedClaim = command(failedMonitor, failedId, "Claim");
   assert.equal(failedClaim.result, "CLAIMED");
@@ -433,6 +670,6 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     "Late lookup results must not restore the old selected analysis mode");
   assert.equal(await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)"), savedRuns,
     "Failed lookups and unchanged cached estimates must not create spurious numeric rounds");
-  assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(extraction));
+  assert.equal(fs.readFileSync(file, "utf8"), savedExtraction);
   console.log("AUTOMATIC_ASSESSMENT_OK");
 };

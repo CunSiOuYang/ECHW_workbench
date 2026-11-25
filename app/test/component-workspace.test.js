@@ -6,7 +6,8 @@ const path = require("node:path");
 const { WorkspaceStore, renderAssessmentReport } = require("../workspace-store");
 const { createWorkspace, components, properties, editProperty, effectiveExtraction,
   beginRun, completeRun, compareRuns, calculationProperties, issueScope, moduleDiagnostics,
-  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary } = require("../component-workspace");
+  editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, parameterDiagnostics,
+  reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary, assessmentSnapshots, assessmentRevision } = require("../component-workspace");
 
 function extraction() {
   return { source_image: "board", blocks: [{ id: "B1", topology: "buck_adj", source_id: "S1",
@@ -112,6 +113,8 @@ test("archive workspace persists resets, rejects stale saves and reports only co
   const report = store.report(file, firstId);
   assert.match(report.content, /4300/);
   assert.doesNotMatch(report.content, /4700/);
+  assert.equal(report.path, null);
+  assert.equal(fs.existsSync(path.join(directory, "reports")), false, "Report preview must not create files");
   await assert.rejects(() => store.analyze(file, workspace.revision, { mode: "strict" }, async () => { throw new Error("engine failed"); }), /engine failed/);
   assert.equal(store.load(file).runs.length, 1);
   assert.equal(fs.readdirSync(directory).some(name => name.startsWith(".running-")), false);
@@ -119,7 +122,7 @@ test("archive workspace persists resets, rejects stale saves and reports only co
   assert.throws(() => store.load(path.join(root, "..", "extraction.json")));
 });
 
-test("engine checks without TP values retain diagnostics without consuming analysis rounds", async context => {
+test("engine checks without TP values are retained alongside numerical rounds", async context => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-readiness-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, "copilot_outbox", "123456abcdef");
@@ -139,7 +142,12 @@ test("engine checks without TP values retain diagnostics without consuming analy
   assert.deepEqual(checked.check.results._issues, [issue]);
   assert.equal(checked.check.revision, 0);
   assert.equal(store.load(file).check.id, checked.check.id);
-  assert.throws(() => store.report(file, checked.check.id), /已完成的分析轮次/);
+  assert.equal(store.report(file, checked.check.id).path, null, "Reading an unsent check produces only an in-memory preview");
+  const { history_order, ...legacyCheck } = checked.check;
+  fs.writeFileSync(path.join(directory, "workspace.json"), JSON.stringify({ ...checked, check: legacyCheck }));
+  const legacyReport = path.join(directory, "reports", "current-assessment.md");
+  fs.mkdirSync(path.dirname(legacyReport));
+  fs.writeFileSync(legacyReport, renderAssessmentReport(legacyCheck).content);
 
   const partial = { _analysis_status: "partial", _issues: [issue],
     B1: [], B2: [{ tp_id: "TP2", nominal: 3.3, eva_min: 3.2, eva_max: 3.4 }] };
@@ -147,22 +155,34 @@ test("engine checks without TP values retain diagnostics without consuming analy
   assert.equal(calculated.runs.length, 1, "A partially calculable board must not be blocked by another branch");
   assert.equal(calculated.runs[0].number, 1);
   assert.equal(calculated.check, undefined);
+  assert.deepEqual(assessmentSnapshots(calculated).map(record => record.id), [checked.check.id, calculated.runs[0].id]);
+  assert.equal(store.report(file, checked.check.id).path, legacyReport, "The previously saved check and report remain accessible");
+  assert.match(store.report(file, checked.check.id).content, /分析温度范围及其来源尚未确认/);
   const saved = JSON.stringify(calculated.runs);
   const checkedAgain = await store.analyze(file, 0, { mode: "strict" }, async () => ({
     _analysis_status: "unavailable", _issues: [issue], B1: [],
   }));
   assert.equal(JSON.stringify(checkedAgain.runs), saved, "A later check must preserve previously computed history");
   const checkId = checkedAgain.check.id;
+  const repeated = await store.analyze(file, 0, { mode: "strict" }, async () => ({
+    _analysis_status: "unavailable", _issues: [issue], B1: [],
+  }));
+  assert.deepEqual(assessmentSnapshots(repeated).map(record => record.id), [checked.check.id, calculated.runs[0].id, checkId],
+    "Repeating the same inputs and diagnostics must reuse the last record");
+  await assert.rejects(() => store.analyze(file, 0, { mode: "strict" }, async () => partial, {
+    isActive: () => false,
+  }), /已取消/);
   await assert.rejects(() => store.analyze(file, 0, { mode: "strict" }, async () => {
     throw new Error("validation engine failure");
   }), /validation engine failure/);
   assert.equal(store.load(file).check.id, checkId);
+  assert.deepEqual(assessmentSnapshots(store.load(file)), assessmentSnapshots(repeated));
   assert.equal(JSON.stringify(store.load(file).runs), saved);
   assert.equal(fs.readFileSync(file, "utf8"), original);
   assert.equal(fs.readdirSync(directory).some(name => name.startsWith(".running-")), false);
 });
 
-test("automatic delivery persists risk-only assessments without inventing voltage rounds", async context => {
+test("automatic evaluation saves only its final diagnostic and preserves prior reports", async context => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-assessment-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const directory = path.join(root, "copilot_outbox", "abcdef123456");
@@ -177,11 +197,17 @@ test("automatic delivery persists risk-only assessments without inventing voltag
       checks: [{ code: "load_exceeds_rating", actual: 2, documented: 0.5, unit: "A" }],
     }] };
   const missing = { block_id: "B2", code: "unsupported_model", reason: "Synthetic model not supported" };
+  const intermediate = await store.analyze(file, 0, { mode: "automatic", load: "2" }, async () => ({
+    _analysis_status: "complete", B1: [{ tp_id: "TP1", nominal: 5 }], _issues: [],
+  }), { stage: true });
+  assert.deepEqual(assessmentSnapshots(store.load(file)), []);
+  assert.throws(() => store.report(file, intermediate.id), /请选择已保存的评估结果/);
   const checked = await store.analyze(file, 0, { mode: "automatic", load: "2" }, async () => ({
     _analysis_status: "unavailable", _issues: [risk, missing], B1: [], B2: [],
-  }));
-  const saved = fs.readFileSync(path.join(directory, "workspace.json"), "utf8");
-  const delivered = store.deliver(file, checked.check.id);
+  }), { stage: true });
+  assert.equal(store.pendingAssessment(file, intermediate.id), null);
+  assert.deepEqual(assessmentSnapshots(store.load(file)), []);
+  const delivered = store.deliver(file, checked.id);
   assert.equal(delivered.summary.supported.length, 0);
   assert.equal(delivered.summary.reference.length, 0);
   assert.equal(delivered.summary.risks.length, 1);
@@ -192,10 +218,31 @@ test("automatic delivery persists risk-only assessments without inventing voltag
   assert.doesNotMatch(delivered.content, /"load":/);
   assert.equal(fs.readFileSync(delivered.path, "utf8"), delivered.content);
   assert.equal(store.load(file).runs.length, 0);
-  assert.equal(fs.readFileSync(path.join(directory, "workspace.json"), "utf8"), saved);
+  assert.deepEqual(assessmentSnapshots(store.load(file)).map(record => record.id), [checked.id]);
+  const revised = await store.analyze(file, 0, { mode: "automatic", load: "0.1" }, async () => ({
+    _analysis_status: "unavailable", _issues: [missing], B1: [], B2: [],
+  }), { stage: true });
+  const next = store.deliver(file, revised.id);
+  assert.notEqual(next.path, delivered.path);
+  assert.deepEqual(assessmentSnapshots(store.load(file)).map(record => record.id), [checked.id, revised.id]);
+  assert.equal(fs.readFileSync(delivered.path, "utf8"), delivered.content);
   assert.equal(fs.readFileSync(file, "utf8"), original);
-  assert.throws(() => store.report(file, checked.check.id), /已完成的分析轮次/);
+  assert.deepEqual(store.report(file, checked.id), { path: delivered.path, content: delivered.content, number: undefined });
   assert.throws(() => store.deliver(file, "obsolete-snapshot"), /评估快照已变化/);
+
+  const pending = await store.analyze(file, 0, { mode: "strict" }, async () => ({
+    _analysis_status: "unavailable", _issues: [missing], B1: [],
+  }), { stage: true });
+  const resistor = components(next.workspace).find(device => device.ref === "R2");
+  store.save(file, 0, [{ id: resistor.id, key: "value", value: 4300 }]);
+  assert.throws(() => store.deliver(file, pending.id), /输入已变化/);
+  assert.deepEqual(assessmentSnapshots(store.load(file)).map(record => record.id), [checked.id, revised.id]);
+  const restored = store.save(file, 1, [{ id: resistor.id, key: "value", reset: true }]);
+  const duplicate = await store.analyze(file, restored.revision, { mode: "automatic", load: "0.10" }, async () => ({
+    _analysis_status: "unavailable", _issues: [missing], B1: [], B2: [],
+  }));
+  assert.deepEqual(assessmentSnapshots(duplicate), assessmentSnapshots(next.workspace));
+  assert.equal(assessmentRevision(duplicate, duplicate.check), duplicate.revision, "Equivalent recomputation clears the pending revision without rewriting the original snapshot");
 });
 
 test("assessment summaries keep reference assumptions and concrete unavailable conditions separate", () => {
@@ -672,10 +719,13 @@ test("supply flow distinguishes a single rail's branches, recorded output voltag
       to: { block_id: "E", source_id: "S2", net: "VIN_NEG" } },
   ] };
   model.blocks[0].test_points.push({ id: "A_IN", net: "VIN" });
+  const connected = (upstream, cross_page = false, blocked = false) => ({ status: "connected", upstream, cross_page, blocked });
   const results = { A: [{ tp_id: "A_IN", eva_min: 21, eva_max: 25 }, { tp_id: "A_OUT", eva_min: 6, eva_max: 7 }],
-    D: [], E: [], _issues: [
+    D: [], E: [], _supply_graph: { schema_version: 1, inputs: {
+      A: { status: "external", nominal: 24, tolerance: 0.1 }, B: connected("A"), C: connected("A"), D: connected("A"),
+      E: connected("D", true, true), F: { status: "unknown" },
+    } }, _issues: [
       { block_id: "D", severity: "risk", code: "output_current_rating_exceeded" },
-      { block_id: "E", code: "upstream_unavailable", upstream_block_id: "D" },
     ] };
   const original = JSON.stringify([model, results]);
   const root = supplyFlow(model, "A", results);
@@ -690,12 +740,13 @@ test("supply flow distinguishes a single rail's branches, recorded output voltag
   assert.equal(converter.inputs[0].edge.blocked, false, "An independent overload is not itself an upstream blockage");
   const output = converter.outputs[0].downstream[0];
   assert.deepEqual([output.to.block.id, output.crossPage, output.blocked], ["E", true, true]);
+  assert.equal(output.to.status, "blocked", "The saved engine blockage is used even without a duplicate diagnostic");
   assert.equal(supplyFlow(model, "F", results).inputs[0].status, "unknown");
   assert.equal(supplyFlow(model, "unknown"), null);
   assert.equal(JSON.stringify([model, results]), original);
 });
 
-test("supply flow does not turn pending, rejected, conflicting or cyclic model links into arrows", () => {
+test("supply flow projects unresolved engine inputs and never substitutes a local match", () => {
   const model = { blocks: [
     { id: "A", input_net: "VIN", output_net: "VOUT" },
     { id: "B", input_net: "VIN2", output_net: "VOUT" },
@@ -703,19 +754,19 @@ test("supply flow does not turn pending, rejected, conflicting or cyclic model l
     { id: "D", input_net: "E_OUT", output_net: "D_OUT" },
     { id: "E", input_net: "D_OUT", output_net: "E_OUT" },
   ] };
-  const connection = (id, status) => ({ status, from: { block_id: id, net: "VOUT" }, to: { block_id: "C", net: "VOUT" } });
-  assert.equal(supplyFlow(model, "C").inputs[0].status, "conflict");
-  assert.equal(supplyFlow(model, "A").outputs[0].downstream.length, 0);
-  model.connections = [connection("A", "confirmed"), connection("B", "pending")];
-  assert.equal(supplyFlow(model, "C").inputs[0].status, "pending");
-  assert.deepEqual(supplyFlow(model, "A").outputs[0].unresolved.map(item => item.node.block.id), ["C"]);
-  model.connections[0].status = "rejected";
-  model.connections[1].status = "rejected";
-  assert.equal(supplyFlow(model, "C").inputs[0].status, "unknown");
-  model.connections[1].status = "confirmed";
-  assert.equal(supplyFlow(model, "C").inputs[0].edge.from.block.id, "B");
-  assert.equal(supplyFlow(model, "D").inputs[0].status, "cycle");
-  assert.equal(supplyFlow(model, "D").outputs[0].downstream.length, 0);
+  assert.equal(supplyFlow(model, "C"), null);
+  assert.equal(inputConfiguration(model, "C").upstream, "", "Unvalidated settings must not choose the first producer");
+  model.connections = [{ status: "confirmed", from: { block_id: "A", net: "VOUT" }, to: { block_id: "C", net: "VOUT" } }];
+  const graph = { schema_version: 1, inputs: {
+    A: { status: "unknown" }, B: { status: "unknown" }, C: { status: "pending", candidates: ["A", "B"] },
+    D: { status: "cycle", candidates: ["E"] }, E: { status: "cycle", candidates: ["D"] },
+  } };
+  const flow = id => supplyFlow(model, id, {}, "strict", graph);
+  assert.equal(flow("C").inputs[0].edge, null, "A locally recorded confirmation cannot override the validator's pending status");
+  assert.equal(inputConfiguration(model, "C", graph).upstream, "");
+  assert.deepEqual(flow("A").outputs[0].unresolved.map(item => item.node.block.id), ["C"]);
+  assert.equal(flow("D").inputs[0].status, "cycle");
+  assert.equal(flow("D").outputs[0].downstream.length, 0);
 });
 
 test("module diagnostics group shared root causes and trace actual upstream identifiers without changing a round", () => {
@@ -774,6 +825,7 @@ test("round differences separate parameter edits from unavailable or changed res
   assert.deepEqual(changes.parameters[0].fields.find(field => field.key === "value"),
     { key: "value", label: "阻值", unit: "ohm", before: 4220, after: 4990, engine: true });
   assert.equal(changes.results.length, 0, "The same missing result is not a changed voltage");
+  assert.equal(changes.diagnostics.length, 0);
   const third = { ...beginRun(workspace, { mode: "strict" }), results: { _issues: [], B1: [
     { tp_id: "TP1", nominal: 5, eva_min: 4.9, eva_max: 5.1, rss_min: 4.95, rss_max: 5.05, warnings: [] },
   ] } };
@@ -783,10 +835,30 @@ test("round differences separate parameter edits from unavailable or changed res
   assert.equal(calculated.results[0].tp_id, "TP1");
   assert.equal(calculated.results[0].before, null);
   assert.equal(calculated.results[0].after.eva_min, 4.9);
+  const rssChanged = { ...third, results: { ...third.results, B1: [{ ...third.results.B1[0], rss_min: 4.93 }] } };
+  assert.equal(compareRuns(workspace, third, rssChanged).results.length, 1, "RSS differences are not hidden by identical EVA bounds");
   const original = JSON.stringify(first);
   const unmodeled = components(workspace).find(component => component.ref === "R99");
   workspace = editProperty(workspace, unmodeled.id, "value", 2000);
   const fourth = { ...beginRun(workspace, { mode: "strict" }), results: third.results };
   assert.equal(compareRuns(workspace, third, fourth).parameters[0].fields.find(field => field.key === "value").engine, false);
   assert.equal(JSON.stringify(first), original, "Computing differences must not modify immutable runs");
+});
+
+test("removing an overload and exposing a missing parameter does not count as a voltage change", () => {
+  const workspace = createWorkspace(extraction());
+  const before = { ...beginRun(workspace, { mode: "automatic", load: "10" }), results: { B1: [], _issues: [
+    { block_id: "B1", code: "output_current_rating_exceeded", severity: "risk", reason: "10 A exceeds 0.2 A" },
+  ] } };
+  const after = { ...beginRun(workspace, { mode: "automatic", load: "0.1" }), results: { B1: [], _issues: [
+    { block_id: "B1", code: "missing_parameters", reason: "缺少压差上限" },
+  ] } };
+  const changes = compareRuns(workspace, before, after);
+  assert.deepEqual(changes.settings.find(field => field.key === "load"),
+    { key: "load", label: "共用负载", unit: "A", before: "10", after: "0.1" });
+  assert.deepEqual(changes.results, []);
+  assert.equal(changes.beforePoints + changes.afterPoints, 0);
+  assert.deepEqual(changes.diagnostics.map(change => [change.block_id, ...change.removed.map(item => item.category),
+    ...change.added.map(item => item.category)]), [["B1", "风险", "未评估"]]);
+  assert.match(changes.diagnostics[0].added[0].line, /缺少压差上限/);
 });

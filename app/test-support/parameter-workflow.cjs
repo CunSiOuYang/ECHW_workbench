@@ -122,14 +122,18 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   seedConditions(file);
   await evaluate('document.getElementById("p-temp-min").value="-40";document.getElementById("p-temp-max").value="85";document.getElementById("p-load").value="0.02";document.getElementById("parameter-reference").value="fixture project operating conditions"');
   win.webContents.send("load-json", file);
+  await until(() => evaluate("WorkflowUI.state.workspace"));
+  await evaluate('document.getElementById("btn-reanalyze").click()');
   await until(() => evaluate('WorkflowUI.state.workspace?.check && !WorkflowUI.state.busy'));
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 0);
   assert.equal(await evaluate('WorkflowUI.state.workspace.check.results._analysis_status'), "unavailable",
     "Initial checks must not borrow assumed precision or create an empty analysis round");
-  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), true);
+  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), false);
   assert.match(await evaluate('document.getElementById("current-round").textContent'), /当前检查/);
   assert.equal(fs.existsSync(path.join(directory, "wcca.md")), false, "Analysis does not generate a formal report automatically");
   await until(() => evaluate('overlay.img?.complete'));
+  await evaluate('document.getElementById("btn-parameter-research").onclick()');
+  await evaluate('document.getElementById("research-close").click()');
   await until(() => evaluate('WorkflowUI.state.workspace.enrichment?.job?.status === "queued"'));
   await evaluate('document.getElementById("btn-module-conditions").onclick()');
   const helpBounds = await evaluate(`(() => {
@@ -269,8 +273,10 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await evaluate('document.getElementById("component-save").click()');
   await until(() => evaluate('WorkflowUI.state.workspace.revision > 0'));
   assert.match(await evaluate('document.getElementById("workflow-status").textContent'), /待重新分析/);
-  assert.equal(await evaluate('WorkflowUI.comparison()'), null,
-    "There is no numeric history to compare before the first actual calculation");
+  assert.equal(await evaluate('WorkflowUI.comparison()?.pending'), true,
+    "Changes to the current draft may be previewed against its saved check");
+  assert.equal(await evaluate('document.getElementById("previous-round").disabled'), true,
+    "One check plus an uncalculated draft is not two saved records");
   assert.equal(await evaluate('document.getElementById("comparison-change-connector").classList.contains("hidden")'), true,
     "A first-round draft must not draw a fake previous-pane connector");
   await evaluate('document.getElementById("btn-reanalyze").click()');
@@ -341,21 +347,21 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.equal(await evaluate('overlay.components.filter(component=>overlayMarkerVisible(component)).some(component=>component.ref==="TP1")'), true,
     "A genuinely changed computed voltage must be visible on the result layer");
   await display("all");
-  const sameRoundPixels = await evaluate(`(() => {
-    const previous=document.getElementById("previous-round");const selected=previous.value;
-    previous.value=document.getElementById("current-round").value;previous.onchange();
+  const overlayPixels = await evaluate(`(() => {
     clearIssueSelection();clearLocationSelection();overlay.hoverComp=null;
     drawOverlay();WorkflowUI.drawComparison();
     const before=document.getElementById("comparison-canvas");const after=overlay.canvas;
-    const first=before.getContext("2d").getImageData(0,0,before.width,before.height).data;
-    const second=after.getContext("2d").getImageData(0,0,after.width,after.height).data;
-    let differences=0;for(let index=0;index<first.length;index++)if(first[index]!==second[index])differences++;
-    previous.value=selected;previous.onchange();
-    return {sameSize:before.width===after.width&&before.height===after.height,differences};
+    const marker=overlay.components.find(component=>component.ref==="R99");
+    const [x,y,w,h]=marker.bbox;
+    const first=before.getContext("2d").getImageData(x,y,w,h).data;
+    const second=after.getContext("2d").getImageData(x,y,w,h).data;
+    return {sameSize:before.width===after.width&&before.height===after.height,
+      sameMarker:first.every((value,index)=>value===second[index]),
+      sameRecordOffered:Array.from(document.getElementById("previous-round").options)
+        .some(option=>option.value===document.getElementById("current-round").value)};
   })()`);
-  assert.equal(sameRoundPixels.sameSize, true);
-  assert.equal(sameRoundPixels.differences, 0,
-    "Both panes must use identical drawing rules for the same immutable analysis round");
+  assert.deepEqual(overlayPixels, { sameSize: true, sameMarker: true, sameRecordOffered: false },
+    "Both panes must draw unchanged markers alike, and a record cannot compare against itself");
   const resultChanges = await evaluate(`(() => {
     const run=WorkflowUI.state.workspace.runs.at(-1);
     const results=JSON.parse(JSON.stringify(overlay.results));
@@ -510,6 +516,9 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     description: "5V low-dropout regulator", properties: { package: "SOT-223" }, source: { reference: "incomplete fixture BOM" } }] }));
   seedConditions(candidateFile);
   win.webContents.send("load-json", candidateFile);
+  await until(() => evaluate(`WorkflowUI.state.file === ${JSON.stringify(candidateFile)}`));
+  await evaluate('document.getElementById("btn-parameter-research").onclick()');
+  await evaluate('document.getElementById("research-close").click()');
   await until(() => evaluate('WorkflowUI.state.file.endsWith("654321fedcba\\\\extraction.json") && WorkflowUI.state.workspace.enrichment?.job?.status === "queued"'));
   const candidateResearchId = await evaluate('WorkflowUI.state.workspace.enrichment.job.id');
   const candidateTask = JSON.parse(fs.readFileSync(path.join(root, "copilot_inbox", candidateResearchId + ".request.json"), "utf8"));
@@ -602,12 +611,14 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   fs.writeFileSync(diagnosticFile, JSON.stringify(diagnosticModel));
   await evaluate('document.getElementById("parameter-reference").value=""');
   win.webContents.send("load-json", diagnosticFile);
+  await until(() => evaluate(`WorkflowUI.state.file === ${JSON.stringify(diagnosticFile)}`));
+  await evaluate('document.getElementById("btn-reanalyze").click()');
   await until(() => evaluate('WorkflowUI.state.file.endsWith("d1a600000001\\\\extraction.json") && WorkflowUI.state.workspace?.check && !WorkflowUI.state.busy'));
   assert.equal(await evaluate('document.getElementById("p-load").value'), "",
     "A different archive must not inherit the previous project's load");
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 0);
   assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "conditions");
-  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), true);
+  assert.equal(await evaluate('document.getElementById("btn-generate-report").disabled'), false);
   await captureConditionState("first-check-conditions", "condition-overview");
   assert.equal(await evaluate('document.querySelectorAll("#joint-issues [data-diagnostic-root]").length'), 2,
     "Two independent Buck roots sharing one project condition must form one root-cause group plus the separate unsupported model");
@@ -681,13 +692,17 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   await until(() => evaluate('WorkflowUI.state.moduleId === "B4"'));
   assert.match(await evaluate('document.getElementById("module-diagnostic-body").textContent'), /模型待核对.*不会自动注册/s);
   await evaluate('document.getElementById("module-diagnostic-close").click();document.body.classList.remove("show-workflow-inputs")');
-  await evaluate('document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2 && !WorkflowUI.state.busy'));
-  await evaluate(`document.getElementById("current-round").value=WorkflowUI.state.workspace.runs[0].id;
-    document.getElementById("current-round").onchange()`);
+  await evaluate('document.getElementById("btn-reanalyze").onclick()');
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 1,
+    "Recalculating unmodified inputs must not add a duplicate numeric round");
+  await evaluate(`(() => {
+    const current = document.getElementById("current-round");
+    current.value = ${JSON.stringify(JSON.parse(initialCheck).id)};
+    return current.onchange();
+  })()`);
   await evaluate('WorkflowUI.openModule("B4")');
   await until(() => evaluate('WorkflowUI.state.moduleId === "B4" && WorkflowUI.state.moduleReadonly'));
-  assert.match(await evaluate('document.getElementById("module-diagnostic-round").textContent'), /第 1 轮.*历史只读/);
+  assert.match(await evaluate('document.getElementById("module-diagnostic-round").textContent'), /检查记录.*历史只读.*无电压结果/);
   assert.equal(await evaluate('document.querySelector("[data-workflow-stage]").dataset.workflowStage'), "history");
   await evaluate('WorkflowUI.openModule("B1")');
   await until(() => evaluate('WorkflowUI.state.moduleId === "B1"'));
@@ -729,7 +744,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     "Changing a module exception must preserve the separately displayed and applied common load");
   await evaluate('document.querySelector(".module-configurations").open=true;document.querySelector("[data-condition-edit=temperature]").click()');
   await evaluate('document.querySelector("[data-analysis-field=tempMin]").value="-10";document.querySelector("[data-analysis-field=tempMin]").dispatchEvent(new Event("input"));document.getElementById("btn-reanalyze").click()');
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 2,
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 1,
     "Unsaved inline edits cannot be bypassed by starting analysis");
   assert.match(await evaluate('document.getElementById("analysis-conditions-error").textContent'), /先应用或取消/);
   await evaluate('document.getElementById("analysis-conditions-close").click()');
@@ -758,7 +773,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.ok(await evaluate('document.querySelector("#condition-overview [data-condition-todo=temperature]") !== null'));
   await evaluate('document.getElementById("btn-reanalyze").click()');
   await until(() => evaluate('WorkflowUI.state.workspace.check && !WorkflowUI.state.busy'));
-  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 2,
+  assert.equal(await evaluate('WorkflowUI.state.workspace.runs.length'), 1,
     "A later unavailable check must not append an empty round or discard existing results");
   assert.equal(await evaluate('WorkflowUI.state.workspace.check.results.B1.length'), 0,
     "A saved assumption must not bypass formal condition validation");
@@ -771,7 +786,7 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
   assert.equal(await evaluate('WorkflowUI.state.panelReadonly'), true);
   await evaluate(`document.getElementById("component-close").click();document.getElementById("current-round").value=${JSON.stringify(preservedCheck)};document.getElementById("current-round").onchange()`);
   await evaluate('document.getElementById("analysis-mode").value="exploratory";document.getElementById("analysis-mode").dispatchEvent(new Event("input"));document.getElementById("btn-reanalyze").click()');
-  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 3 && !WorkflowUI.state.busy'));
+  await until(() => evaluate('WorkflowUI.state.workspace.runs.length === 2 && !WorkflowUI.state.busy'));
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results._settings.mode'), "exploratory");
   assert.equal(await evaluate('WorkflowUI.state.workspace.runs.at(-1).results.B1.length'), 1);
   assert.equal(await evaluate('JSON.stringify(WorkflowUI.state.workspace.runs[0])'), diagnosticSnapshot);
@@ -791,6 +806,8 @@ module.exports = async function verifyParameterWorkflow(win, root, image) {
     } });
     await evaluate('document.getElementById("analysis-mode").value="strict"');
     win.webContents.send("load-json", file);
+    await until(() => evaluate(`WorkflowUI.state.file === ${JSON.stringify(file)}`));
+    await evaluate('document.getElementById("btn-reanalyze").click()');
     await until(() => evaluate(`WorkflowUI.state.file.endsWith(${JSON.stringify(fingerprint + "\\extraction.json")}) && WorkflowUI.state.workspace.runs.length===1 && !WorkflowUI.state.busy`));
     return { file, model };
   };
@@ -933,6 +950,11 @@ module.exports.verifyScopedResearch = async function verifyScopedResearch(win, r
     source: { ...conditionSource, reference: "fixture supply" },
   }])) });
   win.webContents.send("load-json", file);
+  await until(() => evaluate(`WorkflowUI.state.file === ${JSON.stringify(file)}`));
+  await evaluate('document.getElementById("btn-reanalyze").click()');
+  await until(() => evaluate('WorkflowUI.state.workspace?.check && !WorkflowUI.state.busy'));
+  await evaluate('document.getElementById("btn-parameter-research").onclick()');
+  await evaluate('document.getElementById("research-close").click()');
   await until(() => evaluate('WorkflowUI.state.workspace?.enrichment?.job?.status === "queued"'));
   const inbox = path.join(root, "copilot_inbox");
   const originalId = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
@@ -950,6 +972,15 @@ module.exports.verifyScopedResearch = async function verifyScopedResearch(win, r
   const firstClaim = command(failedMonitor, originalId, "Claim");
   command(failedMonitor, originalId, "Progress", ["-ClaimId", firstClaim.claim_id, "-Stage", "error", "-Message", "Synthetic scoped retry fixture failure"]);
   await until(() => evaluate('WorkflowUI.state.backendStatus?.task_state === "error"'));
+  const reconnect = JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"), "-Mode", "Confirm", "-DataRoot", root,
+    "-SessionId", failedMonitor.session_id, "-CopilotConfirmed", "-WaitSeconds", "0"],
+  { encoding: "utf8", timeout: 15000 }).trim());
+  assert.equal(reconnect.result, "READY", "The confirmed session remains available for explicit retry");
+  assert.equal(reconnect.task_state, "error");
+  assert.equal(fs.existsSync(path.join(inbox, ".listener-control.json")), false);
+  assert.equal((await monitorFor(originalId)).task_progress.dispatch_id, failedMonitor.task_progress.dispatch_id,
+    "Same-session reconnect must not change the failed lookup's dispatch");
   await evaluate('document.querySelector("#joint-issues [data-issue-block=B1]").click()');
   await until(() => evaluate('document.querySelector("[data-parameter-action=source][data-parameter-key=acc_total]") !== null'));
   await evaluate('document.querySelector("[data-parameter-action=source][data-parameter-key=acc_total]").click()');
@@ -1067,6 +1098,9 @@ module.exports.verifyDocuments = async function verifyDocuments(win, root, image
   fs.writeFileSync(file, JSON.stringify({ source_image: "document-fixture", blocks: [{ id: "B1", name: "LDO", topology: "ldo_fixed",
     input_net: "VIN", output_net: "OUT", components: [{ ref: "U1", role: "regulator", part: "MIC5209-5.0", bbox: [0, 0, 1, 1] }], test_points: [] }] }));
   win.webContents.send("load-json", file);
+  await until(() => evaluate(`WorkflowUI.state.file === ${JSON.stringify(file)}`));
+  await evaluate('document.getElementById("btn-parameter-research").onclick()');
+  await evaluate('document.getElementById("research-close").click()');
   await until(() => evaluate('WorkflowUI.state.workspace?.enrichment?.job?.status === "queued"'));
   const id = await evaluate('WorkflowUI.state.workspace.enrichment.job.id');
   const task = JSON.parse(fs.readFileSync(path.join(root, "copilot_inbox", id + ".request.json"), "utf8"));

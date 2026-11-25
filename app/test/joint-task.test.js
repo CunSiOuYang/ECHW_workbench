@@ -117,3 +117,65 @@ test("sources from separate PDF documents keep their own page provenance", t => 
   assert.notEqual(result.sources[0].id, result.sources[1].id);
   assert.deepEqual(result.sources.map(source => source.pdf), metadata.map(source => source.pdf));
 });
+
+test("optional PDF hints attach to their deduplicated source IDs without changing archive identity", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-pdf-hint-task-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const a = path.join(root, "sheet.png"), b = path.join(root, "bom.png");
+  fs.writeFileSync(a, "fixture sheet"); fs.writeFileSync(b, "fixture BOM");
+  const size = () => ({ width: 100, height: 80 });
+  const sheet = { name: "sheet.pdf", doc_fp: "111111111111", page_no: 2 };
+  const table = { name: "bom.pdf", doc_fp: "222222222222", page_no: 2 };
+  const roles = ["circuit", "circuit", "bom"];
+  const metadata = [{ pdf: sheet, localHint: { ...sheet, text: { refs: ["U1"], explicit_parts: [] } } },
+    { pdf: sheet }, { pdf: table, localHint: { ...table, text: { reason: "no_text" } } }];
+  const result = submitJointTask(root, [a, a, b], size, null, roles, metadata);
+  const file = path.join(root, "copilot_inbox", result.fingerprint + ".request.json");
+  const request = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(request.local_pdf.pages.map(page => [page.source_id, page.doc_fp, page.status]), [
+    [result.sources[0].id, sheet.doc_fp, "ready"], [result.sources[1].id, table.doc_fp, "fallback"],
+  ]);
+  const manifestPath = path.join(result.archiveDir, "task.json");
+  const manifest = fs.readFileSync(manifestPath, "utf8");
+  assert.equal(JSON.parse(manifest).local_pdf, undefined);
+  assert.deepEqual(JSON.parse(manifest).sources, result.sources);
+  fs.writeFileSync(path.join(result.archiveDir, "extraction.json"), "{}");
+  fs.unlinkSync(file);
+  const cached = submitJointTask(root, [a, b], size, null, ["circuit", "bom"], [{ pdf: sheet }, { pdf: table }]);
+  assert.equal(cached.fingerprint, result.fingerprint);
+  assert.equal(cached.alreadyDone, true);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), manifest);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("resubmitting a legacy empty recognition creates a separate task once and keeps the original archive", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-joint-detail-retry-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const files = [path.join(root, "circuit.png"), path.join(root, "bom.png")];
+  for (const [index, file] of files.entries()) fs.writeFileSync(file, `synthetic page ${index}`);
+  const run = () => submitJointTask(root, files, () => ({ width: 120, height: 80 }), null, ["circuit", "bom"]);
+  const first = run();
+  const inbox = path.join(root, "copilot_inbox");
+  fs.unlinkSync(path.join(inbox, first.fingerprint + ".request.json"));
+  const manifestPath = path.join(first.archiveDir, "task.json");
+  const { recognition_version, ...legacy } = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const oldInput = JSON.stringify({ sources: legacy.sources, blocks: [{ id: "B1" }] });
+  const legacyModel = path.join(first.archiveDir, "extraction.json");
+  fs.writeFileSync(manifestPath, JSON.stringify(legacy));
+  fs.writeFileSync(legacyModel, oldInput);
+  assert.equal(run().fingerprint, first.fingerprint, "Submissions reuse a legacy nonempty model");
+  const empty = JSON.stringify({ sources: legacy.sources, blocks: [], inventory: [{ ref: "U1" }] });
+  fs.writeFileSync(legacyModel, empty);
+  fs.writeFileSync(path.join(first.archiveDir, "workspace.json"), "old history");
+  const retry = run();
+  assert.notEqual(retry.fingerprint, first.fingerprint);
+  assert.equal(retry.alreadyDone, false);
+  assert.deepEqual(retry.sources, first.sources, "Original source IDs and uses must remain stable");
+  assert.equal(run().alreadyQueued, true, "Repeated submissions while pending must not fork another task");
+  fs.writeFileSync(path.join(retry.archiveDir, "extraction.json"), empty);
+  fs.unlinkSync(path.join(inbox, retry.fingerprint + ".request.json"));
+  assert.equal(run().fingerprint, retry.fingerprint, "Reuse the completed new attempt without looping");
+  assert.equal(run().alreadyDone, true);
+  assert.equal(fs.readFileSync(legacyModel, "utf8"), empty);
+  assert.equal(fs.readFileSync(path.join(first.archiveDir, "workspace.json"), "utf8"), "old history");
+});

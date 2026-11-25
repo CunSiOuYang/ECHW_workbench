@@ -1,11 +1,29 @@
-"""Validate explicit sheet connections before building a deterministic power tree."""
+"""Resolve power inputs once for both topology inspection and WCCA."""
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 import math
 from pathlib import PureWindowsPath
+from typing import Literal
 
-from .models import Extraction, RailRange
+from .models import CircuitBlock, Extraction, RailRange
+
+
+@dataclass
+class SupplyInput:
+    status: Literal["connected", "external", "unknown", "pending", "conflict", "cycle"]
+    upstream: str = ""
+    cross_page: bool = False
+    candidates: list[str] = field(default_factory=list)
+    nominal: float | None = None
+    tolerance: float | None = None
+    trial: bool = False
+    blocked: bool | None = None
+
+
+def supply_graph(inputs: dict[str, SupplyInput]) -> dict:
+    return {"schema_version": 1, "inputs": {bid: asdict(item) for bid, item in inputs.items()}}
 
 
 def _number(value, label, positive=False):
@@ -16,7 +34,7 @@ def _number(value, label, positive=False):
     return value
 
 
-def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow_unresolved: bool = False):
+def _validated_links(extraction: Extraction, blocks: dict[str, CircuitBlock]):
     if extraction.schema_version != 2 or len(extraction.sources) < 2:
         raise ValueError("Joint extraction requires schema_version 2 and at least two sources")
     sources = {}
@@ -45,16 +63,12 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow
         if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > sources[sid]["width"] or y + h > sources[sid]["height"]:
             raise ValueError(f"{label}: bbox exceeds original image bounds")
 
-    blocks = {}
-    if not extraction.blocks:
-        raise ValueError("No supported power blocks identified in this joint extraction")
     occurrences = set()
     for block in extraction.blocks:
-        if not block.id or block.id in blocks or block.source_id not in sources:
+        if block.source_id not in sources:
             raise ValueError(f"Invalid/duplicate block ID or source: {block.id}")
         if not block.input_net or not block.output_net:
             raise ValueError(f"Block {block.id}: input_net/output_net required")
-        blocks[block.id] = block
         tp_ids = set()
         for item in [*block.components, *block.test_points]:
             ref = item.ref if hasattr(item, "ref") else item.id
@@ -72,10 +86,10 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow
                     raise ValueError(f"Duplicate occurrence {key}; model repeated symbols once using locations")
                 occurrences.add(key)
 
-    parents = {}
+    confirmed: dict[str, list[tuple[str, bool]]] = {}
+    pending: dict[str, list[str]] = {}
     ids = set()
     rejected = set()
-    pending = set()
     for link in extraction.connections:
         lid = link.get("id")
         if not lid or lid in ids:
@@ -101,56 +115,128 @@ def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow
         if ends[0].id == ends[1].id:
             raise ValueError(f"Connection {lid}: self connection")
         if link["status"] == "pending":
-            if not allow_unresolved:
-                raise ValueError(f"Connection {lid} is unconfirmed; confirm or reject it before WCCA")
-            pending.add(ends[1].id)
-        if link["status"] == "confirmed":
-            if ends[1].id in parents:
-                raise ValueError(f"Block {ends[1].id}: multiple input producers")
-            parents[ends[1].id] = ends[0].id
+            pending.setdefault(ends[1].id, []).append(ends[0].id)
+        elif link["status"] == "confirmed":
+            cross_page = ends[0].source_id != ends[1].source_id or link["from"]["source_id"] != link["to"]["source_id"]
+            confirmed.setdefault(ends[1].id, []).append((ends[0].id, cross_page))
         elif link["status"] == "rejected":
             rejected.add((ends[0].id, ends[1].id))
+    return confirmed, pending, rejected
 
-    # Only same-sheet net names may imply a connection. Cross-sheet names require evidence.
-    for block in extraction.blocks:
-        if block.id in parents or block.id in pending:
-            continue
-        matches = [b.id for b in extraction.blocks if b.id != block.id and
-                   b.source_id == block.source_id and b.output_net == block.input_net and
-                   (b.id, block.id) not in rejected]
-        if len(matches) > 1:
-            raise ValueError(f"Block {block.id}: ambiguous local power net")
-        if matches:
-            parents[block.id] = matches[0]
 
-    external = {}
-    for entry in extraction.external_inputs:
+def resolve_supply(extraction: Extraction, *, allow_unresolved: bool = False) -> tuple[dict[str, SupplyInput], dict[str, RailRange]]:
+    joint = bool(extraction.sources) or extraction.schema_version != 1
+    blocks = {block.id: block for block in extraction.blocks}
+    if len(blocks) != len(extraction.blocks) or any(not block_id for block_id in blocks):
+        raise ValueError("Invalid or duplicate block IDs")
+    confirmed, pending, rejected = _validated_links(extraction, blocks) if joint else ({}, {}, set())
+
+    producers: dict[tuple[str, str], list[str]] = {}
+    for block in blocks.values():
+        if block.output_net:
+            producers.setdefault((block.source_id if joint else "", block.output_net), []).append(block.id)
+    entries: dict[str, list[dict]] = {}
+    for entry in extraction.external_inputs if joint or extraction.parameter_workflow else []:
         bid = entry.get("block_id")
-        if bid not in blocks or bid in external or bid in parents:
-            raise ValueError(f"Invalid/duplicate external input: {bid}")
-        if allow_unresolved and (entry.get("nominal") is None or entry.get("tolerance") is None):
-            continue
-        nom = _number(entry.get("nominal"), f"{bid}.nominal")
-        tol = _number(entry.get("tolerance"), f"{bid}.tolerance")
-        if nom == 0 or not 0 <= tol < 1:
-            raise ValueError(f"{bid}: external nominal must be nonzero and tolerance in [0,1)")
-        external[bid] = RailRange(f"input:{bid}", nom, nom - abs(nom) * tol, nom + abs(nom) * tol)
+        if bid not in blocks:
+            raise ValueError(f"Invalid external input: {bid}")
+        entries.setdefault(bid, []).append(entry)
+    common = None
+    if not joint and extraction.vin_nom is not None:
+        common = {"nominal": extraction.vin_nom, "tolerance": extraction.vin_tol}
+        _external_values(common, "Global input", allow_unresolved=False)
 
+    inputs: dict[str, SupplyInput] = {}
+    external = {}
+    for bid, block in blocks.items():
+        explicit = confirmed.get(bid, [])
+        if bid in pending:
+            inputs[bid] = SupplyInput("pending", candidates=list(dict.fromkeys([*pending[bid], *(source for source, _ in explicit)])))
+            continue
+        # A matching net name only implies a connection on the same sheet.
+        choices = explicit or [(source, False) for source in producers.get((block.source_id if joint else "", block.input_net), [])
+                               if source != bid and (source, bid) not in rejected]
+        saved = entries.get(bid, [])
+        if len(choices) > 1 or len(saved) > 1 or choices and saved:
+            inputs[bid] = SupplyInput("conflict", candidates=list(dict.fromkeys(source for source, _ in choices)))
+        elif choices:
+            source, cross_page = choices[0]
+            inputs[bid] = SupplyInput("connected", upstream=source, cross_page=cross_page)
+        else:
+            entry = saved[0] if saved else common
+            if entry is None:
+                inputs[bid] = SupplyInput("unknown")
+                continue
+            nom, tol = _external_values(entry, bid, allow_unresolved=allow_unresolved)
+            source = entry.get("source")
+            inputs[bid] = SupplyInput("external" if nom is not None else "unknown", nominal=nom, tolerance=tol,
+                                      trial=isinstance(source, dict) and source.get("kind") == "proposal")
+            if nom is not None and tol is not None:
+                external[bid] = RailRange(f"input:{bid}", nom, nom - abs(nom) * tol, nom + abs(nom) * tol)
+
+    # Mark the cycle itself, not every branch that depends on it.
+    visited: set[str] = set()
+    for bid in inputs:
+        path: dict[str, int] = {}
+        current = bid
+        while current and current not in visited:
+            if current in path:
+                for member in list(path)[path[current]:]:
+                    inputs[member] = SupplyInput("cycle", candidates=[inputs[member].upstream])
+                break
+            path[current] = len(path)
+            current = inputs[current].upstream
+        visited.update(path)
+    return inputs, external
+
+
+def _external_values(entry: dict, bid: str, *, allow_unresolved: bool) -> tuple[float | None, float | None]:
+    nom = entry.get("nominal")
+    tol = entry.get("tolerance")
+    if nom is not None or not allow_unresolved:
+        nom = _number(nom, f"{bid}.nominal")
+        if nom == 0:
+            raise ValueError(f"{bid}: external nominal must be nonzero")
+    if tol is not None or not allow_unresolved:
+        tol = _number(tol, f"{bid}.tolerance")
+        if not 0 <= tol < 1:
+            raise ValueError(f"{bid}: external tolerance must be in [0,1)")
+    return nom, tol
+
+
+def prepare_power_tree(extraction: Extraction, *, allow_missing_inputs: bool, allow_unresolved: bool):
+    inputs, external = resolve_supply(extraction, allow_unresolved=allow_unresolved)
+    for bid, item in inputs.items():
+        if item.status == "pending" and not allow_unresolved:
+            raise ValueError(f"Block {bid}: unconfirmed supply connection; confirm or reject it before WCCA")
+        if item.status == "conflict":
+            raise ValueError(f"Block {bid}: ambiguous local power net, multiple input producers or conflicting external inputs")
+        if item.status == "cycle":
+            raise ValueError(f"Block {bid}: power tree contains a cycle")
+        if not allow_missing_inputs and item.status != "connected" and bid not in external:
+            raise ValueError(f"Block {bid}: disconnected/unconfirmed input; specify external_inputs or a confirmed connection")
+    parents = {bid: item.upstream for bid, item in inputs.items() if item.status == "connected"}
     ordered = []
-    remaining = dict(blocks)
+    remaining = {block.id: block for block in extraction.blocks}
     while remaining:
         ready = [bid for bid in remaining if bid not in parents or parents[bid] not in remaining]
         if not ready:
-            raise ValueError("Joint power tree contains a cycle")
+            raise ValueError("Power tree contains a cycle")
         for bid in ready:
             original = remaining.pop(bid)
             block = deepcopy(original)
             block.input_net = f"output:{parents[bid]}" if bid in parents else f"input:{bid}"
             block.output_net = f"output:{bid}"
-            if bid not in parents and bid not in external and not allow_missing_inputs:
-                raise ValueError(f"Block {bid}: disconnected/unconfirmed input; specify external_inputs or a confirmed connection")
             for tp, old in zip(block.test_points, original.test_points):
                 if old.net == original.output_net:
                     tp.net = block.output_net
             ordered.append(block)
+    return ordered, external, parents, inputs
+
+
+def prepare(extraction: Extraction, *, allow_missing_inputs: bool = False, allow_unresolved: bool = False):
+    if extraction.schema_version != 2 or len(extraction.sources) < 2:
+        raise ValueError("Joint extraction requires schema_version 2 and at least two sources")
+    ordered, external, parents, _ = prepare_power_tree(
+        extraction, allow_missing_inputs=allow_missing_inputs, allow_unresolved=allow_unresolved)
     return ordered, external, parents

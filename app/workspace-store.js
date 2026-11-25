@@ -1,7 +1,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter, effectiveExtraction, sameData, assessmentSummary, assessmentConclusion, components, calculationProperties } = require("./component-workspace");
+const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter,
+  effectiveExtraction, sameData, sameSettings, latestAssessmentSnapshot, assessmentSnapshots,
+  assessmentSummary, assessmentConclusion, components, calculationProperties } = require("./component-workspace");
 
 function renderAssessmentReport(snapshot) {
   const summary = assessmentSummary(snapshot);
@@ -96,11 +98,11 @@ function renderAssessmentReport(snapshot) {
   return { content: lines.join("\n"), summary };
 }
 
-function atomicJson(file, value) {
+function atomicWrite(file, content) {
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   const wait = new Int32Array(new SharedArrayBuffer(4));
   try {
-    fs.writeFileSync(temporary, JSON.stringify(value), "utf8");
+    fs.writeFileSync(temporary, content, "utf8");
     for (let attempt = 0; ; attempt++) {
       try { fs.renameSync(temporary, file); return; }
       catch (error) {
@@ -111,10 +113,79 @@ function atomicJson(file, value) {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
+const atomicJson = (file, value) => atomicWrite(file, JSON.stringify(value));
+
+function saveAssessment(workspace, snapshot) {
+  const last = latestAssessmentSnapshot(workspace);
+  const comparable = record => {
+    const { _model, _settings, ...results } = record.results;
+    return { extraction: record.extraction, overrides: record.overrides || {},
+      enrichment: record.enrichment?.values || {}, results };
+  };
+  if (last && sameSettings(last.settings, snapshot.settings) &&
+      sameData(comparable(last), comparable(snapshot)) && sameData(last.results._settings, snapshot.results._settings)) {
+    return (workspace.assessment_revision ?? last.revision) === workspace.revision ? workspace
+      : { ...workspace, assessment_revision: workspace.revision };
+  }
+  if (assessmentSnapshots(workspace).length >= 100) throw new Error("当前档案已达到 100 条评估记录，请归档后新建任务");
+  const { results, ...run } = snapshot;
+  return completeRun(workspace, run, results);
+}
+
+function assessmentReportFile(directory, snapshot) {
+  const key = crypto.createHash("sha256").update(snapshot.id).digest("hex").slice(0, 24);
+  return path.join(directory, "reports", `assessment-${key}.md`);
+}
+
+function savedAssessmentReport(directory, snapshot, content) {
+  const file = assessmentReportFile(directory, snapshot);
+  if (fs.existsSync(file)) return file;
+  const reports = path.dirname(file);
+  if (snapshot.kind === "check") {
+    const legacy = path.join(reports, "current-assessment.md");
+    return fs.existsSync(legacy) && fs.readFileSync(legacy, "utf8") === content ? legacy : null;
+  }
+  return [`assessment-${snapshot.number}.md`, `round-${snapshot.number}.md`]
+    .map(name => path.join(reports, name)).find(candidate => fs.existsSync(candidate)) || null;
+}
+
+function legacyArchive(directory, baseline) {
+  let snapshot = null;
+  let reportPath = null;
+  let notice = "";
+  for (const name of ["wcca", "extraction.wcca"]) {
+    const report = path.join(directory, name + ".md");
+    const result = path.join(directory, name + ".json");
+    const hasReport = fs.existsSync(report);
+    if (hasReport && !reportPath) reportPath = report;
+    if (!fs.existsSync(result)) continue;
+    try {
+      const results = JSON.parse(fs.readFileSync(result, "utf8"));
+      if (!results?._model || !sameData(results._model, baseline)) {
+        notice = "旧版结果未能与原识别模型核对，不在图纸上叠加。";
+        continue;
+      }
+      if (results._issues != null && !Array.isArray(results._issues)) throw new Error("旧版诊断格式无效");
+      const { mode, temp_min, temp_max, r_tol, tcr_ppm, aging, load_current_a, reference } = results._settings || {};
+      const settings = conditionSettings({}, {
+        mode: ["strict", "automatic", "exploratory"].includes(mode) ? mode : "legacy",
+        tempMin: temp_min, tempMax: temp_max, rTol: r_tol, tcr: tcr_ppm, aging, load: load_current_a,
+        reference: reference || "",
+      });
+      snapshot = { id: "legacy", kind: "legacy", extraction: results._model, settings, results };
+      return { snapshot, reportPath: hasReport ? report : reportPath, notice: "" };
+    } catch (error) {
+      notice = `无法恢复旧版结果：${error.message}`;
+    }
+  }
+  return { snapshot, reportPath, notice: notice || (reportPath ? "仅保存了旧版报告，无可核对的图纸叠加结果。" : "") };
+}
+
 class WorkspaceStore {
   constructor(dataRoot) {
     this.dataRoot = path.resolve(dataRoot);
     this.busy = new Set();
+    this.preflight = null;
   }
 
   directory(jsonPath) {
@@ -125,19 +196,25 @@ class WorkspaceStore {
     return path.dirname(file);
   }
 
-  load(jsonPath) {
+  load(jsonPath, { persist = true } = {}) {
     const directory = this.directory(jsonPath);
     const file = path.join(directory, "workspace.json");
     if (fs.existsSync(file)) {
       const workspace = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (workspace.schema_version !== 1 || !workspace.baseline || !Array.isArray(workspace.runs)) throw new Error("Unsupported workspace version");
+      if (workspace.schema_version !== 1 || !workspace.baseline || !Array.isArray(workspace.runs) ||
+          workspace.checks !== undefined && !Array.isArray(workspace.checks)) throw new Error("Unsupported workspace version");
       return workspace;
     }
     const bomPath = path.join(directory, "bom.json");
     const workspace = createWorkspace(JSON.parse(fs.readFileSync(jsonPath, "utf8")),
       fs.existsSync(bomPath) ? JSON.parse(fs.readFileSync(bomPath, "utf8")) : {});
-    atomicJson(file, workspace);
+    if (persist) atomicJson(file, workspace);
     return workspace;
+  }
+
+  open(jsonPath) {
+    const workspace = this.load(jsonPath, { persist: false });
+    return { workspace, legacy: legacyArchive(this.directory(jsonPath), workspace.baseline) };
   }
 
   save(jsonPath, expectedRevision, edits = [], choices = {}) {
@@ -196,7 +273,7 @@ class WorkspaceStore {
     const directory = this.directory(jsonPath);
     if (this.busy.has(directory)) throw new Error("正在计算，无法替换 BOM");
     const workspace = this.load(jsonPath);
-    if (workspace.runs.length || Object.keys(workspace.overrides).length) throw new Error("已有调参或计算轮次；更换 BOM 需要新建分析任务，以保留最初识别基线");
+    if (latestAssessmentSnapshot(workspace) || Object.keys(workspace.overrides).length) throw new Error("已有调参或评估记录；更换 BOM 需要新建分析任务，以保留最初识别基线");
     const next = createWorkspace(workspace.baseline, bom);
     atomicJson(path.join(directory, "bom.json"), next.bom);
     atomicJson(path.join(directory, "workspace.json"), next);
@@ -211,6 +288,8 @@ class WorkspaceStore {
     const next = transform(JSON.parse(JSON.stringify(workspace)));
     if (JSON.stringify(next.baseline) !== JSON.stringify(workspace.baseline) ||
         JSON.stringify(next.runs) !== JSON.stringify(workspace.runs) ||
+        JSON.stringify(next.checks) !== JSON.stringify(workspace.checks) ||
+        next.assessment_revision !== workspace.assessment_revision ||
         JSON.stringify(next.check) !== JSON.stringify(workspace.check) ||
         JSON.stringify(next.overrides) !== JSON.stringify(workspace.overrides)) throw new Error("补参不能修改原始基线、历史或手动覆盖");
     const valuesChanged = !sameData(next.enrichment?.values || {}, workspace.enrichment?.values || {});
@@ -220,7 +299,12 @@ class WorkspaceStore {
     return next;
   }
 
-  async analyze(jsonPath, expectedRevision, settings, calculate) {
+  pendingAssessment(jsonPath, snapshotId) {
+    return snapshotId && this.preflight?.file === path.resolve(jsonPath) &&
+      this.preflight.snapshot.id === snapshotId ? this.preflight.snapshot : null;
+  }
+
+  async analyze(jsonPath, expectedRevision, settings, calculate, { stage = false, isActive = () => true } = {}) {
     const directory = this.directory(jsonPath);
     if (this.busy.has(directory)) throw new Error("此档案已有计算任务");
     const workspace = this.load(jsonPath);
@@ -229,25 +313,26 @@ class WorkspaceStore {
     const run = beginRun(workspace, conditionSettings(workspace, settings));
     const pending = path.join(directory, ".running-" + run.id);
     this.busy.add(directory);
+    if (stage || this.preflight?.file === path.resolve(jsonPath)) this.preflight = null;
     try {
       fs.mkdirSync(pending);
       const inputPath = path.join(pending, "input.json");
       atomicJson(inputPath, run.extraction);
       const results = await calculate({ inputPath, outputPath: path.join(pending, "results.md"), run });
       if (!results || !["complete", "partial", "unavailable"].includes(results._analysis_status)) throw new Error("引擎未返回有效分析结果");
+      if (!isActive()) throw new Error("本次计算已取消，保留已保存的评估");
       if (!fs.existsSync(jsonPath)) throw new Error("分析档案已被删除");
       const hasValues = Object.entries(results).some(([id, points]) =>
         !id.startsWith("_") && Array.isArray(points) && points.length > 0);
-      let next;
-      if (!hasValues) {
-        const { number, ...snapshot } = run;
-        next = { ...workspace, check: { ...snapshot, kind: "check",
-          results, completed_at: new Date().toISOString() } };
-      } else {
-        if (workspace.runs.length >= 100) throw new Error("当前档案已达到 100 轮，请归档后新建任务");
-        next = completeRun(workspace, run, results);
+      const { number, ...inputs } = run;
+      const snapshot = { ...inputs, ...(hasValues ? { number } : { kind: "check" }),
+        results, completed_at: new Date().toISOString() };
+      if (stage) {
+        this.preflight = { file: path.resolve(jsonPath), snapshot };
+        return snapshot;
       }
-      atomicJson(path.join(directory, "workspace.json"), next);
+      const next = saveAssessment(workspace, snapshot);
+      if (next !== workspace) atomicJson(path.join(directory, "workspace.json"), next);
       return next;
     } finally {
       fs.rmSync(pending, { recursive: true, force: true });
@@ -257,29 +342,44 @@ class WorkspaceStore {
 
   deliver(jsonPath, snapshotId) {
     const directory = this.directory(jsonPath);
+    if (this.busy.has(directory)) throw new Error("本轮正在计算，暂不能交付评估");
     const workspace = this.load(jsonPath);
-    const snapshot = workspace.check?.id === snapshotId ? workspace.check
-      : workspace.runs.find(run => run.id === snapshotId);
+    const staged = this.pendingAssessment(jsonPath, snapshotId);
+    if (staged && staged.revision !== workspace.revision) throw new Error("评估输入已变化，请重新评估");
+    const next = staged ? saveAssessment(workspace, staged) : workspace;
+    const snapshot = staged ? latestAssessmentSnapshot(next) : assessmentSnapshots(workspace).find(run => run.id === snapshotId);
     if (!snapshot) throw new Error("评估快照已变化，请重新加载当前结果");
     const { content, summary } = renderAssessmentReport(snapshot);
-    const reports = path.join(directory, "reports");
-    fs.mkdirSync(reports, { recursive: true });
-    const file = path.join(reports, snapshot.kind === "check" ? "current-assessment.md" : `assessment-${snapshot.number}.md`);
-    fs.writeFileSync(file, content, "utf8");
-    return { snapshot_id: snapshotId, revision: snapshot.revision, path: file, content, summary };
+    const saved = savedAssessmentReport(directory, snapshot, content);
+    const file = saved || assessmentReportFile(directory, snapshot);
+    if (!saved) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      atomicWrite(file, content);
+    }
+    try {
+      if (next !== workspace) atomicJson(path.join(directory, "workspace.json"), next);
+    } catch (error) {
+      if (!saved) fs.rmSync(file, { force: true });
+      throw error;
+    }
+    if (staged) this.preflight = null;
+    return { snapshot_id: snapshot.id, revision: next.revision, path: file,
+      content: saved ? fs.readFileSync(saved, "utf8") : content, summary, workspace: next };
   }
 
-  report(jsonPath, runId) {
+  report(jsonPath, snapshotId) {
     const directory = this.directory(jsonPath);
-    const workspace = this.load(jsonPath);
-    const run = workspace.runs.find(item => item.id === runId);
-    if (!run) throw new Error("请选择一个已完成的分析轮次");
-    const { content } = renderAssessmentReport(run);
-    const reports = path.join(directory, "reports");
-    fs.mkdirSync(reports, { recursive: true });
-    const reportPath = path.join(reports, `round-${run.number}.md`);
-    fs.writeFileSync(reportPath, content, "utf8");
-    return { path: reportPath, content, number: run.number };
+    const workspace = this.load(jsonPath, { persist: false });
+    if (snapshotId === "legacy") {
+      const legacy = legacyArchive(directory, workspace.baseline);
+      if (!legacy.reportPath) throw new Error("此档案未保存旧版报告");
+      return { path: legacy.reportPath, content: fs.readFileSync(legacy.reportPath, "utf8"), notice: legacy.notice };
+    }
+    const snapshot = assessmentSnapshots(workspace).find(item => item.id === snapshotId);
+    if (!snapshot) throw new Error("请选择已保存的评估结果");
+    const { content } = renderAssessmentReport(snapshot);
+    const saved = savedAssessmentReport(directory, snapshot, content);
+    return { path: saved, content: saved ? fs.readFileSync(saved, "utf8") : content, number: snapshot.number };
   }
 }
 

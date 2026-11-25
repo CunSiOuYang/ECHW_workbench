@@ -31,7 +31,7 @@
   <div class="tabs">
     <button class="tab active" data-tab="flow">工作台</button>
     <button class="tab legacy-control" data-tab="overlay">🖼️ 原理图叠加</button>
-    <button class="tab" data-tab="library">🗄️ 图纸柜</button>
+    <button class="tab" data-tab="library">图纸库</button>
   </div>
 
   <!-- 标签页 1:分析流程 -->
@@ -59,9 +59,10 @@
             <details>
               <summary>历史与对比</summary>
               <div class="row">
-                <label>查看 <select id="current-round" aria-label="当前分析轮次"></select></label>
-                <label>对比 <select id="previous-round" aria-label="对比分析轮次"></select></label>
+                <label>查看 <select id="current-round" aria-label="当前评估记录"></select></label>
+                <label>对比 <select id="previous-round" aria-label="对比评估记录" aria-describedby="history-comparison-hint"></select></label>
               </div>
+              <p id="history-comparison-hint" class="muted"></p>
             </details>
             <details>
               <summary>图纸视图与图层</summary>
@@ -167,6 +168,10 @@
         <div class="workflow-control" id="workflow-results">
           <div id="condition-overview" aria-live="polite"></div>
           <section id="assessment-delivery" class="hidden" aria-live="polite"></section>
+          <details id="comparison-summary" class="comparison-summary" hidden>
+            <summary id="comparison-summary-title"></summary>
+            <div id="comparison-summary-content"></div>
+          </details>
         </div>
         <div class="card report-card legacy-control">
           <h2>📋 WCCA 报告</h2>
@@ -212,7 +217,13 @@
           <div class="comparison-canvas-wrapper"><canvas id="comparison-canvas"></canvas></div>
         </section>
         <section class="schematic-pane">
-          <h3 id="schematic-title" class="workflow-control" aria-live="polite"></h3>
+          <div class="schematic-header workflow-control">
+            <h3 id="schematic-title" aria-live="polite"></h3>
+            <details id="schematic-modules" hidden>
+              <summary id="schematic-module-count">模块</summary>
+              <div id="schematic-module-list" class="schematic-module-list" aria-label="按电源支路定位"></div>
+            </details>
+          </div>
           <div class="overlay-canvas-wrapper"><canvas id="overlay-canvas"></canvas></div>
         </section>
         <aside id="overlay-inspector" class="overlay-inspector hidden">
@@ -241,22 +252,35 @@
     </div>
   </div>
 
-  <!-- 标签页 3:图纸柜 -->
+  <!-- 标签页 3:图纸库 -->
   <div id="tab-library" class="tab-content">
-    <div class="overlay-container">
-      <div class="overlay-toolbar">
-        <input id="lib-search" type="search" placeholder="🔎 搜器件型号或位号(如 LM2675)…"
-               style="width:280px" />
-        <button id="btn-lib-refresh" class="ghost">🔄 刷新</button>
-        <button id="btn-lib-scan" class="ghost">📂 扫描文件夹登记图纸…</button>
-        <span style="flex:1"></span>
-        <span id="lib-stats" class="muted"></span>
+    <section class="drawing-library" aria-labelledby="drawing-library-title">
+      <div class="lib-header">
+        <div>
+          <h2 id="drawing-library-title">图纸库</h2>
+          <p class="muted">识图保存即入库。展开原图，查看各次选页、BOM 和评估记录。</p>
+        </div>
+        <button id="btn-lib-refresh" type="button" class="ghost">刷新</button>
       </div>
-      <div id="lib-results" class="muted" style="padding:0 4px 6px"></div>
-      <div id="lib-grid" class="lib-grid">
-        <p class="muted" style="padding:20px">暂无档案。分析过的图纸会自动出现在这里。</p>
+      <div class="lib-filter">
+        <input id="lib-search" type="search" aria-label="按原文件名搜索图纸" placeholder="搜索原文件名…" />
+        <span id="lib-stats" class="muted" role="status"></span>
       </div>
-    </div>
+      <div id="lib-results" class="muted lib-feedback" role="status"></div>
+      <div id="lib-grid" class="lib-list">
+        <p class="muted">正在读取图纸库…</p>
+      </div>
+      <details class="lib-tools">
+        <summary>更多工具</summary>
+        <div class="lib-filter">
+          <input id="lib-device-search" type="search" aria-label="按器件型号或位号查找档案" placeholder="搜索器件型号或位号…" />
+          <button id="btn-lib-scan" type="button" class="ghost">扫描文件夹登记图片</button>
+        </div>
+        <div id="lib-device-results" class="muted lib-feedback" role="status"></div>
+        <p class="muted">扫描只登记图片，尚未识图的文件不入库。</p>
+        <div id="lib-scan-status" class="muted lib-feedback" role="status"></div>
+      </details>
+    </section>
   </div>
   </div><!-- /app-main -->
 
@@ -306,7 +330,7 @@
         <button id="pdf-confirm">确定选择</button>
         <button id="pdf-close" class="ghost">取消</button>
       </div>
-      <p class="muted" style="margin:8px 16px">确定选页后，在主界面点击“开始 WCCA 分析”。</p>
+      <p class="muted" style="margin:8px 16px">先用缩略图选页，确定后只准备所选页的高清图。回到主界面点击“开始分析”才会提交。</p>
       <div id="pdf-grid" style="flex:1;overflow:auto;padding:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;align-content:start"></div>
     </div>
   </div>
@@ -323,6 +347,7 @@
     <p id="research-error" class="issue-warning" role="alert"></p>
   </dialog>
   <script src="component-workspace.js"></script>
+  <script src="pdf-evidence.js"></script>
   <script src="renderer.js"></script>
   <script src="workflow-ui.js"></script>
 </body>

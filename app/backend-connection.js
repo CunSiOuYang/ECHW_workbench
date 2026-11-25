@@ -37,13 +37,15 @@ function writeJson(file, value) {
 }
 
 class BackendConnection {
-  constructor(inbox) {
+  constructor(inbox, { ownedListenerPid = () => null } = {}) {
     this.inbox = inbox;
+    this.ownedListenerPid = ownedListenerPid;
     this.sessionId = crypto.randomUUID();
     this.startedAt = null;
     this.sequence = 0;
     this.signature = null;
     this.bootstrapMessage = null;
+    this.verifiedListenerId = null;
   }
 
   start(ownerCreatedAt, { executionMode = "external", installationRoot = null } = {}) {
@@ -56,6 +58,7 @@ class BackendConnection {
       this.bootstrapMessage = `已取消上次遗留的 ${cancelled.length} 项未完成请求,请重新选择并提交需要分析的图纸。`;
     }
     this.startedAt = Date.now();
+    this.verifiedListenerId = null;
     writeJson(path.join(this.inbox, ".connection.json"), {
       protocol_version: 2,
       session_id: this.sessionId,
@@ -161,6 +164,18 @@ class BackendConnection {
       };
     }
     const ack = readJson(path.join(this.inbox, ".connection-ack.json"));
+    const managed = request?.execution_mode === "app-owned";
+    const statusFile = path.join(this.inbox, ".status.json");
+    const managedWorker = this.startedAt && managed ? readJson(statusFile) : null;
+    if (managedWorker?.session_id === this.sessionId &&
+        managedWorker.system_state === "error" && !managedWorker.task_progress) {
+      return {
+        ...waiting,
+        connection_state: "error",
+        system_state: "error",
+        message: `监听器未就绪：${managedWorker.message || "请查看运行日志"}`,
+      };
+    }
     // A previous launch's ready file or heartbeat cannot acknowledge this launch.
     if (!this.startedAt || ack?.session_id !== this.sessionId) return waiting;
     const respondedAt = Date.parse(ack.responded_at);
@@ -191,9 +206,18 @@ class BackendConnection {
         Date.parse(ack.copilot_confirmed_at) !== confirmedAt ||
         respondedAt < confirmedAt) return waiting;
 
-    const worker = readJson(path.join(this.inbox, ".status.json"));
-    if (!worker || worker.vscode_side?.listener_id !== ack.listener_id) return waiting;
-    if (request.execution_mode === "app-owned" && worker.session_id === this.sessionId &&
+    const worker = managed ? managedWorker : readJson(statusFile);
+    const listener = worker?.vscode_side;
+    const matchingListener = listener?.listener_id === ack.listener_id;
+    // A rearming child writes its status before its new ack. Only a confirmed launch
+    // and the live process owned by this app can bridge that publication gap.
+    const ownedRearm = managed && this.verifiedListenerId === ack.listener_id &&
+      request.owner_pid === process.pid && worker?.session_id === this.sessionId &&
+      typeof listener?.listener_id === "string" && listener.listener_id &&
+      Number.isSafeInteger(listener.listener_pid) && listener.listener_pid > 0 &&
+      listener.listener_pid === this.ownedListenerPid() && ["ready", "extracting"].includes(worker.system_state);
+    if (!matchingListener && !ownedRearm) return waiting;
+    if (managed && worker.session_id === this.sessionId &&
         worker.system_state === "error" && worker.task_progress?.stage === "error") {
       return { connection_state: "connected", system_state: "error", task_state: "error",
         backlog_count: pending, progress: worker.task_progress, message: `识别未完成：${worker.message}` };
@@ -206,7 +230,6 @@ class BackendConnection {
       if (error.code !== "ENOENT") throw error;
     }
     const age = now - heartbeat;
-    const managed = request.execution_mode === "app-owned";
     const lease = worker.task_lease;
     const leaseUpdatedAt = Date.parse(lease?.updated_at);
     const leaseExpiresAt = Date.parse(lease?.expires_at);
@@ -235,6 +258,7 @@ class BackendConnection {
       throw new Error(`未知后端状态: ${worker.system_state}`);
     }
     if (worker.system_state === "starting_up") return waiting;
+    if (matchingListener) this.verifiedListenerId = ack.listener_id;
     const processing = ["processing_backlog", "extracting"].includes(worker.system_state);
     const busy = processing || pending > 0;
     return {

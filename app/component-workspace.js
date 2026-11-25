@@ -310,13 +310,19 @@
         source.values?.[key] === value));
   }
 
-  function inputConfiguration(model, blockId) {
+  function inputConfiguration(model, blockId, graph) {
     const block = model.blocks?.find(item => item.id === blockId);
     if (!block) return null;
-    const connection = model.connections?.find(link => link.status === "confirmed" && link.to.block_id === blockId);
-    const local = model.blocks.find(parent => parent.id !== blockId && block.input_net &&
-      parent.source_id === block.source_id && parent.output_net === block.input_net);
-    const upstream = connection?.from.block_id || local?.id || "";
+    const route = graph?.inputs?.[blockId];
+    let upstream = route?.status === "connected" ? route.upstream : "";
+    if (!route) {
+      const links = model.connections?.filter(link => link.to.block_id === blockId) || [];
+      const rejected = new Set(links.filter(link => link.status === "rejected").map(link => link.from.block_id));
+      const confirmed = links.filter(link => link.status === "confirmed").map(link => link.from.block_id);
+      const candidates = confirmed.length ? confirmed : model.blocks.filter(parent => parent.id !== blockId && block.input_net &&
+        parent.source_id === block.source_id && parent.output_net === block.input_net && !rejected.has(parent.id)).map(parent => parent.id);
+      if (candidates.length === 1 && !links.some(link => link.status === "pending")) upstream = candidates[0];
+    }
     const entry = model.external_inputs?.find(input => input.block_id === blockId);
     const nominal = entry?.nominal ?? model.vin_nom ?? null;
     const tolerance = entry?.tolerance ?? model.vin_tol ?? null;
@@ -328,23 +334,18 @@
       label_voltage: labelVoltage };
   }
 
-  function supplyFlow(model, blockId, results = {}, mode) {
+  function supplyFlow(model, blockId, results = {}, mode, graph = results._supply_graph) {
     const blocks = new Map((model.blocks || []).map(block => [block.id, block]));
-    if (!blocks.has(blockId)) return null;
-    const sheets = new Set((model.sources || []).map(source => source.id));
-    const index = (map, key, value) => {
-      if (!map.has(key)) map.set(key, []);
-      map.get(key).push(value);
-    };
-    const netKey = (block, net) => JSON.stringify([block.source_id || "", net]);
-    const providers = new Map(), incoming = new Map(), external = new Map(), issues = new Map();
-    for (const block of blocks.values()) if (block.output_net && (!sheets.size || sheets.has(block.source_id))) {
-      index(providers, netKey(block, block.output_net), block);
+    if (!blocks.has(blockId) || graph?.schema_version !== 1 || !graph.inputs || !Object.hasOwn(graph.inputs, blockId) ||
+        !graph.inputs[blockId]?.status) return null;
+    const issues = new Map();
+    for (const issue of results._issues || []) {
+      if (!issues.has(issue.block_id)) issues.set(issue.block_id, []);
+      issues.get(issue.block_id).push(issue);
     }
-    for (const link of model.connections || []) if (blocks.has(link.to?.block_id)) index(incoming, link.to.block_id, link);
-    for (const entry of model.external_inputs || []) index(external, entry.block_id, entry);
-    for (const issue of results._issues || []) index(issues, issue.block_id, issue);
 
+    const blocked = (id, route) => route?.blocked ?? (route?.status === "connected" && (issues.get(id) || []).some(issue =>
+      issue.code === "upstream_unavailable" && issue.upstream_block_id === route.upstream));
     const node = id => {
       const block = blocks.get(id);
       const local = issues.get(id) || [];
@@ -353,77 +354,34 @@
       const voltage = Array.isArray(points) ? points.find(point => block.test_points?.some(tp => tp.id === point.tp_id && tp.net === block.output_net) &&
         Number.isFinite(point.eva_min) && Number.isFinite(point.eva_max) && point.eva_min <= point.eva_max) : null;
       const warning = voltage && resultLabel(voltage, mode) !== "方案试算" ? voltage.warnings?.[0] : "";
-      const status = issue?.severity === "risk" || warning ? "risk" : issue?.code === "upstream_unavailable" ? "blocked"
+      const status = issue?.severity === "risk" || warning ? "risk" : blocked(id, graph.inputs[id]) ? "blocked"
         : issue ? "unassessed" : voltage ? "calculated" : Array.isArray(points) ? "unrecorded" : "pending";
       return { block, status, issue, warning, voltage: voltage || null };
     };
-    const validLink = (link, target) => {
-      const from = blocks.get(link.from?.block_id);
-      return from && from !== target && from.output_net && target.input_net &&
-        link.from.net === from.output_net && link.to.net === target.input_net &&
-        (!sheets.size || sheets.has(link.from.source_id) && sheets.has(link.to.source_id));
+    const input = graph.inputs[blockId];
+    const edge = (id, route) => {
+      if (route.status !== "connected" || route.upstream === id || !blocks.has(route.upstream)) return null;
+      return { from: node(route.upstream), to: node(id), net: blocks.get(route.upstream).output_net, crossPage: route.cross_page,
+        blocked: blocked(id, route) };
     };
-    const inputs = new Map(), parents = new Map();
-    for (const block of blocks.values()) {
-      const links = incoming.get(block.id) || [];
-      const pending = links.filter(link => link.status === "pending");
-      const confirmed = links.filter(link => link.status === "confirmed");
-      const rejected = new Set(links.filter(link => link.status === "rejected").map(link => link.from?.block_id));
-      const local = ((block.input_net && providers.get(netKey(block, block.input_net))) || [])
-        .filter(from => from !== block && !rejected.has(from.id));
-      const entries = external.get(block.id) || [];
-      const net = block.input_net || "";
-      if (pending.length || confirmed.length > 1 || confirmed.some(link => !validLink(link, block))) {
-        const status = pending.length ? "pending" : "conflict";
-        const candidates = [...new Set([...pending, ...confirmed].filter(link => validLink(link, block)).map(link => link.from.block_id))];
-        inputs.set(block.id, { status, net, candidates });
-        continue;
-      }
-      const link = confirmed[0];
-      const candidates = link ? [blocks.get(link.from.block_id)] : local;
-      if (candidates.length > 1 || entries.length > 1 || candidates.length && entries.length) {
-        inputs.set(block.id, { status: "conflict", net, candidates: candidates.map(from => from.id) });
-      } else if (candidates.length) {
-        const from = candidates[0];
-        parents.set(block.id, { from: from.id, to: block.id, net: from.output_net,
-          crossPage: from.source_id !== block.source_id || Boolean(link && link.from.source_id !== link.to.source_id),
-          blocked: (issues.get(block.id) || []).some(issue => issue.code === "upstream_unavailable" && issue.upstream_block_id === from.id) });
-      } else {
-        const saved = entries[0] || (!sheets.size ? { nominal: model.vin_nom, tolerance: model.vin_tol } : null);
-        const nominal = saved?.nominal;
-        const tolerance = saved?.tolerance;
-        inputs.set(block.id, Number.isFinite(nominal) && nominal !== 0
-          ? { status: "external", net, nominal, tolerance: Number.isFinite(tolerance) && tolerance >= 0 && tolerance < 1 ? tolerance : null, source: saved.source }
-          : { status: "unknown", net });
-      }
+    const downstream = [], unresolved = [];
+    for (const id of blocks.keys()) {
+      const route = Object.hasOwn(graph.inputs, id) && graph.inputs[id];
+      if (!route || id === blockId) continue;
+      if (route.status === "connected" && route.upstream === blockId) downstream.push(edge(id, route));
+      else if (route.candidates?.includes(blockId)) unresolved.push({ node: node(id), status: route.status });
     }
-
-    const visited = new Set();
-    for (const id of parents.keys()) {
-      const path = new Set();
-      let step = id;
-      while (parents.has(step) && !visited.has(step)) {
-        path.add(step); visited.add(step);
-        step = parents.get(step).from;
-      }
-      if (!path.has(step)) continue;
-      const first = step;
-      do {
-        const next = parents.get(step).from;
-        parents.delete(step);
-        inputs.set(step, { status: "cycle", net: blocks.get(step).input_net, candidates: [next] });
-        step = next;
-      } while (step !== first);
-    }
-
-    const decorate = edge => ({ ...edge, from: node(edge.from), to: node(edge.to) });
-    const parent = parents.get(blockId);
-    const downstream = [...parents.values()].filter(edge => edge.from === blockId).map(decorate);
-    const unresolved = [...inputs].filter(([, input]) => input.candidates?.includes(blockId))
-      .map(([id, input]) => ({ node: node(id), status: input.status }));
     const current = node(blockId);
-    return { current, inputs: [parent ? { status: "connected", net: current.block.input_net, edge: decorate(parent) } : inputs.get(blockId)],
+    return { current, inputs: [{ ...input, net: current.block.input_net, edge: edge(blockId, input) }],
       outputs: current.block.output_net ? [{ net: current.block.output_net, downstream, unresolved }] : [] };
+  }
+
+  function moduleLabel(block) {
+    const refs = [...new Set((block.components || []).filter(item => item.role === "regulator" && item.ref).map(item => item.ref))];
+    const topology = { buck_adj: "Buck", ldo_fixed: "LDO", charge_pump_inverter: "反相电荷泵" }[block.topology];
+    const rail = String(block.output_net || "").trim().replace(/^([+-]?\d+(?:\.\d+)?)\s*V$/i, "$1 V");
+    const purpose = [rail, topology].filter(Boolean).join(" ");
+    return [refs.join(" / "), purpose || block.name || block.id].filter(Boolean).join(" · ");
   }
 
   function assessmentTrial(workspace, settings, model) {
@@ -593,9 +551,15 @@
 
   function completeRun(workspace, run, results) {
     const next = clone(workspace);
-    if (next.runs.some(previous => previous.id === run.id)) throw new Error("Run already recorded");
-    next.runs.push({ ...clone(run), results: clone(results), completed_at: new Date().toISOString() });
+    const saved = assessmentSnapshots(next);
+    if (saved.some(previous => previous.id === run.id)) throw new Error("Run already recorded");
+    if (next.check) (next.checks ||= []).push({ ...next.check, history_order: next.check.history_order ?? saved.length });
     delete next.check;
+    delete next.assessment_revision;
+    const snapshot = { ...clone(run), results: clone(results), history_order: saved.length + 1,
+      completed_at: run.completed_at || new Date().toISOString() };
+    if (snapshot.kind === "check") next.check = snapshot;
+    else next.runs.push(snapshot);
     return next;
   }
 
@@ -610,11 +574,13 @@
     const parameters = [];
     const resultChanges = [];
     const settingsLabels = { tempMin: "全局温度下限", tempMax: "全局温度上限", rTol: "全局电阻容差",
-      tcr: "全局温漂", aging: "全局老化漂移", load: "全局负载", mode: "分析模式", reference: "旧版共用备注", conditionSources: "条件来源与确认" };
+      tcr: "全局温漂", aging: "全局老化漂移", load: "共用负载", mode: "分析模式", reference: "旧版共用备注", conditionSources: "条件来源与确认" };
+    const settingsUnits = { tempMin: "°C", tempMax: "°C", tcr: "ppm/°C", load: "A" };
     const beforeSettings = normalizedSettings(before.settings || {});
     const afterSettings = normalizedSettings(after.settings || {});
     const settings = Object.keys(settingsLabels).filter(key => !sameData(beforeSettings[key], afterSettings[key]))
-      .map(key => ({ key, label: settingsLabels[key], before: beforeSettings[key] ?? null, after: afterSettings[key] ?? null }));
+      .map(key => ({ key, label: settingsLabels[key], unit: settingsUnits[key] || "",
+        before: beforeSettings[key] ?? null, after: afterSettings[key] ?? null }));
     for (const id of new Set([...previousDevices.keys(), ...currentDevices.keys()])) {
       const oldDevice = previousDevices.get(id);
       const newDevice = currentDevices.get(id);
@@ -638,7 +604,7 @@
         const scoped = ["rTol", "tcr", "aging"].includes(setting.key) ? feedback
           : setting.key === "load" ? device.members.some(member => member.component.role === "series_element" ||
             [current, previous].some(model => model.baseline.blocks?.some(block => block.id === member.block_id && block.topology === "charge_pump_inverter"))) : true;
-        if (scoped) fields.push({ ...setting, key: "settings." + setting.key, unit: "", engine: true });
+        if (scoped) fields.push({ ...setting, key: "settings." + setting.key, engine: true });
       }
       for (const blockId of blockIds) {
         const oldInput = (before.extraction.external_inputs || []).find(input => input.block_id === blockId) || null;
@@ -658,25 +624,58 @@
         before_locations: clone(oldDevice?.locations || []), after_locations: clone(newDevice?.locations || []) });
     }
     const blocks = new Map([...before.extraction.blocks || [], ...after.extraction.blocks || []].map(block => [block.id, block]));
+    const voltageValues = point => point ? Object.fromEntries(["nominal", "eva_min", "eva_max", "rss_min", "rss_max", "unit", "net", "quality"]
+      .map(key => [key, point[key] ?? null])) : null;
+    let beforePoints = 0, afterPoints = 0;
     for (const [blockId, block] of blocks) {
-      const oldIssues = (before.results._issues || []).filter(issue => issue.block_id === blockId).map(issue => ({ code: issue.code, reason: issue.reason }));
-      const newIssues = (after.results._issues || []).filter(issue => issue.block_id === blockId).map(issue => ({ code: issue.code, reason: issue.reason }));
       const oldResults = before.results[blockId] || before.results.results?.[blockId] || [];
       const newResults = after.results[blockId] || after.results.results?.[blockId] || [];
+      beforePoints += oldResults.length;
+      afterPoints += newResults.length;
       const points = new Set([...(block.test_points || []).map(point => point.id), ...oldResults.map(point => point.tp_id), ...newResults.map(point => point.tp_id)]);
-      const values = point => point ? Object.fromEntries(["nominal", "eva_min", "eva_max", "rss_min", "rss_max", "unit", "net", "warnings"]
-        .map(key => [key, point[key] ?? null])) : null;
       for (const pointId of points) {
         const oldResult = oldResults.find(point => point.tp_id === pointId) || null;
         const newResult = newResults.find(point => point.tp_id === pointId) || null;
-        if (equal(values(oldResult), values(newResult)) && equal(oldIssues, newIssues)) continue;
+        if (sameData(voltageValues(oldResult), voltageValues(newResult))) continue;
         resultChanges.push({ id: JSON.stringify([blockId, pointId]), block_id: blockId, tp_id: pointId,
-          before: clone(oldResult), after: clone(newResult), before_issues: oldIssues, after_issues: newIssues });
+          before: clone(oldResult), after: clone(newResult) });
       }
-      if (!points.size && !equal(oldIssues, newIssues)) resultChanges.push({ id: JSON.stringify([blockId, ""]), block_id: blockId,
-        tp_id: "", before: null, after: null, before_issues: oldIssues, after_issues: newIssues });
     }
-    return { parameters, results: resultChanges, settings };
+    const diagnosticsByBlock = snapshot => {
+      const groups = new Map();
+      const { risks, unassessed } = assessmentSummary(snapshot);
+      for (const [category, issues] of [["风险", risks], ["未评估", unassessed]]) for (const issue of issues) {
+        const blockId = issue.block_id || "";
+        if (!groups.has(blockId)) groups.set(blockId, new Map());
+        const line = `${issue.location}：${issue.title}${issue.observation && issue.observation !== issue.title ? `（${issue.observation}）` : ""}`;
+        groups.get(blockId).set(JSON.stringify([category, issue.code, line, issue.reason]), { category, line });
+      }
+      const resultLists = snapshot.results.results || snapshot.results;
+      for (const [blockId, points] of Object.entries(resultLists)) {
+        if (blockId.startsWith("_") || !Array.isArray(points)) continue;
+        for (const point of points) if (resultLabel(point, snapshot.settings.mode) === "方案试算") {
+          for (const warning of point.warnings || []) {
+            if (!groups.has(blockId)) groups.set(blockId, new Map());
+            const category = "试算告警";
+            const line = `${point.net || blockId} · ${point.tp_id}：${warning}`;
+            groups.get(blockId).set(JSON.stringify([category, line]), { category, line });
+          }
+        }
+      }
+      return groups;
+    };
+    const previousIssues = diagnosticsByBlock(before), currentIssues = diagnosticsByBlock(after);
+    const diagnostics = [];
+    for (const blockId of new Set([...previousIssues.keys(), ...currentIssues.keys()])) {
+      const old = previousIssues.get(blockId) || new Map(), next = currentIssues.get(blockId) || new Map();
+      const removed = [...old].filter(([key]) => !next.has(key)).map(([, item]) => item);
+      const added = [...next].filter(([key]) => !old.has(key)).map(([, item]) => item);
+      if (removed.length || added.length) diagnostics.push({
+        id: JSON.stringify([blockId, ""]), block_id: blockId, kind: "diagnostic",
+        label: blocks.has(blockId) ? moduleLabel(blocks.get(blockId)) : "本次图纸", removed, added,
+      });
+    }
+    return { parameters, results: resultChanges, settings, diagnostics, beforePoints, afterPoints };
   }
 
   function issueScope(issue) {
@@ -706,6 +705,22 @@
     if (labels[check.code]) return `${labels[check.code]} ${range(check.actual)}${unit}；${check.code === "load_exceeds_rating"
       ? "器件额定输出" : "该参数资料条件"} ${range(check.documented)}${range(check.documented) === "未注明" ? "" : unit}`;
     return check.message;
+  }
+
+  function latestAssessmentSnapshot(workspace) {
+    return workspace?.check || workspace?.runs.at(-1);
+  }
+
+  function assessmentSnapshots(workspace) {
+    const history = [...(workspace?.runs || []), ...(workspace?.checks || [])]
+      .sort((first, second) => (first.history_order ?? first.number) - (second.history_order ?? second.number));
+    if (workspace?.check) history.push(workspace.check);
+    return history;
+  }
+
+  function assessmentRevision(workspace, snapshot) {
+    return snapshot && latestAssessmentSnapshot(workspace)?.id === snapshot.id
+      ? workspace.assessment_revision ?? snapshot.revision : snapshot?.revision;
   }
 
   function assessmentSummary(snapshot) {
@@ -752,7 +767,11 @@
       let title = "该支路的电路检查尚未完成";
       let impact = "目前无法给出这条支路的有效输出电压范围";
       let action = "补齐下述缺口后重新评估，本次不将这条支路计为通过";
-      if (issue.code === "output_current_rating_exceeded") {
+      if (issue.code === "no_supported_power_blocks") {
+        title = "未识别到受支持的电源模块";
+        impact = "未计算任何电压，不能视为验证通过";
+        action = "核对是否选中了电源电路所在页；若选页无误，请核对识别结果及软件支持的电路类型";
+      } else if (issue.code === "output_current_rating_exceeded") {
         title = "负载电流超出器件额定值";
         impact = "超出保证输出能力，可能限流或掉压；该支路不提供稳压输出结果";
         action = "按实际负载重新选型或调整供电方案，并复核散热；修改设计后重新分析";
@@ -786,12 +805,31 @@
         action = "由系统补充匹配规格，本次先保留为未评估，不要求逐条批准已有引用";
       }
       (issue.severity === "risk" ? risks : unassessed).push({ ...issue, explanation,
-        location: location(issue.block_id, issue.component_ref), title, observation, impact, action });
+        location: issue.block_id ? location(issue.block_id, issue.component_ref) : "本次图纸",
+        title, observation, impact, action });
+    }
+    const coverageLabels = {
+      unreadable_regions: "部分区域未看清或没有读取回执",
+      no_module_on_page: "未建立电源模块",
+      invalid_model: "识图候选与原图范围不一致",
+      unsupported_topology: "当前引擎不支持该拓扑",
+      insufficient_evidence: "缺少可定位的关键输入或输出连线证据",
+      conflicting_model: "模块识别或连线证据互相冲突",
+      unconfirmed_connection: "关键供电关系未确认",
+      unconfirmed_bom: "本页未得到与原始页对应的 BOM 条目",
+    };
+    for (const issue of snapshot?.extraction?.recognition?.unresolved || []) {
+      if (!coverageLabels[issue.code]) continue;
+      const observation = coverageLabels[issue.code];
+      unassessed.push({ code: issue.code, location: [issue.name || "本次图纸", issue.label].filter(Boolean).join(" · "),
+        title: "识图未确认", observation, impact: "未确认区域或支路未作为完整评估依据",
+        action: "已完成本次自动复核，不推断未提供的连线或电压" });
     }
     return { supported, reference, risks, unassessed };
   }
 
   function resultLabel(point, mode) {
+    if (mode === "legacy") return "旧版存档值（评级未记录）";
     if (mode === "exploratory" || point.assumptions?.some(note => note.startsWith("首轮试算："))) return "方案试算";
     return point.quality === "reference" ? "参考估算" : "按已记录依据计算";
   }
@@ -863,13 +901,14 @@
     const points = Object.entries(snapshot?.results || {}).filter(([id, value]) => !id.startsWith("_") && Array.isArray(value));
     const calculated = points.filter(([, value]) => value.length).length;
     const base = { calculated, user_tasks: [], system: "", result: "" };
-    if (historical) return { ...base, stage: "history", title: `正在查看第 ${snapshot.number} 轮，只读`,
+    if (historical) return { ...base, stage: "history", title: snapshot.kind === "check"
+      ? "正在查看历史检查，只读" : `正在查看第 ${snapshot.number} 轮，只读`,
       result: "当前草稿和补参不会改写这份历史结果", action: "latest" };
     if (busy) return { ...base, stage: "checking", title: "正在检查条件并计算可用支路", action: "" };
     const model = effectiveExtraction(workspace);
     const summary = analysisSummary(workspace, snapshot, settings);
     const pending = (model.connections || []).filter(link => link.status === "pending");
-    const stale = snapshot && (workspace.revision !== snapshot.revision || !sameSettings(settings, snapshot.settings));
+    const stale = snapshot && (workspace.revision !== assessmentRevision(workspace, snapshot) || !sameSettings(settings, snapshot.settings));
     const values = stale ? [] : summary.groups.flatMap(group =>
       group.owner === "user" ? group.parameters.filter(parameter => parameter.action === "value") : []);
     base.user_tasks = [...(pending.length ? [`确认 ${pending.length} 项供电连接`] : []),
@@ -887,6 +926,10 @@
     base.result = stale ? "输入已修改，当前输入尚未重新检查计算"
       : calculated ? `本次已计算 ${calculated} 个模块，其他问题仍单独列出`
       : snapshot ? "当前仅有缺项检查，未生成分析轮次" : "尚未检查当前输入";
+    if (!stale && snapshot?.results._issues?.some(issue => issue.code === "no_supported_power_blocks")) {
+      return { ...base, stage: "no-supported-blocks", title: "未识别到受支持的电源模块",
+        result: "图纸和识别结果已保留，本次未计算电压。请核对是否选中了电源电路所在页。", action: "report" };
+    }
     if (automatic?.phase === "delivered" && !stale) return { ...base, stage: "delivered",
       title: candidates ? "评估结果已交付，部分器件候选保留待选" : "自动评估已完成：结果、参考估算、风险和未评估项分别列出",
       result: "下方是当前输入的评估结论；未找到资料的项目不会反复要求逐项确认", action: candidates ? "research" : "report" };
@@ -912,8 +955,8 @@
   }
 
   function reviewParameter(workspace, review) {
-    const run = workspace.check || workspace.runs.at(-1);
-    if (!run || run.id !== review.run_id || run.revision !== workspace.revision) throw new Error("诊断或参数已变化，请重新分析后再确认来源");
+    const run = latestAssessmentSnapshot(workspace);
+    if (!run || run.id !== review.run_id || assessmentRevision(workspace, run) !== workspace.revision) throw new Error("诊断或参数已变化，请重新分析后再确认来源");
     if (review.guaranteed !== true || !String(review.reference || "").trim() || review.reference.length > 2000) throw new Error("请填写资料位置并明确确认本项保证规格");
     const device = components(workspace).find(item => item.id === review.device_id);
     if (!device) throw new Error("未找到当前器件");
@@ -980,5 +1023,5 @@
 
   return { createWorkspace, components, properties, calculationProperties, editProperty, effectiveExtraction,
     beginRun, completeRun, compareRuns, normalizeBom, canonicalRef, issueScope, moduleDiagnostics,
-    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, assessmentTrial, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameData, sameSettings, checkDescription, assessmentSummary, assessmentConclusion, resultLabel };
+    conditionSource, editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, moduleLabel, conditionTodos, assessmentTrial, parameterDiagnostics, reviewParameter, analysisSummary, nextStep, sameData, sameSettings, checkDescription, latestAssessmentSnapshot, assessmentSnapshots, assessmentRevision, assessmentSummary, assessmentConclusion, resultLabel };
 });

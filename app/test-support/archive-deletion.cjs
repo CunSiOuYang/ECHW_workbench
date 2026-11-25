@@ -40,9 +40,7 @@ module.exports = async function verifyArchiveDeletion(win, root, engineHold) {
   }
   const remove = (fp, where) => evaluate(
     `window.wcca.deleteArchive(${JSON.stringify(fp)}, ${JSON.stringify(where)})`);
-  const button = (fp, where) => `Array.from(document.querySelectorAll(".lib-card"))
-    .find(card => card.querySelector(".lib-fp").textContent === "${fp}"
-      && card.querySelector(".where-${where}")).querySelector(".lib-delete")`;
+  const button = (fp, where) => `document.querySelector('[data-archive="${where}:${fp}"] .lib-delete')`;
   const messages = [];
   const responses = [];
   const originalDialog = dialog.showMessageBox;
@@ -87,6 +85,7 @@ module.exports = async function verifyArchiveDeletion(win, root, engineHold) {
 
     await evaluate("document.querySelector('.tab[data-tab=\"library\"]').click()");
     await until(() => evaluate("document.querySelectorAll('.lib-delete').length === 2"));
+    await evaluate(`for (const drawing of document.querySelectorAll(".lib-drawing:not([open])")) drawing.querySelector("summary").click()`);
     responses.push(0);
     await evaluate(`${button("111111111111", "workbench")}.click()`);
     await until(async () => messages.length === 1 &&
@@ -133,14 +132,15 @@ module.exports = async function verifyArchiveDeletion(win, root, engineHold) {
     assert.equal(fs.existsSync(library), true, "Corrupt metadata must stop deletion before touching files");
     fs.writeFileSync(indexFile, savedIndex);
 
-    await evaluate(`document.getElementById("lib-search").value = "DELETE_TEST_IC";
-      document.getElementById("lib-search").dispatchEvent(new Event("input"));`);
-    await until(() => evaluate("document.getElementById('lib-results').textContent.includes('命中 1 张')"));
+    await evaluate(`document.querySelector(".lib-tools").open = true;
+      document.getElementById("lib-device-search").value = "DELETE_TEST_IC";
+      document.getElementById("lib-device-search").dispatchEvent(new Event("input"));`);
+    await until(() => evaluate("document.getElementById('lib-device-results').textContent.includes('命中 1 条')"));
     responses.push(1);
     await evaluate(`${button("222222222222", "library")}.click()`);
     await until(async () => !fs.existsSync(library) &&
-      await evaluate("document.querySelectorAll('.lib-card').length === 1"));
-    await until(() => evaluate("document.getElementById('lib-results').textContent.includes('未找到')"));
+      await evaluate("document.querySelectorAll('.lib-archive').length === 1"));
+    await until(() => evaluate("document.getElementById('lib-device-results').textContent.includes('未找到')"));
     await new Promise((resolve) => setTimeout(resolve, 400));
     const workspace = await evaluate(`({
       json: document.getElementById("json-text").value,
@@ -184,7 +184,7 @@ module.exports = async function verifyArchiveDeletion(win, root, engineHold) {
     await evaluate("document.getElementById('btn-lib-refresh').click()");
     await until(() => evaluate("document.getElementById('lib-grid').textContent.includes('暂无档案')"));
     assert.equal(await evaluate("document.getElementById('lib-stats').textContent"),
-      "索引共 1 张(已分析 0 / 仅登记 1)");
+      "0 份原图 · 0 个识图档案");
     assert.equal(responses.length, 0);
     console.log("ARCHIVE_DELETION_OK");
   } finally {

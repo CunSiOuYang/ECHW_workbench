@@ -49,7 +49,7 @@ def _kb_entry(ctx: AnalysisContext, component: Component, required: tuple[str, .
         entry = None
     if entry is None and not all(component.parameters.get(key) is not None for key in required):
         missing = next(key for key in required if component.parameters.get(key) is None)
-        raise parameter_unavailable(component, missing, None, ctx.cfg.temp_min, ctx.cfg.temp_max)
+        raise parameter_unavailable(component, missing, None, ctx.cfg.temp_min, ctx.cfg.temp_max, load_a, input_rail)
     result = dict(entry or {})
     result["confidence"] = dict(result.get("confidence", {}))
     for key in required:

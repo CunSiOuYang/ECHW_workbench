@@ -1,7 +1,8 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { components, properties, calculationProperties, sameData } = require("./component-workspace");
+const { components, properties, calculationProperties, sameData, sameSettings, latestAssessmentSnapshot,
+  assessmentRevision } = require("./component-workspace");
 const { DatasheetCache, documentUrl } = require("./datasheet-cache");
 
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -36,13 +37,38 @@ const officialDomains = { MICROCHIP: ["microchip.com"], "TEXAS INSTRUMENTS": ["t
   YAGEO: ["yageo.com"], MURATA: ["murata.com"], PANASONIC: ["panasonic.com"], TDK: ["tdk.com"],
   RENESAS: ["renesas.com"], INFINEON: ["infineon.com"], ROHM: ["rohm.com"], BOURNS: ["bourns.com"] };
 
+function stoppedBranches(assessment) {
+  const issues = assessment?.results?._issues || [];
+  const stopped = new Set(issues.filter(issue => issue.code === "output_current_rating_exceeded" &&
+    issue.severity === "risk").map(issue => issue.block_id));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const issue of issues) {
+      if (issue.code === "upstream_unavailable" && stopped.has(issue.upstream_block_id) && !stopped.has(issue.block_id)) {
+        stopped.add(issue.block_id); changed = true;
+      }
+    }
+  }
+  return stopped;
+}
+
+function currentAssessment(workspace, conditions, token, staged) {
+  const snapshot = staged || latestAssessmentSnapshot(workspace);
+  return snapshot && assessmentRevision(workspace, snapshot) === workspace.revision && token?.id === snapshot.id && token?.settings &&
+    snapshot.settings && conditions.assessment_mode === snapshot.settings.mode && sameSettings(snapshot.settings, token.settings)
+    ? snapshot : null;
+}
+
 function buildQueries(workspace, conditions = {}, scope = {}) {
   const devices = components(workspace);
   if (scope.device_id && !devices.some(device => device.id === scope.device_id)) throw new Error("未找到待查询器件");
   if (scope.key && (!scope.device_id || !calculationProperties(workspace, scope.device_id)
     .some(field => field.key === scope.key && field.engine && field.type === "number"))) throw new Error("本次查询字段不属于该器件计算模型");
   const groups = new Map();
-  const assessment = workspace.check || workspace.runs.at(-1);
+  const preflight = currentAssessment(workspace, conditions, scope.assessment, scope.staged);
+  const assessment = preflight || latestAssessmentSnapshot(workspace);
+  const sameRevision = assessmentRevision(workspace, assessment) === workspace.revision;
+  const stopped = stoppedBranches(preflight);
   for (const device of devices) {
     if (scope.device_id && device.id !== scope.device_id || scope.fields && !scope.fields.has(device.id)) continue;
     const fields = calculationProperties(workspace, device.id).filter(field => field.engine && field.type === "number" &&
@@ -51,7 +77,12 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
     const allFields = properties(workspace, device.id);
     const part = allFields.find(field => field.key === "part")?.value || "";
     const kind = allFields.find(field => field.key === "kind")?.value;
-    const diagnosed = assessment?.revision === workspace.revision ? (assessment.results?._issues || [])
+    const nominalOnly = preflight && kind === "resistor" && !normalize(part) &&
+      Number.isFinite(allFields.find(field => field.key === "value")?.value);
+    if (nominalOnly) continue;
+    const voltageIrrelevant = device.members.length && device.members.every(member => stopped.has(member.block_id));
+    const singleBlock = new Set(device.members.map(member => member.block_id)).size === 1;
+    const diagnosed = sameRevision && singleBlock && (!scope.assessment || preflight) ? (assessment.results?._issues || [])
       .filter(issue => normalize(issue.component_ref) === normalize(device.ref) &&
         device.members.some(member => member.block_id === issue.block_id))
       .flatMap(issue => issue.parameter_diagnostics || []).find(detail =>
@@ -61,6 +92,7 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
       parameter_key: field.key,
       requires_load: loadSensitiveKeys.has(field.key), requires_input: powerKinds.has(kind) });
     const missing = fields.filter(field => (!scope.key || scope.key === field.key) &&
+      (!voltageIrrelevant || field.key === "iout_max_a") &&
       (!scope.fields || scope.fields.get(device.id).has(field.key)) &&
       !(field.value === null && !field.conflict && conditions.reference &&
       ["tol", "tcr_ppm", "aging"].includes(field.key) && Number.isFinite(conditions.bulk?.[field.key]) &&
@@ -84,14 +116,15 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
     identity.search_terms = [manufacturer, part, identity.kind, packageName,
       ...Object.entries(identity.known).map(([key, value]) => `${value} ${required.find(field => field.key === key)?.unit || ""}`)].filter(Boolean);
     const cacheId = digest(identity);
-    const groupKey = scope.device_id || scope.fields ? digest([cacheId, missing.map(field => field.key).sort()]) : cacheId;
+    const scoped = scope.device_id || scope.fields || preflight;
+    const groupKey = scoped ? digest([cacheId, missing.map(field => field.key).sort()]) : cacheId;
     if (!groups.has(groupKey)) groups.set(groupKey, { id: cacheId, cache_id: cacheId, ...identity, missing: [], targets: [], refs: [], operating_contexts: {} });
     const query = groups.get(groupKey);
     query.targets.push(device.id); query.refs.push(device.ref);
     if (diagnosed) query.operating_contexts[device.id] = clone(diagnosed);
     query.missing = Array.from(new Set([...query.missing, ...missing.map(field => field.key)]));
   }
-  return Array.from(groups.values()).map(query => scope.device_id || scope.fields
+  return Array.from(groups.values()).map(query => scope.device_id || scope.fields || preflight
     ? { ...query, id: digest([query.cache_id, [...query.targets].sort(), [...query.missing].sort()]) } : query);
 }
 
@@ -104,15 +137,25 @@ function convert(value, unit, expected) {
   return value * factors[expected][unit];
 }
 
+function exactIdentity(query, candidate) {
+  return Boolean(query.part && normalize(query.part) === normalize(candidate.part) &&
+    (!query.manufacturer || normalize(query.manufacturer) === normalize(candidate.manufacturer)) &&
+    candidate.match === "exact" && (!query.package || normalize(query.package) === normalize(candidate.package)));
+}
+
+function officialEvidence(source, manufacturer) {
+  const url = new URL(source.url);
+  if (url.protocol !== "https:" || url.username || url.password || !source.revision || !source.page ||
+      typeof source.quote !== "string" || source.quote.trim().length < 10 || source.quote.length > 300) throw new Error("参数缺少可追溯规格书证据");
+  return (officialDomains[normalize(manufacturer)] || []).some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
+}
+
 function validateCandidate(query, candidate) {
   if (!candidate || typeof candidate.part !== "string" || !candidate.part.trim() ||
       typeof candidate.manufacturer !== "string" || !candidate.manufacturer.trim()) throw new Error("候选需有厂家和型号");
   const parameters = {};
   const reasons = [];
-  const domains = officialDomains[normalize(candidate.manufacturer)] || [];
-  const identityMatches = Boolean(query.part && normalize(query.part) === normalize(candidate.part) &&
-    (!query.manufacturer || normalize(query.manufacturer) === normalize(candidate.manufacturer)) &&
-    candidate.match === "exact" && (!query.package || normalize(query.package) === normalize(candidate.package)));
+  const identityMatches = exactIdentity(query, candidate);
   if (!identityMatches) reasons.push("型号、厂家或封装有歧义");
   if (query.package && normalize(query.package) !== normalize(candidate.package)) reasons.push("封装需要确认");
   for (const [key, provided] of Object.entries(candidate.parameters || {})) {
@@ -123,10 +166,7 @@ function validateCandidate(query, candidate) {
     if (["vref_nom", "vref_min", "vref_max"].includes(key) && value <= 0 || key === "vout_nom" && value === 0 ||
       key === "value" && query.kind === "resistor" && value <= 0) throw new Error("联网参数数值无效: " + key);
     const source = provided.source || {};
-    const url = new URL(source.url);
-    if (url.protocol !== "https:" || url.username || url.password || !source.revision || !source.page ||
-        typeof source.quote !== "string" || source.quote.trim().length < 10 || source.quote.length > 300) throw new Error("参数缺少可追溯规格书证据");
-    const official = domains.some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
+    const official = officialEvidence(source, candidate.manufacturer);
     const conditions = query.conditions || {};
     const power = powerKinds.has(query.kind);
     const loadSensitive = loadSensitiveKeys.has(key);
@@ -243,6 +283,56 @@ function cacheCandidates(file, candidates) {
     } else if (!saved.some(previous => sameData(previous, candidate))) saved.push(candidate);
   }
   atomic(file, { candidates: saved, searched_at: new Date().toISOString() });
+}
+
+const factId = query => "part-" + digest([normalize(query.part), normalize(query.kind)]);
+const knownInputRange = query => !powerKinds.has(query.kind) || query.targets.every(target => {
+  const context = query.operating_contexts?.[target];
+  return Number.isFinite(context?.input_min_v) && Number.isFinite(context?.input_max_v);
+});
+
+function cachedCandidate(directory, query) {
+  const candidates = [];
+  for (const [id, shared] of [[query.cache_id || query.id, false], ...(query.part ? [[factId(query), true]] : [])]) {
+    const file = path.join(directory, id + ".json");
+    if (!fs.existsSync(file)) continue;
+    try {
+      for (const raw of JSON.parse(fs.readFileSync(file, "utf8")).candidates) {
+        if (!exactIdentity(query, raw)) continue;
+        const parameters = Object.fromEntries(Object.entries(raw.parameters || {}).filter(([key]) =>
+          query.missing.includes(key) && (!shared || key === "iout_max_a" || knownInputRange(query)) &&
+          validateCandidate(query, { ...raw, parameters: { [key]: raw.parameters[key] } }).automatic));
+        if (!Object.keys(parameters).length) continue;
+        const checked = validateCandidate(query, { ...raw, parameters });
+        if (checked.automatic && !candidates.some(previous => sameData(previous, checked))) candidates.push(checked);
+      }
+    } catch (error) { console.warn("Parameter cache entry cannot be reused:", path.basename(file), error.message); }
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function absenceFile(directory, query, key) {
+  const contexts = [...new Set(query.targets.map(target => JSON.stringify(query.operating_contexts?.[target] || {})))].sort();
+  return path.join(directory, "absence-" + digest([normalize(query.manufacturer), normalize(query.part),
+    normalize(query.package), normalize(query.kind), key, query.conditions, contexts]) + ".json");
+}
+
+function documentedAbsence(query, entry) {
+  if (!entry || entry.reason !== "no_guaranteed_limit" || !query.missing.includes(entry.key) || entry.key === "iout_max_a" ||
+      !query.manufacturer || !exactIdentity(query, entry) ||
+      !officialEvidence(entry.source || {}, entry.manufacturer)) throw new Error("缺参记录未提供精确型号和官方文档依据");
+  return entry;
+}
+
+function cachedAbsence(directory, query, key) {
+  if (!query.manufacturer || !query.part || !knownInputRange(query)) return false;
+  const file = absenceFile(directory, query, key);
+  if (!fs.existsSync(file)) return false;
+  try {
+    const { record, searched_at } = JSON.parse(fs.readFileSync(file, "utf8"));
+    const age = Date.now() - Date.parse(searched_at);
+    return age >= 0 && age < 30 * 86400000 && record.key === key && Boolean(documentedAbsence(query, record));
+  } catch (error) { console.warn("Parameter absence cache cannot be reused:", path.basename(file), error.message); return false; }
 }
 
 class DatasheetBroker {
@@ -390,10 +480,13 @@ class ParameterResearch {
     if (!current || current.state !== "open") throw new Error("请先连接当前 Copilot 对话");
     const previous = workspace.enrichment?.job;
     if (!selection || typeof selection !== "object" || Array.isArray(selection) ||
-        Object.keys(selection).some(key => !["device_id", "key", "group_ids", "failed_only"].includes(key)) ||
+        Object.keys(selection).some(key => !["device_id", "key", "group_ids", "failed_only", "assessment"].includes(key)) ||
         selection.device_id !== undefined && (typeof selection.device_id !== "string" || !selection.device_id.trim()) ||
         selection.key !== undefined && (typeof selection.key !== "string" || !selection.key.trim()) ||
         selection.failed_only !== undefined && selection.failed_only !== true ||
+        selection.assessment !== undefined && (!selection.failed_only || selection.group_ids ||
+          !selection.assessment || typeof selection.assessment.id !== "string" ||
+          !selection.assessment.settings || typeof selection.assessment.settings !== "object") ||
         selection.group_ids !== undefined && (!Array.isArray(selection.group_ids) || !selection.group_ids.length ||
           selection.group_ids.length > 200 || selection.group_ids.some(id => typeof id !== "string" || !/^[0-9a-f]{12}$/.test(id)) ||
           new Set(selection.group_ids).size !== selection.group_ids.length) ||
@@ -409,12 +502,13 @@ class ParameterResearch {
       return workspace;
     }
     if (previous && !force && previous.status !== "queued") return workspace;
-    const scope = { ...selection };
+    const staged = this.store.pendingAssessment(file, selection.assessment?.id);
+    const scope = { ...selection, staged };
     if (selection.group_ids || selection.failed_only) {
       scope.fields = new Map();
       const selected = selection.group_ids ? (previous?.groups || []).filter(group => selection.group_ids.includes(group.id))
-        : failed ? (this.jobs.get(previous.id)?.groups || []).map(query => ({ query, missing: query.missing }))
-        : buildQueries(workspace, conditions).map(query => ({ query, missing: query.missing }));
+        : failed && !selection.assessment ? (this.jobs.get(previous.id)?.groups || []).map(query => ({ query, missing: query.missing }))
+        : buildQueries(workspace, conditions, { assessment: selection.assessment, staged }).map(query => ({ query, missing: query.missing }));
       if (selection.group_ids && selected.length !== selection.group_ids.length) throw new Error("未找到待重试的查询组");
       for (const group of selected) {
         const keys = group.missing?.length ? group.missing : group.status === "missing" ? group.query.missing : [];
@@ -433,23 +527,31 @@ class ParameterResearch {
     fs.mkdirSync(this.cache, { recursive: true });
     const cached = [];
     for (const group of groups) {
-      const cacheFile = path.join(this.cache, (group.cache_id || group.id) + ".json");
-      if (!fs.existsSync(cacheFile)) continue;
-      try {
-        const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        const checked = (raw.candidates || []).map(candidate => ({
-          ...candidate, parameters: Object.fromEntries(Object.entries(candidate.parameters || {}).filter(([key]) => group.missing.includes(key))),
-        })).filter(candidate => Object.keys(candidate.parameters).length)
-          .map(candidate => validateCandidate(group, candidate)).filter(candidate => candidate.automatic || candidate.automatic_import);
-        const candidates = checked.filter((candidate, index) => !checked.slice(0, index).some(previous => sameData(previous, candidate)));
-        if (candidates.length === 1) cached.push([group, candidates[0]]);
-      } catch (error) { console.warn("Parameter cache entry cannot be reused:", path.basename(cacheFile), error.message); }
+      const candidate = cachedCandidate(this.cache, group);
+      if (candidate) cached.push([group, candidate]);
     }
-    if (cached.length) workspace = this.store.updateEnrichment(file, workspace.revision, next => {
-      for (const [group, candidate] of cached) next = applyResult(next, group, candidate);
-      return next;
-    });
-    groups = buildQueries(workspace, conditions, scope);
+    let documentedMissing = 0;
+    if (currentAssessment(workspace, conditions, selection.assessment, staged)) groups = groups.map(group => {
+      const missing = group.missing.filter(key => !cachedAbsence(this.cache, group, key));
+      documentedMissing += group.missing.length - missing.length;
+      return { ...group, missing };
+    }).filter(group => group.missing.length);
+    if (cached.length) {
+      workspace = this.store.updateEnrichment(file, workspace.revision, next => {
+        for (const [group, candidate] of cached) next = applyResult(next, group, candidate);
+        return next;
+      });
+      // Replan only the remaining fields from this wave; accepted cache values must not expand a preflight.
+      const fulfilled = new Map();
+      for (const [group, candidate] of cached) for (const target of group.targets) {
+        fulfilled.set(target, new Set(Object.keys(candidate.parameters)));
+      }
+      const fields = new Map();
+      for (const group of groups) for (const target of group.targets) {
+        fields.set(target, new Set(group.missing.filter(key => !fulfilled.get(target)?.has(key))));
+      }
+      groups = buildQueries(workspace, conditions, { ...scope, fields });
+    }
     const id = crypto.randomBytes(6).toString("hex");
     if (!groups.length) {
       if (failed) { fs.rmSync(path.join(this.inbox, previous.id + ".request.json")); this.jobs.delete(previous.id); }
@@ -457,7 +559,9 @@ class ParameterResearch {
         next.enrichment ||= { values: {}, reset_fields: {} };
         next.enrichment.job = { ...previous, id: previous?.id || id, status: "complete", groups: previous?.groups || [],
           cached: (previous?.cached || 0) + cached.length, session_id: current.session_id,
-          notice: cached.length ? "已复用适用缓存,没有新增网络查询" : "当前范围没有可自动补充的缺项；手动覆盖和 Reset 项不会重查" };
+          notice: cached.length ? "已复用适用缓存,没有新增网络查询" : documentedMissing
+            ? "已复用有官方依据的缺项记录；未补入数值，没有新增网络查询"
+            : "当前范围没有需要自动查询的项目；已有数据、手动覆盖和 Reset 项不会重查" };
         return next;
       }, false);
       return complete;
@@ -472,7 +576,7 @@ class ParameterResearch {
       document_protocol: { command: "wcca-session.ps1 -Mode Document", directory: path.relative(this.root, path.join(directory, "documents")),
         total_timeout_seconds: 30, no_progress_timeout_seconds: 10, connect_timeout_seconds: 5, max_urls: 2,
         note: "Use the Document command with this session/request/dispatch/claim/source ID and official PDF URL. Cache is reused across project conditions. A document failure is a missing source, not a whole-task failure." },
-      note: "Search official manufacturer documents in this same conversation. Search every missing identity; unknown identities become candidates, never guessed actual parts. Preserve target IDs. Return raw values with units, guaranteed/typical type, document URL/revision/page/quote, temperature and operating-condition coverage. Do not upload schematics/BOM or overwrite user values. Follow the parameter_lookup protocol." };
+      note: "Search official manufacturer documents in this same conversation. Search only the listed groups and fields; unknown identities become candidates, never guessed actual parts. Preserve target IDs. Return raw values with units, guaranteed/typical type, document URL/revision/page/quote, temperature and operating-condition coverage. Do not upload schematics/BOM or overwrite user values. Follow the parameter_lookup protocol." };
     atomic(path.join(directory, "task.json"), request);
     const requestFile = path.join(this.inbox, id + ".request.json");
     try {
@@ -531,19 +635,38 @@ class ParameterResearch {
       const workspace = this.store.load(task.archive_file);
       const stale = workspace.revision !== task.base_revision;
       const groups = [];
+      const evidence = [];
       for (const row of payload.groups) {
         const query = task.groups.find(group => group.id === row.id);
         if (!query || !Array.isArray(row.candidates) || row.candidates.length > 10 || groups.some(group => group.id === row.id)) throw new Error("联网候选组无效");
         const candidates = row.candidates.map(candidate => validateCandidate(query, candidate));
         const automatic = !stale && candidates.length === 1 && (candidates[0].automatic || candidates[0].automatic_import);
         if (row.missing !== undefined && (!Array.isArray(row.missing) || row.missing.some(key => typeof key !== "string" || !query.missing.includes(key)))) throw new Error("缺参清单超出本次查询范围");
+        if (row.documented_absences !== undefined && (!Array.isArray(row.documented_absences) ||
+            row.documented_absences.length > query.missing.length)) throw new Error("有据缺项清单无效");
+        const absences = (row.documented_absences || []).map(entry => documentedAbsence(query, entry));
+        if (new Set(absences.map(entry => entry.key)).size !== absences.length ||
+            absences.some(entry => row.candidates.some(candidate => candidate.parameters?.[entry.key]?.limit_type === "guaranteed"))) {
+          throw new Error("有据缺项清单重复或与保证参数冲突");
+        }
         const missing = Array.from(new Set([...(row.missing || []), ...query.missing.filter(key => !candidates.some(candidate => candidate.parameters[key]))]));
         groups.push({ id: row.id, query, candidates, missing, stale, notes: typeof row.notes === "string" ? row.notes.slice(0, 1000) : "",
           adopted: automatic, selected_candidate: automatic ? 0 : null,
           status: automatic ? "applied" : candidates.length ? "pending" : "missing" });
-        cacheCandidates(path.join(this.cache, (query.cache_id || row.id) + ".json"), row.candidates);
+        evidence.push({ query, raw: row.candidates, candidates, absences });
       }
       for (const query of task.groups) if (!groups.some(group => group.id === query.id)) groups.push({ id: query.id, query, candidates: [], missing: query.missing, status: "missing", adopted: false });
+      for (const { query, raw, candidates, absences } of evidence) {
+        cacheCandidates(path.join(this.cache, (query.cache_id || query.id) + ".json"), raw);
+        if (candidates.length === 1 && candidates[0].automatic_import) {
+          const parameters = Object.fromEntries(Object.entries(raw[0].parameters || {}).filter(([, parameter]) =>
+            parameter.limit_type === "guaranteed"));
+          if (Object.keys(parameters).length) cacheCandidates(path.join(this.cache, factId(query) + ".json"), [{ ...raw[0], parameters }]);
+        }
+        if (knownInputRange(query)) for (const record of absences) {
+          atomic(absenceFile(this.cache, query, record.key), { record, searched_at: new Date().toISOString() });
+        }
+      }
       const next = this.store.updateEnrichment(task.archive_file, workspace.revision, next => {
         for (const group of groups.filter(group => group.adopted)) next = applyResult(next, group.query, group.candidates[0]);
         next.enrichment ||= { values: {}, reset_fields: {} };

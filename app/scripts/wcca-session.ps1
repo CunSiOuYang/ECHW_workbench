@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Prepare', 'Inspect', 'Confirm', 'Watch', 'Claim', 'Progress', 'Document')][string]$Mode = 'Prepare',
+    [ValidateSet('Prepare', 'Inspect', 'Confirm', 'Watch', 'Claim', 'Progress', 'Document', 'ImageDetails', 'SubmitDrawing')][string]$Mode = 'Prepare',
     [Alias('Home')][string]$InstallationRoot,
     [string]$DataRoot,
     [string]$SessionId,
@@ -9,6 +9,7 @@ param(
     [string]$RequestId,
     [string]$DispatchId,
     [string]$ClaimId,
+    [ValidateSet(1, 2)][int]$Round = 1,
     [ValidateSet('accepted', 'reading_sources', 'source_complete', 'linking_bom', 'building_model', 'publishing', 'error')][string]$Stage = 'accepted',
     [string]$SourceId,
     [string]$Message,
@@ -139,6 +140,66 @@ function Write-DispatchRejection($Result) {
         dispatch_id = $DispatchId; message = $reason }
 }
 
+function Get-RecognitionDirectory {
+    if ($RequestId -notmatch '^[0-9a-f]{12}$' -or $DispatchId -notmatch '^[0-9a-f-]{36}$') {
+        throw 'Drawing recognition requires valid request and dispatch IDs.'
+    }
+    return (Join-Path $DataRoot ('copilot_outbox\' + $RequestId + '\.recognition\' + $DispatchId))
+}
+
+function Get-DrawingDetails($File, $Directory, $Source) {
+    if (-not [IO.File]::Exists($File) -or ([IO.FileInfo]::new($File)).Length -gt 48MB) {
+        throw 'Drawing image is missing or exceeds the local detail limit.'
+    }
+    Add-Type -AssemblyName System.Drawing
+    $image = [Drawing.Bitmap]::new($File)
+    try {
+        $width = $image.Width
+        $height = $image.Height
+        if ([long]$width * $height -gt 32000000 -or
+            ($Source -and ($width -ne $Source.width -or $height -ne $Source.height))) {
+            throw 'Drawing image exceeds the local detail limit or does not match the saved dimensions.'
+        }
+        $cols = [int][Math]::Min(4, [Math]::Ceiling($width / 900.0))
+        $rows = [int][Math]::Min(4, [Math]::Ceiling($height / 900.0))
+        if ($cols -eq 1 -and $rows -eq 1) {
+            return @{ image = $File; rect = @(0, 0, $width, $height) }
+        }
+        if ((Test-Path -LiteralPath $Directory) -and
+            ((Get-Item -LiteralPath $Directory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Drawing detail folder is a filesystem link.'
+        }
+        $null = [IO.Directory]::CreateDirectory($Directory)
+        for ($row = 0; $row -lt $rows; $row++) {
+            $y = [int][Math]::Max(0, [Math]::Floor($row * $height / $rows) - 48)
+            $bottom = [int][Math]::Min($height, [Math]::Floor(($row + 1) * $height / $rows) + 48)
+            for ($col = 0; $col -lt $cols; $col++) {
+                $x = [int][Math]::Max(0, [Math]::Floor($col * $width / $cols) - 48)
+                $right = [int][Math]::Min($width, [Math]::Floor(($col + 1) * $width / $cols) + 48)
+                $rect = [Drawing.Rectangle]::new($x, $y, ($right - $x), ($bottom - $y))
+                $tile = Join-Path $Directory "$row-$col.png"
+                if ((Test-Path -LiteralPath $tile) -and
+                    ((Get-Item -LiteralPath $tile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Drawing detail tile is a filesystem link.'
+                }
+                if (-not [IO.File]::Exists($tile)) {
+                    $temp = "$tile.$PID.tmp"
+                    $crop = $image.Clone($rect, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                    try {
+                        $crop.Save($temp, [Drawing.Imaging.ImageFormat]::Png)
+                        try { [IO.File]::Move($temp, $tile) }
+                        catch [IO.IOException] { if (-not [IO.File]::Exists($tile)) { throw } }
+                    } finally {
+                        $crop.Dispose()
+                        [IO.File]::Delete($temp)
+                    }
+                }
+                @{ image = $tile; rect = @($x, $y, $rect.Width, $rect.Height) }
+            }
+        }
+    } finally { $image.Dispose() }
+}
+
 function Open-ProgressLock {
     $lockPath = Join-Path $inbox '.task-progress.lock'
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
@@ -151,6 +212,17 @@ function Open-ProgressLock {
             if ($attempt -lt 19) { [Threading.Thread]::Sleep(10) }
         }
     }
+}
+
+function Test-FailedLookup($Request, $Status) {
+    return $Request.execution_mode -eq 'app-owned' -and $Status.session_id -eq $Request.session_id -and
+        $Status.system_state -eq 'error' -and $Status.task_progress.stage -eq 'error' -and
+        $Status.task_progress.task_type -eq 'parameter_lookup'
+}
+
+function Test-ListenerFailure($Request, $Status) {
+    return $Request.execution_mode -eq 'app-owned' -and $Status.session_id -eq $Request.session_id -and
+        $Status.system_state -eq 'error' -and -not $Status.task_progress
 }
 
 function Get-ConnectionState($Request, $Status = $null) {
@@ -167,6 +239,8 @@ function Get-ConnectionState($Request, $Status = $null) {
         -not $ack.listener_id -or $ack.listener_id -ne $status.vscode_side.listener_id -or
         ([DateTimeOffset]$ack.copilot_confirmed_at) -ne ([DateTimeOffset]$confirmation.confirmed_at) -or
         ([DateTimeOffset]$ack.responded_at) -lt ([DateTimeOffset]$confirmation.confirmed_at)) { return 'AWAITING_LISTENER' }
+    # This confirmed session can receive an explicit retry without redispatching the failed lookup on reconnect.
+    if (Test-FailedLookup $Request $status) { return 'READY' }
     if ($status.system_state -eq 'error' -or $status.system_state -eq 'stopped') { return 'OFFLINE' }
     if ($Request.execution_mode -eq 'app-owned' -and $status.system_state -eq 'extracting') {
         if (Test-TaskLease $Request $status) {
@@ -286,6 +360,7 @@ try {
                     return
                 }
                 $monitor = Read-Record (Join-Path $inbox '.status.json')
+                if (Test-ListenerFailure $current $monitor) { throw ('WCCA listener failed: ' + $monitor.message) }
                 $progress = $monitor.task_progress
                 $lease = $monitor.task_lease
                 if ($monitor.session_id -eq $SessionId -and $monitor.system_state -eq 'extracting' -and
@@ -321,6 +396,82 @@ try {
             if ($watcher) { $watcher.Dispose() }
             if ($watchLock) { $watchLock.Dispose() }
         }
+    }
+    if ($Mode -eq 'SubmitDrawing') {
+        if (-not $SessionId -or -not $ClaimId) { throw 'Submitting a drawing requires its session and claim IDs.' }
+        $directory = Get-RecognitionDirectory
+        $candidatePath = Join-Path $directory "candidate-$Round.json"
+        $decisionPath = Join-Path $directory "decision-$Round.json"
+        $taskPath = Join-Path $inbox ($RequestId + '.request.json')
+        $monitorPath = Join-Path $inbox '.status.json'
+        if (-not [IO.File]::Exists($candidatePath)) { throw 'The atomic drawing candidate has not been submitted.' }
+        $watcher = New-Object IO.FileSystemWatcher($directory)
+        try {
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)
+            do {
+                $current = Get-Session
+                if (-not $current) { Write-DispatchRejection 'STOPPED'; return }
+                $receipt = Read-Record $decisionPath
+                if ($receipt -and $receipt.session_id -eq $SessionId -and $receipt.request_id -eq $RequestId -and
+                    $receipt.dispatch_id -eq $DispatchId -and $receipt.claim_id -eq $ClaimId -and $receipt.round -eq $Round) {
+                    if ($receipt.result -eq 'REVIEW_REQUIRED') {
+                        $rejected = Get-DispatchRejection $current (Read-Record $monitorPath) $taskPath
+                        if ($rejected) { Write-DispatchRejection $rejected; return }
+                    }
+                    Write-Notification $receipt
+                    return
+                }
+                $monitor = Read-Record $monitorPath
+                $rejected = Get-DispatchRejection $current $monitor $taskPath
+                if ($rejected) {
+                    if ($monitor.system_state -eq 'error' -and $monitor.task_progress.dispatch_id -eq $DispatchId) { throw $monitor.message }
+                    Write-DispatchRejection $rejected
+                    return
+                }
+                $claim = Read-Record (Join-Path $inbox ('.' + $RequestId + '.progress.json'))
+                if ($claim.session_id -ne $SessionId -or $claim.dispatch_id -ne $DispatchId -or $claim.claim_id -ne $ClaimId) {
+                    throw 'Drawing candidate does not belong to the active claim.'
+                }
+                $null = $watcher.WaitForChanged([IO.WatcherChangeTypes]::All, 250)
+            } while ([DateTimeOffset]::UtcNow -lt $deadline)
+            throw 'The app did not return a drawing validation receipt within 15 seconds.'
+        } finally { $watcher.Dispose() }
+    }
+    if ($Mode -eq 'ImageDetails') {
+        if (-not $SessionId -or $RequestId -notmatch '^[0-9a-f]{12}$' -or -not $DispatchId -or
+            -not $ClaimId -or $SourceId -notmatch '^(single|S[0-9a-f]{12})$') {
+            throw 'Drawing detail requires the current session, request, dispatch, claim and source IDs.'
+        }
+        $taskPath = Join-Path $inbox ($RequestId + '.request.json')
+        $monitorPath = Join-Path $inbox '.status.json'
+        $rejected = Get-DispatchRejection $request (Read-Record $monitorPath) $taskPath
+        if ($rejected) { Write-DispatchRejection $rejected; return }
+        $claim = Read-Record (Join-Path $inbox ('.' + $RequestId + '.progress.json'))
+        if ($claim.session_id -ne $SessionId -or $claim.request_id -ne $RequestId -or
+            $claim.dispatch_id -ne $DispatchId -or $claim.claim_id -ne $ClaimId -or
+            $claim.stage -in @('error', 'publishing')) {
+            throw 'Drawing detail does not belong to the active task claim.'
+        }
+        $task = Read-Record $taskPath
+        if (-not $task -or $task.fingerprint -ne $RequestId) { Write-DispatchRejection 'STALE_TASK'; return }
+        $archive = Join-Path $DataRoot ('copilot_outbox\' + $RequestId)
+        $source = $null
+        if ($task.type -eq 'joint') {
+            $manifest = Read-Record (Join-Path $archive 'task.json')
+            $source = @($manifest.sources | Where-Object { $_.id -eq $SourceId }) | Select-Object -First 1
+            if ($manifest.fingerprint -ne $RequestId -or -not $source -or $source.purpose -eq 'bom' -or
+                $source.file -notmatch '^sources[\\/][0-9a-f]{12}\.(png|jpe?g|bmp)$') {
+                throw 'Drawing detail requires a circuit source from the current task.'
+            }
+            $imagePath = Join-Path $archive $source.file
+        } elseif (-not $task.type -and $SourceId -eq 'single' -and $task.image -eq ($RequestId + '.png')) {
+            $imagePath = Join-Path $archive 'original.png'
+        } else { throw 'Drawing detail requires a circuit source from the current task.' }
+        $tiles = @(Get-DrawingDetails $imagePath (Join-Path $archive ('.image-details-v1-' + $SourceId)) $source)
+        $rejected = Get-DispatchRejection (Get-Session) (Read-Record $monitorPath) $taskPath
+        if ($rejected) { Write-DispatchRejection $rejected; return }
+        Write-Notification @{ result = 'IMAGE_DETAILS'; source_id = $SourceId; tiles = $tiles }
+        return
     }
     if ($Mode -eq 'Document') {
         if (-not $SessionId -or $RequestId -notmatch '^[0-9a-f]{12}$' -or -not $DispatchId -or -not $ClaimId -or -not $SourceId) {
@@ -458,6 +609,13 @@ try {
                 $receipt.installation_root = $InstallationRoot
                 $receipt.data_root = $DataRoot
                 $receipt.task_type = if ($task.type) { $task.type } else { 'single' }
+                if ($task.recognition.version -eq 2) {
+                    $directory = Get-RecognitionDirectory
+                    $null = [IO.Directory]::CreateDirectory($directory)
+                    $receipt.archive_dir = Join-Path $DataRoot ('copilot_outbox\' + $RequestId)
+                    $receipt.candidate_dir = $directory
+                    $receipt.recognition_version = 2
+                }
             }
             Write-Notification $receipt
             return
@@ -531,8 +689,14 @@ try {
             } finally { $watcher.Dispose() }
         }
     }
+    $status = Read-Record (Join-Path $inbox '.status.json')
+    if ($state -notin @('READY', 'PROCESSING', 'STOPPED') -and (Test-ListenerFailure $request $status)) {
+        throw ('WCCA listener failed: ' + $status.message)
+    }
+    $failedLookup = $state -eq 'READY' -and (Test-FailedLookup $request $status)
     [pscustomobject]@{
         result = $state; action = $action; protocol_version = 2; session_id = $request.session_id
+        task_state = $(if ($failedLookup) { 'error' } else { $null })
         execution_mode = $request.execution_mode; owner_pid = $request.owner_pid
         installation_root = $InstallationRoot; data_root = $DataRoot; engine_health = 'PASS'
         backlog_count = @(Get-ChildItem -LiteralPath $inbox -Filter '*.request.json' -File | Where-Object { $_.Name -match '^[0-9a-f]{12}\.request\.json$' }).Count

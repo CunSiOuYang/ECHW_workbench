@@ -23,6 +23,7 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from src.config import get_settings
+from src.joint import resolve_supply, supply_graph
 from src.models import Extraction
 from src.report import render
 from src.wcca_engine import run as wcca_run
@@ -54,6 +55,7 @@ def _write_results_json(report_path: str, results: dict, model: dict | None = No
     issues = getattr(results, "issues", [])
     payload["_issues"] = [asdict(issue) for issue in issues]
     payload["_analysis_status"] = "unavailable" if not any(results.values()) else "partial" if issues else "complete"
+    payload["_supply_graph"] = getattr(results, "supply_graph", None)
     if model is not None:
         payload["_model"] = model
     if settings is not None:
@@ -86,6 +88,12 @@ def cmd_analyze(args) -> None:
     Path(out).write_text(report, encoding="utf-8")
     print(report)
     print(f"报告已保存: {out}")
+
+
+def cmd_supply_graph(_args) -> None:
+    extraction = Extraction.from_dict(json.load(sys.stdin.buffer))
+    inputs, _ = resolve_supply(extraction, allow_unresolved=True)
+    print(json.dumps(supply_graph(inputs), ensure_ascii=False))
 
 
 def cmd_extract(args) -> None:
@@ -148,6 +156,9 @@ def main() -> None:
     p_an.add_argument("--json", required=True)
     add_wcca_args(p_an)
     p_an.set_defaults(fn=cmd_analyze)
+
+    p_graph = sub.add_parser("supply-graph", help="从标准输入读取模型，只校验供电关系，不计算电压或写文件")
+    p_graph.set_defaults(fn=cmd_supply_graph)
 
     p_ex = sub.add_parser("extract", help="视觉识别原理图 → JSON")
     p_ex.add_argument("--image", required=True)

@@ -20,7 +20,7 @@ function creationTime(pid) {
 
 const ownerCreatedAt = process.platform === "win32" ? creationTime(process.pid) : Date.now();
 
-function fixture(t, { dataLayout = false, prefix = "wcca-connection-" } = {}) {
+function fixture(t, { dataLayout = false, prefix = "wcca-connection-", ownedListenerPid } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const inbox = dataLayout ? path.join(root, "copilot_inbox") : root;
   if (dataLayout) fs.mkdirSync(inbox);
@@ -34,7 +34,7 @@ function fixture(t, { dataLayout = false, prefix = "wcca-connection-" } = {}) {
       })));
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  const connection = new BackendConnection(inbox);
+  const connection = new BackendConnection(inbox, { ownedListenerPid });
   connection.start(ownerCreatedAt);
   const write = (name, value) => fs.writeFileSync(
     path.join(inbox, name), JSON.stringify(value), "utf8");
@@ -158,6 +158,31 @@ test("Copilot confirmation and a matching rearmed listener open the connection",
   assert.equal(f.connection.readStatus().connection_state, "connected");
   assert.equal(f.connection.readStatus().system_state, "ready");
   assert.doesNotThrow(() => f.connection.assertConnected());
+});
+
+test("a confirmed managed session stays connected across its own listener's status-before-ack handover", t => {
+  let pid = 98765;
+  const f = fixture(t, { ownedListenerPid: () => pid });
+  f.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  f.acknowledge();
+  const rearming = () => f.write(".status.json", { session_id: f.connection.sessionId, system_state: "ready",
+    vscode_side: { listener_id: "rearmed-listener", listener_pid: 98765, listener_alive: true } });
+  rearming();
+  assert.equal(f.connection.readStatus().connection_state, "connecting", "A new launch still needs an initially matching acknowledgement");
+  f.worker();
+  assert.equal(f.connection.readStatus().connection_state, "connected");
+
+  // The real listener replaces its ready status before it publishes the matching new acknowledgement.
+  rearming();
+  assert.equal(f.connection.readStatus().connection_state, "connected");
+  pid = 12345;
+  assert.equal(f.connection.readStatus().connection_state, "connecting", "An unrelated listener cannot carry the session");
+  pid = 98765;
+  fs.writeFileSync(path.join(f.inbox, ".listener_alive"), new Date(Date.now() - 16000).toISOString());
+  assert.equal(f.connection.readStatus().connection_state, "disconnected", "The new listener still needs a fresh heartbeat");
+  fs.writeFileSync(path.join(f.inbox, ".listener_alive"), new Date().toISOString());
+  f.connection.close();
+  assert.equal(f.connection.readStatus().system_state, "stopped", "The handover must not keep a closed session alive");
 });
 
 test("an acknowledgement dated before this launch is ignored", (t) => {
@@ -698,6 +723,32 @@ test("recognition waiting updates report elapsed time without fabricated complet
   assert.equal(updated.task_progress.stage, "awaiting_acceptance");
 });
 
+test("handoff timing uses the exact accepted dispatch and is consumed only after completion", t => {
+  const state = fixture(t);
+  state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+  const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
+  host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+  const id = "abcdef123456";
+  state.write(`${id}.request.json`, { type: "parameter_lookup", sources: [{ id: "S1" }] });
+  const file = path.join(state.inbox, `${id}.request.json`);
+  const old = host.publishHandoff("TRIGGER", file);
+  const active = host.publishHandoff("TRIGGER", file);
+  const receipt = { session_id: host.request.session_id, request_id: id, dispatch_id: old.dispatch_id,
+    claim_id: "old-claim", stage: "publishing", completed_sources: ["S1"],
+    accepted_at: active.started_at, updated_at: active.started_at };
+  state.write(`.${id}.progress.json`, receipt);
+  assert.equal(host.completedTiming(id, true), null, "A retry must not inherit the old claim's timing");
+  const accepted = { ...receipt, dispatch_id: active.dispatch_id, claim_id: "actual-claim" };
+  state.write(`.${id}.progress.json`, { ...accepted, stage: "accepted", completed_sources: [] });
+  assert.equal(host.completedTiming(id, true), null);
+  state.write(`.${id}.progress.json`, accepted);
+  assert.equal(host.completedTiming(id, false), null);
+  const timing = host.completedTiming(id, true);
+  assert.equal(timing.waitingMs, 0);
+  assert.ok(timing.processingMs >= 0);
+  assert.equal(host.completedTiming(id, true), null, "A duplicate filesystem notice is not another completed task");
+});
+
 test("managed listener host marks a killed child offline and never rewrites another session",
   { skip: process.platform !== "win32" }, async (t) => {
     const state = fixture(t);
@@ -717,7 +768,9 @@ test("managed listener host marks a killed child offline and never rewrites anot
     host.child.kill();
     await host.finished;
     assert.equal(host.phase, "error");
-    assert.equal(state.connection.readStatus().connection_state, "disconnected");
+    const status = state.connection.readStatus();
+    assert.equal(status.connection_state, "error");
+    assert.match(status.message, /监听器未就绪/);
     assert.equal(errors.length, 1);
     assert.equal(fs.existsSync(path.join(state.inbox, ".listener_alive")), false);
     const next = new BackendConnection(state.inbox);
@@ -863,6 +916,65 @@ test("task claim verifies the live handoff with no engine check and serializes d
   assert.equal(invoke("Progress", ["-ClaimId", claim.claim_id, "-Stage", "building_model"]).result, "STOPPED");
 });
 
+test("a claimed circuit page can be inspected with overlapping native-resolution crops without using BOM pages",
+  { skip: process.platform !== "win32", timeout: 35000 }, (t) => {
+    const state = fixture(t, { dataLayout: true, prefix: "wcca-局部图-" });
+    state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
+    state.acknowledge();
+    const requestId = "abcdef123456";
+    const sources = [
+      { id: "S123456abcdef", purpose: "circuit", file: "sources\\123456abcdef.png", width: 2160, height: 1368 },
+      { id: "S000000abcdef", purpose: "bom", file: "sources\\000000abcdef.png", width: 2160, height: 1368 },
+    ];
+    const archive = path.join(path.dirname(state.inbox), "copilot_outbox", requestId);
+    fs.mkdirSync(path.join(archive, "sources"), { recursive: true });
+    fs.writeFileSync(path.join(archive, "task.json"), JSON.stringify({ fingerprint: requestId, sources }));
+    const image = path.join(archive, sources[0].file);
+    const literal = name => `'${name.replaceAll("'", "''")}'`;
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+      Add-Type -AssemblyName System.Drawing;
+      $bitmap = [Drawing.Bitmap]::new(2160, 1368);
+      try { $bitmap.SetPixel(717, 21, [Drawing.Color]::Blue);
+        $bitmap.Save(${literal(image)}, [Drawing.Imaging.ImageFormat]::Png) }
+      finally { $bitmap.Dispose() }
+    `], { timeout: 8000 });
+    const original = fs.readFileSync(image);
+    fs.copyFileSync(image, path.join(archive, sources[1].file));
+    const requestName = requestId + ".request.json";
+    state.write(requestName, { type: "joint", fingerprint: requestId, sources });
+    const host = new ListenerHost({ inbox: state.inbox, script: "unused", onEvent: () => {} });
+    host.request = JSON.parse(fs.readFileSync(path.join(state.inbox, ".connection.json"), "utf8"));
+    const dispatch = host.publishHandoff("TRIGGER", path.join(state.inbox, requestName));
+    const baseArgs = ["-RequestId", requestId, "-DispatchId", dispatch.dispatch_id];
+    const claim = invokeSession(state, "Claim", baseArgs);
+    const read = (sourceId, claimId = claim.claim_id) =>
+      invokeSession(state, "ImageDetails", [...baseArgs, "-ClaimId", claimId, "-SourceId", sourceId]);
+    assert.throws(() => read(sources[0].id, "wrong-claim"), err =>
+      /does not belong to the active task claim/.test(String(err.stdout)));
+    assert.throws(() => read(sources[1].id), err => /requires a circuit source/.test(String(err.stdout)));
+    const details = read(sources[0].id);
+    assert.equal(details.result, "IMAGE_DETAILS");
+    assert.equal(details.source_id, sources[0].id);
+    assert.equal(details.tiles.length, 6);
+    assert.equal(Math.max(...details.tiles.map(({ rect: [x, , width] }) => x + width)), 2160);
+    assert.equal(Math.max(...details.tiles.map(({ rect: [, y, , height] }) => y + height)), 1368);
+    for (const tile of details.tiles) {
+      const png = fs.readFileSync(tile.image);
+      assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], tile.rect.slice(2));
+    }
+    const [left, right] = details.tiles;
+    assert.ok(left.rect[0] + left.rect[2] > right.rect[0], "Adjacent tiles overlap so wires at a seam remain visible");
+    const colors = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+      Add-Type -AssemblyName System.Drawing;
+      ${[left, right].map(tile => `$tile = [Drawing.Bitmap]::new(${literal(tile.image)});
+        try { $tile.GetPixel(${717 - tile.rect[0]}, ${21 - tile.rect[1]}).B } finally { $tile.Dispose() };`).join("\n")}
+    `], { encoding: "utf8", timeout: 8000 });
+    assert.deepEqual(colors.trim().split(/\s+/), ["255", "255"], "The same original pixel maps to both crops");
+    assert.deepEqual(fs.readFileSync(image), original);
+    state.connection.close();
+    assert.equal(read(sources[0].id).result, "STOPPED");
+  });
+
 test("session record reads do not block atomic updates", { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
   const state = fixture(t, { dataLayout: true });
   const home = path.resolve(__dirname, "..", "..");
@@ -982,6 +1094,37 @@ test("session command checks installation and requires explicit per-session conf
     assert.equal(stopped.payload.result, "STOPPED");
   });
 
+test("a managed listener failure before any acknowledgement reaches the UI and session commands",
+  { skip: process.platform !== "win32", timeout: 25000 }, async (t) => {
+    const state = fixture(t, { dataLayout: true });
+    const home = path.resolve(__dirname, "..", "..");
+    state.connection.start(ownerCreatedAt, { executionMode: "app-owned", installationRoot: home });
+    state.write(".status.json", { session_id: "previous-session", system_state: "error",
+      task_progress: { stage: "error" }, message: "previous task should not affect startup" });
+    assert.equal(state.connection.readStatus().connection_state, "connecting");
+
+    const host = new ListenerHost({ inbox: state.inbox,
+      script: path.join(state.inbox, "missing-startup-listener.ps1"), onEvent: () => {} });
+    t.after(() => host.stop());
+    host.start();
+    await host.finished;
+    assert.equal(fs.existsSync(path.join(state.inbox, ".connection-ack.json")), false);
+    const status = state.connection.readStatus();
+    assert.equal(status.connection_state, "error");
+    assert.match(status.message, /missing-startup-listener\.ps1/);
+    assert.doesNotMatch(status.message, /previous task/);
+
+    for (const [mode, extra] of [
+      ["Confirm", ["-CopilotConfirmed", "-WaitSeconds", "0"]],
+      ["Watch", ["-WatchSeconds", "1"]],
+    ]) {
+      assert.throws(() => invokeSession(state, mode, extra), error => {
+        const result = JSON.parse(error.stdout.trim());
+        return error.status === 1 && result.result === "ERROR" && /missing-startup-listener\.ps1/.test(result.message);
+      }, `${mode} must not mistake a broken listener for a successful or pending connection`);
+    }
+  });
+
 test("managed host can publish failure over a corrupt status without leaking the original error", (t) => {
   const state = fixture(t);
   state.connection.start(ownerCreatedAt, { executionMode: "app-owned" });
@@ -998,7 +1141,7 @@ test("managed host can publish failure over a corrupt status without leaking the
   assert.equal(errors.length, 1);
 });
 
-test("integration installation is relocatable and removal preserves user data and foreign skills",
+test("integration replaces an unmanaged same-name Skill with an exact backup and preserves user data",
   { skip: process.platform !== "win32" }, (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-install-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1010,22 +1153,29 @@ test("integration installation is relocatable and removal preserves user data an
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, "fixture");
     }
+    fs.writeFileSync(path.join(home, "app", "scripts", "wcca-session.ps1"),
+      "param([string]$Mode)\n@{ mode = $Mode; script = $PSCommandPath } | ConvertTo-Json -Compress\n");
     const templateDirectory = path.join(home, "skill-dist", "circuit-wcca-loop");
     fs.mkdirSync(templateDirectory, { recursive: true });
     fs.copyFileSync(path.resolve(__dirname, "..", "..", "skill-dist", "circuit-wcca-loop", "SKILL.md"),
       path.join(templateDirectory, "SKILL.md"));
     const executable = path.join(root, "Program Files", "WCCA's Agent", "WCCA Agent.exe");
     fs.writeFileSync(executable, "fixture");
-    const run = (remove = false) => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
+    const run = (remove = false, skillsRoot = skills) => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
       path.resolve(__dirname, "..", "scripts", "install-integration.ps1"),
       "-InstallationRoot", home, "-Executable", executable,
-      "-RegistrationRoot", registration, "-SkillsRoot", skills, ...(remove ? ["-Remove"] : [])],
+      "-RegistrationRoot", registration, "-SkillsRoot", skillsRoot, ...(remove ? ["-Remove"] : [])],
     { encoding: "utf8", timeout: 10000 });
     assert.equal(JSON.parse(run()).result, "INSTALLED");
     const skillPath = path.join(skills, "circuit-wcca-loop", "SKILL.md");
     const skill = fs.readFileSync(skillPath, "utf8");
     assert.equal(skill.includes("__WCCA_SESSION_SCRIPT__"), false);
     assert.ok(skill.includes("WCCA''s Agent"), "PowerShell literal paths must escape apostrophes");
+    const prepare = [...skill.matchAll(/```powershell\r?\n([\s\S]*?)```/g)].find(([, code]) => code.includes("-Mode Prepare"))?.[1];
+    assert.ok(prepare, "Installed Skill must provide an executable Prepare block");
+    const prepareResult = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", prepare],
+      { encoding: "utf8", timeout: 10000 });
+    assert.deepEqual(JSON.parse(prepareResult), { mode: "Prepare", script: path.join(home, "app", "scripts", "wcca-session.ps1") });
     assert.equal(JSON.parse(run()).result, "INSTALLED", "Reinstallation is idempotent");
     const userData = path.join(registration, "data", "user.json");
     fs.mkdirSync(path.dirname(userData), { recursive: true });
@@ -1033,9 +1183,34 @@ test("integration installation is relocatable and removal preserves user data an
     assert.equal(JSON.parse(run(true)).data_preserved, true);
     assert.equal(fs.readFileSync(userData, "utf8"), "preserve me");
     assert.equal(fs.existsSync(skillPath), false);
-    fs.writeFileSync(skillPath, "user-managed skill");
-    assert.throws(() => run(), /Command failed/);
-    assert.equal(fs.readFileSync(skillPath, "utf8"), "user-managed skill");
+    const original = Buffer.from("\uFEFFuser-managed skill\r\n");
+    fs.writeFileSync(skillPath, original);
+    const companion = path.join(path.dirname(skillPath), "reference.md");
+    fs.writeFileSync(companion, "preserve local references");
+    const replaced = JSON.parse(run());
+    assert.equal(replaced.result, "INSTALLED");
+    assert.equal(fs.readFileSync(skillPath, "utf8"), skill);
+    assert.equal(path.dirname(replaced.backup_path), path.dirname(skillPath));
+    assert.equal(path.extname(replaced.backup_path), ".bak");
+    assert.deepEqual(fs.readFileSync(replaced.backup_path), original);
+    assert.equal(JSON.parse(run()).backup_path, null, "Managed upgrades do not create more backups");
+    assert.deepEqual(fs.readdirSync(path.dirname(skillPath)).filter((file) => file.endsWith(".bak")),
+      [path.basename(replaced.backup_path)]);
+    assert.equal(JSON.parse(run(true)).data_preserved, true);
+    assert.equal(fs.existsSync(skillPath), false);
+    assert.deepEqual(fs.readFileSync(replaced.backup_path), original);
+    assert.equal(fs.readFileSync(companion, "utf8"), "preserve local references");
+    assert.equal(fs.readFileSync(userData, "utf8"), "preserve me");
+
+    const linkedSkills = path.join(root, "linked-skills");
+    const externalSkill = path.join(root, "external-skill");
+    fs.mkdirSync(linkedSkills);
+    fs.mkdirSync(externalSkill);
+    fs.writeFileSync(path.join(externalSkill, "SKILL.md"), original);
+    fs.symlinkSync(externalSkill, path.join(linkedSkills, "circuit-wcca-loop"), "junction");
+    assert.throws(() => run(false, linkedSkills), (error) =>
+      error.status === 1 && /Skill filesystem links/.test(JSON.parse(error.stdout).message));
+    assert.deepEqual(fs.readFileSync(path.join(externalSkill, "SKILL.md")), original);
   });
 
 test("frequent heartbeat updates never expose an empty file or disconnect active submissions",

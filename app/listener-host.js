@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
+const { VERSION: RECOGNITION_VERSION, savedRecognition } = require("./recognition");
 
 const MAX_OUTPUT = 16384;
 const CLAIM_WRITE_GRACE_MS = 2000;
@@ -51,6 +52,7 @@ class ListenerHost {
     this.phase = "idle";
     this.closed = false;
     this.launchCount = 0;
+    this.dispatchTimings = new Map();
   }
 
   current() {
@@ -58,6 +60,10 @@ class ListenerHost {
     return request && this.request && request.session_id === this.request.session_id &&
       request.state === "open" && request.owner_pid === this.request.owner_pid &&
       request.owner_started_at === this.request.owner_started_at ? request : null;
+  }
+
+  writeStatus(status) {
+    writeJson(path.join(this.inbox, ".status.json"), status);
   }
 
   consumeControl() {
@@ -150,6 +156,7 @@ class ListenerHost {
     const progress = kind === "TRIGGER" ? {
       request_id: path.basename(file).slice(0, 12), dispatch_id: crypto.randomUUID(),
       task_type: request?.type || "single",
+      ...(request?.recognition?.version === RECOGNITION_VERSION ? { gated_recognition: true } : {}),
       stage: "awaiting_acceptance", started_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(),
       acceptance_deadline_at: new Date(now + this.acceptanceTimeoutMs).toISOString(),
       total_sources: request?.sources?.length || 1, completed_sources: [],
@@ -174,7 +181,29 @@ class ListenerHost {
       } : null,
     });
     fs.rmSync(path.join(this.inbox, ".listener_alive"), { force: true });
+    if (progress) {
+      this.dispatchTimings.set(progress.request_id, progress);
+      if (this.dispatchTimings.size > 32) this.dispatchTimings.delete(this.dispatchTimings.keys().next().value);
+    }
     return progress;
+  }
+
+  completedTiming(requestId, lookup) {
+    const dispatch = this.dispatchTimings.get(requestId);
+    if (!dispatch || (dispatch.task_type === "parameter_lookup") !== lookup) return null;
+    const receipt = readJson(path.join(this.inbox, `.${requestId}.progress.json`));
+    if (!receipt?.claim_id || receipt.stage !== "publishing" || receipt.session_id !== this.request.session_id ||
+        receipt.request_id !== requestId || receipt.dispatch_id !== dispatch.dispatch_id ||
+        !Array.isArray(receipt.completed_sources) || receipt.completed_sources.length !== dispatch.total_sources ||
+        new Set(receipt.completed_sources).size !== dispatch.total_sources) return null;
+    const start = Date.parse(dispatch.started_at);
+    const deadline = Date.parse(dispatch.acceptance_deadline_at);
+    const accepted = Date.parse(receipt.accepted_at);
+    const published = Date.parse(receipt.updated_at);
+    const finished = Date.now();
+    if (!(start <= accepted && accepted < deadline && accepted <= published && published <= finished)) return null;
+    this.dispatchTimings.delete(requestId);
+    return { waitingMs: accepted - start, processingMs: finished - accepted };
   }
 
   fail(error, code) {
@@ -190,10 +219,12 @@ class ListenerHost {
     const statusFile = path.join(this.inbox, ".status.json");
     let previous = {};
     try {
-      previous = readJson(statusFile) || {};
+      const status = readJson(statusFile);
+      if (status?.session_id === this.request.session_id) previous = status;
     } catch (statusError) {
       if (!(statusError instanceof SyntaxError)) error = new AggregateError([error, statusError], String(error.message || error));
     }
+    this.dispatchTimings.delete(previous.task_progress?.request_id);
     try {
       writeJson(statusFile, {
         ...previous, session_id: this.request.session_id, system_state: "error",
@@ -231,6 +262,9 @@ class ListenerHost {
         control.owner_pid === this.request.owner_pid &&
         control.owner_started_at === this.request.owner_started_at && control.action === "rearm" && confirmed) {
       fs.rmSync(controlFile, { force: true });
+      const status = this.phase === "error" ? readJson(path.join(this.inbox, ".status.json")) : null;
+      if (status?.session_id === this.request.session_id && status.system_state === "error" &&
+          status.task_progress?.task_type === "parameter_lookup" && status.task_progress.stage === "error") return;
       this.start();
       return;
     }
@@ -239,6 +273,13 @@ class ListenerHost {
     const requestFile = status?.task_lease?.request_file;
     if (requestFile && /^[0-9a-f]{12}\.request\.json$/.test(requestFile) &&
         !fs.existsSync(path.join(this.inbox, requestFile))) {
+      if (status.task_progress?.gated_recognition) {
+        const model = path.join(path.dirname(this.inbox), "copilot_outbox", requestFile.slice(0, 12), "extraction.json");
+        if (fs.existsSync(model) && !savedRecognition(model).published) {
+          this.fail(new Error("识图结果绕过了新版验收，请重载 VS Code 后重新提交图纸。原图未被修改"), "UNVERIFIED_EXTRACTION");
+          return;
+        }
+      }
       this.start();
     } else if (status?.task_lease?.lifetime !== "session" && Date.parse(status?.task_lease?.expires_at) <= Date.now()) {
       this.fail(new Error("本次识别已超时，尚未收到完整识别结果；原请求仍保留，请查看最后进度并显式重试识别"));
@@ -311,6 +352,7 @@ class ListenerHost {
     if (this.closed || !this.current() || this.phase !== "error") throw new Error("当前没有可重试的失败识别任务");
     const status = readJson(path.join(this.inbox, ".status.json"));
     const id = status?.task_progress?.request_id;
+    if (status?.task_progress?.task_type === "parameter_lookup") throw new Error("请在档案的联网补参中显式重试资料查询");
     if (!id || !/^[0-9a-f]{12}$/.test(id) || !fs.existsSync(path.join(this.inbox, `${id}.request.json`))) {
       throw new Error("原识别请求已结束或取消，请重新选择资料并开始分析");
     }

@@ -224,43 +224,37 @@ button.issue-link[data-issue-scope]:focus-visible { outline-color: #b45309; }
   .issue-flashing { animation: none; }
 }
 
-/* 图纸柜 */
-.lib-grid {
-  flex: 1; overflow: auto; padding: 16px;
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 14px; align-content: start;
+/* 图纸库 */
+.drawing-library { max-width: 1050px; margin: 0 auto; padding: 16px; }
+.lib-header, .lib-filter, .lib-archive { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.lib-header { justify-content: space-between; }
+.lib-header h2, .lib-header p { margin: 0 0 6px; }
+.lib-filter { margin: 12px 0; }
+.lib-filter input { flex: 1 1 240px; max-width: 420px; min-width: 0; }
+.lib-list { display: grid; gap: 8px; }
+.lib-drawing { border: 1px solid #e2e8f0; background: #fff; border-radius: 8px; }
+.lib-drawing > summary {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  cursor: pointer; padding: 10px 12px; list-style: none;
 }
-.lib-card {
-  background: #fff; border: 1px solid #e2e8f0; border-radius: 8px;
-  overflow: hidden; cursor: pointer; transition: box-shadow .15s;
-}
-.lib-card:hover { box-shadow: 0 4px 12px rgba(0,0,0,.15); }
-.lib-card.risk { border-color: #fca5a5; }
-.lib-thumb {
-  width: 100%; height: 130px; object-fit: cover; object-position: top left;
-  background: #f8fafc; display: block;
-}
-.lib-thumb-placeholder {
-  width: 100%; height: 130px; background: #f1f5f9;
-  display: flex; align-items: center; justify-content: center;
-  color: #94a3b8; font-size: 24px;
-}
-.lib-info { padding: 8px 10px; font-size: 12px; }
-.lib-info .lib-fp { font-family: Consolas, monospace; color: #64748b; }
-.lib-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.lib-delete {
-  background: #fff1f2; color: #b91c1c; padding: 4px 8px; font-size: 12px;
-}
+.lib-drawing > summary::-webkit-details-marker { display: none; }
+.lib-drawing > summary::before { content: "▸"; color: #64748b; }
+.lib-drawing[open] > summary::before { content: "▾"; }
+.lib-drawing-title { flex: 1 1 180px; color: #1e293b; overflow-wrap: anywhere; }
+.lib-drawing-meta, .lib-archive-meta { color: #475569; font-size: 12px; }
+.lib-archives { padding: 0 12px; list-style: none; margin: 0; }
+.lib-archive { justify-content: space-between; padding: 8px 0; border-top: 1px solid #e2e8f0; }
+.lib-archive-main { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.lib-archive-actions { display: flex; align-items: center; gap: 6px; }
+.lib-archive-actions button { padding: 5px 9px; font-size: 12px; }
+.lib-archive-meta { margin-top: 2px; }
+.lib-assessment.risk { color: #b91c1c; font-weight: 600; }
 .lib-delete:not(:disabled):hover { background: #fee2e2; color: #991b1b; }
-.lib-delete:disabled { color: #fff; }
-.lib-badges { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
-.lib-badge {
-  padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;
-}
-.lib-badge.where-workbench { background: #dbeafe; color: #1d4ed8; }
-.lib-badge.where-library { background: #fef3c7; color: #92400e; }
-.lib-badge.risk { background: #fee2e2; color: #b91c1c; }
-.lib-badge.ok { background: #d1fae5; color: #065f46; }
+.lib-tools { margin-top: 14px; }
+.lib-tools > summary { cursor: pointer; }
+.lib-tools p, .lib-feedback { margin: 6px 0; }
+.lib-feedback:empty { display: none; }
+.lib-device-hit { display: block; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .sheet-list { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
 .sheet-list button { max-width: 180px; overflow-wrap: anywhere; }
 .sheet-list button.active { outline: 2px solid #2563eb; }
@@ -339,6 +333,7 @@ select { min-width: 0; padding: 6px; border: 1px solid #cbd5e1; border-radius: 4
 .component-property-risk, .component-property.parameter-target.component-property-risk {
   margin: 6px 0; padding: 7px 8px; border-left: 3px solid #b91c1c; background: #fef2f2; font-size: 12px;
 }
+.component-property-risk input[data-property] { border-color: #dc2626; }
 .component-risk-badge { display: inline-block; padding: 1px 5px; border-radius: 4px; background: #b91c1c; color: #fff; font-weight: 700; }
 .component-risk-note { display: block; color: #991b1b; font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
 .parameter-evidence { overflow-wrap: anywhere; font-size: 12px; line-height: 1.65; }
@@ -396,6 +391,9 @@ body:not(.has-workspace) .condition-settings-actions button { display: none; }
 #analysis-conditions-form > label { display: grid; gap: 5px; font-size: 12px; margin: 10px 0; }
 #analysis-conditions-form h3 { font-size: 13px; margin: 14px 0 6px; }
 #analysis-conditions-form input:not([type="checkbox"]), #analysis-conditions-form select { width: 100%; min-width: 0; }
+#analysis-conditions-form input:is([aria-invalid="true"], [data-analysis-risk]) { border-color: #dc2626; }
+.analysis-condition-warning { color: #b91c1c; display: block; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.analysis-condition-warning[hidden] { display: none; }
 #analysis-conditions-form details { padding: 10px 0; border-top: 1px solid #e2e8f0; margin-top: 8px; font-size: 12px; }
 #analysis-conditions-form summary { cursor: pointer; }
 #analysis-conditions-form details > label { display: grid; gap: 4px; margin-top: 8px; }
@@ -444,7 +442,18 @@ body:not(.has-workspace) .condition-settings-actions button { display: none; }
 .source-purpose button { width: 100%; max-width: 100%; }
 .schematic-pane, .comparison-pane { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; }
 .comparison-pane { border-right: 1px solid #cbd5e1; }
+.comparison-summary { margin: 6px 10px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.comparison-summary summary { cursor: pointer; font-weight: 600; }
+#comparison-summary-content { max-height: min(26vh, 180px); overflow-y: auto; }
+.comparison-summary h4 { margin: 8px 0 3px; font-size: inherit; }
+.comparison-summary p, .comparison-summary ul { margin: 3px 0; }
+.comparison-summary ul { padding-left: 20px; }
 .schematic-pane h3, .comparison-pane h3 { margin: 6px 10px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.schematic-header { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-right: 10px; }
+#schematic-modules summary { white-space: nowrap; cursor: pointer; font-size: 13px; color: #1d4ed8; padding: 4px 8px; border-radius: 5px; background: #eff6ff; }
+.schematic-module-list { position: absolute; z-index: 5; right: 10px; top: 100%; width: min(320px, calc(100% - 20px)); max-height: 230px; overflow: auto; display: grid; gap: 4px; padding: 6px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; box-shadow: 0 4px 14px #0f172a22; }
+.schematic-module-list button { font-size: 12px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.schematic-module-list button[aria-pressed="true"] { background: #dbeafe; color: #1e40af; }
 body.legacy-workflow .schematic-pane { grid-template-rows: minmax(0, 1fr); }
 .component-detail-status { margin: 6px 0; font-size: 12px; line-height: 1.55; }
 .component-readonly-values { margin: 8px 0; font-size: 12px; }

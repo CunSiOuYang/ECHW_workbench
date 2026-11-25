@@ -41,6 +41,9 @@ def render(extraction: Extraction, results: dict[str, list[TPResult]],
         w("本报告为不完整分析：仅信息充分且不依赖缺项的支路提供数值；以下项目未生成电压结果，不能视为通过。")
         w("缺项依据是当前提取模型或器件参数库，不自动代表已核查所有原图且图中没有。")
         for issue in issues:
+            if not issue.block_id:
+                w(f"- 本次图纸 [{issue.code}]；{issue.reason}")
+                continue
             block = block_map[issue.block_id]
             source = source_names.get(issue.source_id, issue.source_id)
             w(f"- {issue.block_id} ({block.name}) [{issue.code}]；原图: {source}；"

@@ -11,12 +11,20 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $marker = '<!-- Managed by WCCA-Agent integration/v1 -->'
 
-function Write-Atomic($Path, $Content) {
+function Write-Atomic($Path, $Content, [switch]$BackupUnmanagedSkill) {
     $temporary = "$Path.$PID.tmp"
-    [IO.File]::WriteAllText($temporary, $Content, $utf8)
     try {
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) }
-        else { [IO.File]::Move($temporary, $Path) }
+        [IO.File]::WriteAllText($temporary, $Content, $utf8)
+        if ([IO.File]::Exists($Path)) {
+            $backup = [NullString]::Value
+            if ($BackupUnmanagedSkill -and -not ([IO.File]::ReadAllText($Path, $utf8).Contains($marker))) {
+                $backup = "$Path.before-wcca-$([Guid]::NewGuid().ToString('N')).bak"
+            }
+            [IO.File]::Replace($temporary, $Path, $backup)
+            if ($backup -is [string]) { return $backup }
+        } else {
+            [IO.File]::Move($temporary, $Path)
+        }
     } finally {
         if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
     }
@@ -51,17 +59,22 @@ try {
     $templatePath = Join-Path $InstallationRoot 'skill-dist\circuit-wcca-loop\SKILL.md'
     $template = [IO.File]::ReadAllText($templatePath, $utf8)
     if (-not $template.Contains('__WCCA_SESSION_SCRIPT__') -or -not $template.Contains($marker)) { throw 'Skill template is incompatible with integration v1.' }
-    if ([IO.File]::Exists($skillPath) -and -not ([IO.File]::ReadAllText($skillPath, $utf8).Contains($marker))) {
-        throw 'An unmanaged circuit-wcca-loop skill already exists; preserve or migrate it explicitly before installation.'
+    foreach ($itemPath in @($skillDirectory, $skillPath)) {
+        if ((Test-Path -LiteralPath $itemPath) -and
+            ((Get-Item -LiteralPath $itemPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "WCCA does not overwrite Skill filesystem links. Move this link before installing: $itemPath"
+        }
     }
     $null = [IO.Directory]::CreateDirectory($RegistrationRoot)
     $null = [IO.Directory]::CreateDirectory($skillDirectory)
-    Write-Atomic $skillPath ($template.Replace('__WCCA_SESSION_SCRIPT__', $sessionScript.Replace("'", "''")))
+    $backupPath = Write-Atomic $skillPath ($template.Replace('__WCCA_SESSION_SCRIPT__', $sessionScript.Replace("'", "''"))) -BackupUnmanagedSkill
     Write-Atomic $registryPath (@{
         schema_version = 1; protocol_version = 2; installation_root = $InstallationRoot
         data_root = [IO.Path]::GetFullPath($DataRoot); executable_path = [IO.Path]::GetFullPath($Executable)
     } | ConvertTo-Json -Compress)
-    [pscustomobject]@{ result = 'INSTALLED'; skill = $skillPath; data_root = $DataRoot } | ConvertTo-Json -Compress
+    $installed = [pscustomobject]@{ result = 'INSTALLED'; skill = $skillPath; data_root = $DataRoot; backup_path = $null }
+    if ($backupPath -is [string]) { $installed.backup_path = $backupPath }
+    $installed | ConvertTo-Json -Compress
 } catch {
     [pscustomobject]@{ result = 'ERROR'; message = $_.Exception.Message } | ConvertTo-Json -Compress
     exit 1

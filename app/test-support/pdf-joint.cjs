@@ -6,6 +6,92 @@ const path = require("node:path");
 const { makePdf } = require("./preview-switching.cjs");
 const { makeModel } = require("./joint-analysis.cjs");
 
+async function verifyPdfPreparation(win, root) {
+    const pdf = makePdf(Array.from({ length: 14 }, () => [1683, 1190]));
+    win.hide();
+    const samples = [];
+    for (let trial = 0; trial < 3; trial++) {
+      const file = path.join(root, `selection-timing-${trial}.pdf`);
+      fs.writeFileSync(file, `${pdf}% Timing trial ${trial}\n`);
+      const sample = await win.webContents.executeJavaScript(`(async () => {
+        const originalLibrary = pdfjsLib;
+        const rendered = [];
+        const wrapped = new WeakSet();
+        globalThis.pdfjsLib = { ...originalLibrary, getDocument(options) {
+          const task = originalLibrary.getDocument(options);
+          return { destroy: () => task.destroy(), promise: task.promise.then(doc => {
+            const getPage = doc.getPage.bind(doc);
+            doc.getPage = async no => {
+              const page = await getPage(no);
+              if (!wrapped.has(page)) {
+                wrapped.add(page);
+                const render = page.render.bind(page);
+                page.render = options => {
+                  if (options.viewport.scale === 2) rendered.push(no);
+                  return render(options);
+                };
+              }
+              return page;
+            };
+            return doc;
+          }) };
+        } };
+        const until = async check => {
+          const deadline = performance.now() + 20000;
+          while (!check()) {
+            if (performance.now() >= deadline) throw new Error($("log").textContent);
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        };
+        try {
+          const start = performance.now();
+          await selectPdf(${JSON.stringify(file)});
+          await until(() => pdfState.pages[0]?.thumbnail);
+          const firstThumbnailMs = Math.round(performance.now() - start);
+          $("pdf-select-none").onclick();
+          $("pdf-card-1").click();
+          $("pdf-card-14").click();
+          await until(() => !$("pdf-confirm").disabled);
+          const canConfirmMs = Math.round(performance.now() - start);
+          const beforeConfirmation = [...rendered];
+          await $("pdf-confirm").onclick();
+          await until(() => state.pdfSelection?.pageNos.join() === "1,14");
+          const sample = { firstThumbnailMs, canConfirmMs, readyMs: Math.round(performance.now() - start),
+            beforeConfirmation, rendered: [...rendered], docFp: pdfState.docFp };
+          if (${trial === 2}) {
+            rendered.length = 0;
+            await selectPdf(${JSON.stringify(file)});
+            await until(() => pdfState.pages[0]?.thumbnail);
+            $("pdf-select-none").onclick();
+            $("pdf-card-1").click();
+            $("pdf-card-14").click();
+            await $("pdf-confirm").onclick();
+            await until(() => state.pdfSelection?.pageNos.join() === "1,14");
+            sample.warmRenders = rendered;
+          }
+          return sample;
+        } finally {
+          globalThis.pdfjsLib = originalLibrary;
+        }
+      })()`);
+      const directory = path.join(root, "pdf_pages", sample.docFp);
+      const sizes = [1, 14].map(no => {
+        const file = fs.readFileSync(path.join(directory, `page-${no}.png`));
+        return [file.readUInt32BE(16), file.readUInt32BE(20)];
+      });
+      assert.deepEqual(sizes, [[3366, 2380], [3366, 2380]]);
+      assert.deepEqual(sample.beforeConfirmation, [], "Sorting must not render any page in high resolution");
+      assert.deepEqual(sample.rendered, [1, 14], "Only the two confirmed pages may be rendered in high resolution");
+      if (trial === 2) assert.deepEqual(sample.warmRenders, [], "Reopening the same PDF reuses matching recognition-size rasters");
+      const cachePages = fs.readdirSync(directory).filter(name => /^page-\d+\.png$/.test(name)).sort();
+      assert.deepEqual(cachePages, ["page-1.png", "page-14.png"]);
+      samples.push({ ...sample, cachePages: cachePages.length });
+    }
+    assert.equal(fs.readdirSync(path.join(root, "copilot_inbox")).filter(name => name.endsWith(".request.json")).length, 0);
+    console.log("PDF_PREPARE_TIMINGS " + JSON.stringify(samples));
+    console.log("PDF_PREPARATION_OK");
+}
+
 module.exports = async function verifyPdfJoint(win, root) {
   win.hide();
   const evaluate = async source => {
@@ -31,7 +117,7 @@ module.exports = async function verifyPdfJoint(win, root) {
       await evaluate('document.getElementById("log").textContent'));
   }
   const importPdf = () => evaluate('document.getElementById("btn-pick-pdf").onclick()');
-  const rendered = () => until(() => evaluate("pdfState.pages.length === 3 && pdfState.pages.every(page => page.hiSaved)"));
+  const rendered = () => until(() => evaluate("pdfState.pages.length === 3 && pdfState.pages.every(page => page.thumbnail)"));
   try {
     dialog.showOpenDialog = async options => {
       assert.equal(options.properties.includes("multiSelections"), false, "This change keeps one-PDF import");
@@ -47,6 +133,11 @@ module.exports = async function verifyPdfJoint(win, root) {
     const docFp = await evaluate("pdfState.docFp");
     const firstPage = path.join(root, "pdf_pages", docFp, "page-1.png");
     const thirdPage = path.join(root, "pdf_pages", docFp, "page-3.png");
+    assert.equal(fs.existsSync(firstPage), false, "Canceling inspection must not create high-resolution cache files");
+    await evaluate(`document.getElementById("btn-pdf-pages").onclick();
+      document.getElementById("pdf-select-none").onclick();
+      document.getElementById("pdf-card-1").click();
+      document.getElementById("pdf-confirm").onclick()`);
     const singleFp = crypto.createHash("sha256").update(fs.readFileSync(firstPage))
       .digest("hex").slice(0, 12);
     const singleDir = path.join(root, "library", singleFp);
@@ -56,13 +147,43 @@ module.exports = async function verifyPdfJoint(win, root) {
       source_image: singleFp + ".png", blocks: [], analysis_note: "Cached single page fixture",
     }));
 
+    await evaluate(`(() => {
+      const doc = pdfState.doc, getPage = doc.getPage.bind(doc);
+      globalThis.cancelledPdfRaster = false;
+      globalThis.holdingPdfRaster = false;
+      doc.getPage = async no => {
+        const page = await getPage(no);
+        if (no === 2) {
+          const render = page.render.bind(page);
+          page.render = options => {
+            if (options.viewport.scale !== 2) return render(options);
+            let reject;
+            const promise = new Promise((_resolve, failure) => { reject = failure; });
+            globalThis.holdingPdfRaster = true;
+            return { promise, cancel() { globalThis.cancelledPdfRaster = true; reject(new Error("fixture cancellation")); } };
+          };
+        }
+        return page;
+      };
+      $("btn-pdf-pages").onclick();
+      $("pdf-select-all").onclick();
+    })()`);
+    const cancelPreparation = evaluate('$("pdf-confirm").onclick()');
+    await until(() => evaluate("globalThis.holdingPdfRaster"));
+    await evaluate('$("pdf-close").onclick()');
+    await cancelPreparation;
+    assert.equal(await evaluate("globalThis.cancelledPdfRaster"), true);
+    assert.deepEqual(await evaluate("state.pdfSelection.pageNos"), [1], "Canceling preparation restores the last confirmed selection");
+    assert.equal(fs.existsSync(thirdPage), false, "Canceling a render must not advance to the next selected page");
+    assert.equal(requests().length, 0);
+
     await evaluate(`globalThis.heldPdfLibrary = pdfjsLib;
       globalThis.resumePdfPage = null;
       globalThis.pdfjsLib = { ...pdfjsLib, getDocument: options => ({
         promise: globalThis.heldPdfLibrary.getDocument(options).promise.then(doc => ({
           numPages: doc.numPages,
           getPage: async no => {
-            if (no === 1) await new Promise(resolve => { globalThis.resumePdfPage = resolve; });
+            if (no === 1 && !globalThis.resumePdfPage) await new Promise(resolve => { globalThis.resumePdfPage = resolve; });
             return doc.getPage(no);
           },
           destroy: () => doc.destroy()
@@ -86,18 +207,23 @@ module.exports = async function verifyPdfJoint(win, root) {
       "Previously analyzed upstream pages remain selected");
     assert.equal(await evaluate('document.getElementById("pdf-confirm").disabled'), false);
     assert.match(await evaluate('document.getElementById("pdf-confirm").textContent'), /确定选择（2 页）/);
-    assert.match(await evaluate('document.getElementById("pdf-render-status").textContent'), /PDF 渲染完成/);
+    assert.match(await evaluate('document.getElementById("pdf-render-status").textContent'), /PDF 缩略图就绪/);
     await assert.rejects(evaluate(`window.wcca.pdfSendPages("${docFp}", [])`), /有效且不重复/);
     await assert.rejects(evaluate(`window.wcca.pdfSendPages("${docFp}", [1, 1])`), /有效且不重复/);
     await assert.rejects(evaluate(`window.wcca.pdfSendPages("${docFp}", [1, 0])`), /页码无效/);
-    fs.renameSync(thirdPage, thirdPage + ".held");
-    try {
-      await assert.rejects(evaluate(`window.wcca.pdfSendPages("${docFp}", [1, 3])`), /缓存已丢失/);
-      assert.equal(requests().length, 0, "Missing pages must fail before publishing a partial task");
-    } finally {
-      fs.renameSync(thirdPage + ".held", thirdPage);
-    }
+    await assert.rejects(evaluate(`window.wcca.pdfSendPages("${docFp}", [1, 3])`), /尚未渲染完成/);
+    assert.equal(requests().length, 0, "Missing pages must fail before publishing a partial task");
+    const cachedBefore = fs.statSync(firstPage).mtimeMs;
+    // A previous import of the same page as a BOM can have a different raster size.
+    await evaluate(`(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 8;
+      return window.wcca.pdfSavePage("${docFp}", 3, canvas.toDataURL("image/png").split(",")[1], ${JSON.stringify(pdfPath)});
+    })()`);
     await evaluate('document.getElementById("pdf-confirm").onclick()');
+    assert.equal(fs.statSync(firstPage).mtimeMs, cachedBefore, "Reusing a matching cached raster must not rewrite it");
+    assert.equal(fs.readFileSync(thirdPage).readUInt32BE(16), 280, "Do not use a wrong-sized cache image for schematic recognition");
+    assert.equal(fs.existsSync(path.join(root, "pdf_pages", docFp, "page-2.png")), false);
     assert.equal(requests().length, 0, "The PDF popup only confirms selection");
     assert.equal(await evaluate('document.getElementById("pdf-modal").style.display'), "none");
     assert.equal(await evaluate('document.getElementById("btn-copilot").textContent'), "开始 WCCA 分析");
@@ -241,7 +367,7 @@ module.exports = async function verifyPdfJoint(win, root) {
       }))
     }) }; void 0;`);
     await importPdf();
-    await until(() => evaluate('pdfState.pages[0]?.hiSaved && pdfState.pages[2]?.hiSaved && !!pdfState.pages[1]?.error'));
+    await until(() => evaluate('pdfState.pages[0]?.thumbnail && pdfState.pages[2]?.thumbnail && !!pdfState.pages[1]?.previewError'));
     assert.equal(await evaluate('document.getElementById("pdf-confirm").disabled'), true);
     assert.match(await evaluate('document.getElementById("pdf-selection").textContent'), /渲染失败/);
     await evaluate('document.getElementById("pdf-card-2").click()');
@@ -286,14 +412,17 @@ module.exports = async function verifyPdfJoint(win, root) {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [backgroundPdf] });
     win.hide();
     await importPdf();
-    await until(() => evaluate('pdfState.pages.length === 14 && pdfState.pages.every(page => page.hiSaved)'), 30000);
+    await until(() => evaluate('pdfState.pages.length === 14 && pdfState.pages.every(page => page.thumbnail)'), 30000);
     assert.equal(win.isVisible(), false);
-    assert.match(await evaluate('document.getElementById("pdf-render-status").textContent'), /PDF 渲染完成（14 页）/);
-    assert.deepEqual(await evaluate('pdfState.pages.map(page => page.hiSaved)'), Array(14).fill(true));
-    assert.equal(requests().length, 0, "Rendering fourteen full-size pages must not submit tasks");
-    await evaluate('document.getElementById("pdf-confirm").onclick()');
-    assert.equal(requests().length, 0, "Confirming fourteen pages must still not enqueue work");
-    assert.equal(await evaluate('document.getElementById("source-list").children.length'), 14);
+    assert.match(await evaluate('document.getElementById("pdf-render-status").textContent'), /PDF 缩略图就绪（14 页）/);
+    assert.deepEqual(await evaluate('pdfState.pages.filter(page => page.hiSaved).map(page => page.no)'), []);
+    await evaluate(`document.getElementById("pdf-select-none").onclick();
+      document.getElementById("pdf-card-1").click();
+      document.getElementById("pdf-card-14").click();
+      document.getElementById("pdf-confirm").onclick()`);
+    assert.deepEqual(await evaluate('pdfState.pages.filter(page => page.hiSaved).map(page => page.no)'), [1, 14]);
+    assert.equal(requests().length, 0, "Confirming pages must still not enqueue work");
+    assert.equal(await evaluate('document.getElementById("source-list").children.length'), 2);
     assert.equal(await evaluate(`Array.from(document.querySelectorAll("#source-list img"))
       .every(img => img.getAttribute("src").startsWith("data:image/png;base64,"))`), true,
     "PDF preview strips must reuse small thumbnails instead of decoding every full-resolution page");
@@ -305,4 +434,99 @@ module.exports = async function verifyPdfJoint(win, root) {
     await evaluate(`if (globalThis.heldPdfLibrary) globalThis.pdfjsLib = globalThis.heldPdfLibrary;
       void 0;`);
   }
+};
+module.exports.verifyPdfPreparation = verifyPdfPreparation;
+
+module.exports.verifyLocalPdfHints = async function verifyLocalPdfHints(win, root) {
+  const evaluate = source => win.webContents.executeJavaScript(source);
+  const inbox = path.join(root, "copilot_inbox");
+  const requests = () => fs.readdirSync(inbox).filter(name => name.endsWith(".request.json"));
+  const circuit = path.join(root, "vector-circuit.pdf");
+  const bom = path.join(root, "vector-bom.pdf");
+  const sizes = [600, 400];
+  const circuitBytes = makePdf([sizes, sizes, sizes], [
+    [[20, 360, "U10"], [220, 330, "R12"], [20, 310, "MPN: TEST-LDO42"], [20, 270, "RAW-UNLABELED93"]],
+    [[20, 360, "U999"]],
+    [],
+  ]);
+  const bomRules = [10, 83, 120, 260, 580].map(x => `${x} 280 m ${x} 350 l S\n`).join("") +
+    [375, 350, 327, 306, 280].map(y => `10 ${y} m 580 ${y} l S\n`).join("");
+  const bomBytes = makePdf([sizes, sizes], [
+    [[22, 360, "Item Number"], [96, 360, "Qty"], [134, 360, "Part Number"], [300, 360, "Part Reference"],
+      [60, 340, "15"], [300, 340, "C1, C3"],
+      [60, 320, "16"], [134, 320, "3 068061"], [300, 320, "U5"],
+      [96, 296, "8"], [134, 296, "7 011111"], [300, 296, "R1, R2"]],
+    [[20, 360, "U987"]],
+  ], [bomRules + "BT /F1 10 Tf 1 0 0 1 112 340 Tm [(2) -330 (068055)] TJ ET\n"]);
+  fs.writeFileSync(circuit, circuitBytes);
+  fs.writeFileSync(bom, bomBytes);
+  const until = async predicate => {
+    const deadline = Date.now() + 10000;
+    while (!(await predicate())) {
+      if (Date.now() >= deadline) throw new Error(await evaluate('$("log").textContent'));
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  };
+  await evaluate(`selectPdf(${JSON.stringify(circuit)})`);
+  await until(() => evaluate('Boolean(pdfState.pages[0]?.thumbnail)'));
+  assert.equal(await evaluate("pdfState.pages.some(page => page.localHint)"), false, "Thumbnail browsing does not read the optional text layer");
+  await evaluate(`$("pdf-select-none").onclick(); $("pdf-card-1").click(); $("pdf-card-3").click(); $("pdf-confirm").onclick()`);
+  assert.deepEqual(await evaluate("pdfState.pages.map(page => Boolean(page.localHint))"), [true, false, true]);
+  const previousDialog = dialog.showOpenDialog;
+  try {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [bom] });
+    await evaluate('$("btn-add-bom").onclick()');
+  } finally { dialog.showOpenDialog = previousDialog; }
+  assert.equal(await evaluate("state.additionalSources.length"), 2);
+  await evaluate(`(() => {
+    const select = document.querySelectorAll("#source-list select")[3];
+    select.value = "ignore"; select.dispatchEvent(new Event("change"));
+  })()`);
+  assert.deepEqual(requests(), [], "Preprocessing cannot dispatch recognition");
+  await evaluate('$("btn-copilot").onclick()');
+  const [filename] = requests();
+  assert.ok(filename, "The actual submit action publishes a request");
+  const requestFile = path.join(inbox, filename);
+  const request = JSON.parse(fs.readFileSync(requestFile, "utf8"));
+  assert.equal(request.type, "joint");
+  const [page1, blank, table] = request.local_pdf.pages;
+  assert.deepEqual(request.local_pdf.pages.map(page => [page.page_no, page.purpose, page.status]), [
+    [1, "circuit", "ready"], [3, "circuit", "fallback"], [1, "bom", "partial"],
+  ]);
+  assert.deepEqual(page1.refs, ["U10", "R12"]);
+  assert.deepEqual(page1.explicit_manufacturer_parts, ["TEST-LDO42"]);
+  assert.equal(blank.reason, "no_text");
+  assert.notEqual(page1.doc_fp, table.doc_fp, "Separate PDFs may both use page 1 without cross-association");
+  assert.deepEqual(table.rows.map(row => ({ refs: row.refs, listed_part: row.listed_part, quantity: row.quantity })), [
+    { refs: ["C1", "C3"], listed_part: "068055", quantity: 2 },
+    { refs: ["U5"], listed_part: "3 068061", quantity: undefined },
+  ]);
+  assert.equal(table.skipped_lines, 1);
+  const directory = path.join(root, "copilot_outbox", request.fingerprint);
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "task.json"), "utf8"));
+  assert.deepEqual(manifest.sources, request.sources.map(({ image, ...source }) => source));
+  assert.equal(manifest.local_pdf, undefined);
+  assert.equal(fs.existsSync(path.join(directory, "bom.json")), false, "Hints do not create the verified BOM");
+  assert.equal(fs.existsSync(path.join(directory, "extraction.json")), false);
+  assert.equal(fs.readFileSync(circuit, "utf8"), circuitBytes);
+  assert.equal(fs.readFileSync(bom, "utf8"), bomBytes);
+  assert.match(await evaluate('$("log").textContent'), /\[PDF 预处理\] 2\/3 页有可用文本线索，提取 2 条 BOM 行/);
+
+  await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8")).task_progress?.request_id === request.fingerprint);
+  fs.unlinkSync(requestFile);
+  await until(() => evaluate('$("system-status").textContent.includes("就绪")'));
+  await evaluate(`selectPdf(${JSON.stringify(circuit)})`);
+  await until(() => evaluate('Boolean(pdfState.pages[0]?.thumbnail)'));
+  await evaluate(`$("pdf-select-none").onclick(); $("pdf-card-1").click(); $("pdf-confirm").onclick()`);
+  await evaluate('$("btn-copilot").onclick()');
+  const singleFile = path.join(inbox, requests()[0]);
+  const single = JSON.parse(fs.readFileSync(singleFile, "utf8"));
+  assert.deepEqual(single.local_pdf.pages.map(page => [page.source_id, page.page_no, page.refs]), [["single", 1, ["U10", "R12"]]]);
+  const entry = JSON.parse(fs.readFileSync(path.join(root, "index.json"), "utf8")).entries[single.fingerprint];
+  assert.deepEqual(entry.drawing_source, {
+    source_path: `${circuit}#page=1`, doc_fp: single.doc_fp, doc_name: path.basename(circuit), page_no: 1,
+  });
+  await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8")).task_progress?.request_id === single.fingerprint);
+  fs.unlinkSync(singleFile);
+  console.log("LOCAL_PDF_HINTS_OK");
 };

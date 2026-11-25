@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import json
 import math
-from copy import deepcopy
 from pathlib import Path
 
 from . import topologies as topo
 from .config import WCCADefaults
+from .joint import prepare_power_tree, supply_graph
 from .models import AnalysisIssue, AnalysisResults, AnalysisUnavailable, CircuitBlock, Extraction, RailRange, TPResult, TestPoint, verified_source, verified_condition
 
 KB_PATH = Path(__file__).resolve().parent / "kb.json"
@@ -137,57 +137,6 @@ def analyze_block(block: CircuitBlock, ctx: topo.AnalysisContext) -> list[TPResu
     return results
 
 
-def _prepare_single(extraction: Extraction, *, allow_unresolved: bool = False):
-    originals = {block.id: block for block in extraction.blocks}
-    if len(originals) != len(extraction.blocks):
-        raise ValueError("Duplicate block IDs")
-    parents = {}
-    for block in extraction.blocks:
-        matches = [upstream.id for upstream in extraction.blocks
-                   if upstream.id != block.id and upstream.output_net == block.input_net]
-        if len(matches) > 1:
-            raise ValueError(f"Block {block.id}: ambiguous local power net")
-        if matches:
-            parents[block.id] = matches[0]
-    external = {}
-    for entry in extraction.external_inputs if extraction.parameter_workflow else []:
-        if allow_unresolved and entry.get("block_id") in originals and (entry.get("nominal") is None or entry.get("tolerance") is None):
-            continue
-        if entry.get("block_id") not in originals or not isinstance(entry.get("nominal"), (int, float)) or entry["nominal"] == 0 or not math.isfinite(entry["nominal"]):
-            raise ValueError("Invalid external input voltage")
-        tolerance = entry.get("tolerance")
-        if not isinstance(tolerance, (int, float)) or not 0 <= tolerance < 1:
-            raise ValueError("Invalid external input tolerance")
-        nominal = entry["nominal"]
-        margin = abs(nominal) * tolerance
-        external[entry["block_id"]] = RailRange(f"input:{entry['block_id']}", nominal, nominal - margin, nominal + margin)
-    if extraction.vin_nom is not None:
-        if (isinstance(extraction.vin_nom, bool) or not math.isfinite(extraction.vin_nom)
-                or extraction.vin_nom == 0 or not 0 <= extraction.vin_tol < 1):
-            raise ValueError("Invalid external input voltage or tolerance")
-        for block in extraction.blocks:
-            if block.id not in parents and block.id not in external:
-                margin = abs(extraction.vin_nom) * extraction.vin_tol
-                external[block.id] = RailRange(f"input:{block.id}", extraction.vin_nom,
-                                             extraction.vin_nom - margin, extraction.vin_nom + margin)
-    remaining = dict(originals)
-    blocks = []
-    while remaining:
-        ready = [bid for bid in remaining if bid not in parents or parents[bid] not in remaining]
-        if not ready:
-            raise ValueError("Power tree contains a cycle")
-        for bid in ready:
-            original = remaining.pop(bid)
-            block = deepcopy(original)
-            block.input_net = f"output:{parents[bid]}" if bid in parents else f"input:{bid}"
-            block.output_net = f"output:{bid}"
-            for tp, original_tp in zip(block.test_points, original.test_points):
-                if original_tp.net == original.output_net:
-                    tp.net = block.output_net
-            blocks.append(block)
-    return blocks, external, parents
-
-
 def _trial_note(source: dict | None, values: dict) -> str:
     if not isinstance(source, dict) or source.get("kind") != "proposal" or source.get("origin") != "assessment-trial":
         return ""
@@ -208,24 +157,28 @@ def run(extraction: Extraction, cfg: WCCADefaults,
         vin_tol=extraction.vin_tol,
     )
     joint = bool(extraction.sources) or extraction.schema_version != 1
-    if joint:
-        from .joint import prepare
-        blocks, external, parents = prepare(extraction, allow_missing_inputs=True, allow_unresolved=cfg.allow_reference)
-    else:
-        blocks, external, parents = _prepare_single(extraction, allow_unresolved=cfg.allow_reference)
-    pending_inputs = {link["to"]["block_id"] for link in extraction.connections if link.get("status") == "pending"} if joint else set()
+    blocks, external, parents, inputs = prepare_power_tree(
+        extraction, allow_missing_inputs=True, allow_unresolved=cfg.allow_reference)
     ctx.rails.update({rail.net: rail for rail in external.values()})
     originals = {b.id: b for b in extraction.blocks}
     results = AnalysisResults()
+    if not blocks:
+        results.issues.append(AnalysisIssue(
+            block_id="", source_id="", code="no_supported_power_blocks",
+            reason="本次识别未找到引擎支持的电源模块，不能据此断定原图没有电源电路。",
+            input_net="", scope="model",
+        ))
     for block in blocks:
         cfg.reference_notes.clear()
         original = originals[block.id]
         upstream = parents.get(block.id, "")
+        if upstream:
+            inputs[block.id].blocked = block.input_net not in ctx.rails
         try:
             _check_output_rating(block, cfg)
-            if block.id in pending_inputs:
+            if inputs[block.id].status == "pending":
                 raise AnalysisUnavailable("unconfirmed_connection", "跨页供电关系待确认；该支路及其下游暂不计算", scope="input")
-            if upstream and block.input_net not in ctx.rails:
+            if inputs[block.id].blocked:
                 raise AnalysisUnavailable("upstream_unavailable", f"上游模块 {upstream} 无有效输出，当前模块及其下游无法计算", scope="upstream")
             if not upstream and block.id not in external:
                 raise AnalysisUnavailable("missing_input", f"输入 {original.input_net} 缺少已确认的上游连接或有依据的外部电压范围；当前提取模型信息不足，不能据此断言全部原图均未包含", scope="input")
@@ -279,4 +232,5 @@ def run(extraction: Extraction, cfg: WCCADefaults,
             if block.id in parents:
                 result.contributors.append(f"上游级联: {parents[block.id]} → {block.id}")
         results[block.id] = tp_results
+    results.supply_graph = supply_graph(inputs)
     return results

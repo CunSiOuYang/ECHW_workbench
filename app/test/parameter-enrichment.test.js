@@ -172,6 +172,100 @@ test("research plans batch identical parts and still search incomplete identitie
     "Sourced project batch rules must avoid repeated per-resistor lookup or entry");
 });
 
+test("automatic preflight skips only proven blocked voltage work and unidentifiable nominal-only resistors", () => {
+  const current = workspace();
+  current.baseline.blocks[0].components[0].parameters = { iout_max_a: 0.5 };
+  current.baseline.blocks[0].components[0].parameter_sources = {
+    iout_max_a: { kind: "datasheet", reference: "fixture rating", spec_kind: "rated_limit", limit_type: "guaranteed" },
+  };
+  current.baseline.blocks.push(
+    { id: "B2", topology: "ldo_fixed", components: [{ ref: "U3", role: "regulator", part: "MIC5209-5.0" }] },
+    { id: "B3", topology: "buck_adj", components: [{ ref: "R1", value: 1000, role: "fb_top" }] });
+  current.check = { id: "check", revision: current.revision, settings: { mode: "automatic", load: "1" }, results: { _issues: [
+    { block_id: "B0", code: "output_current_rating_exceeded", severity: "risk", component_ref: "U1" },
+    { block_id: "B2", code: "upstream_unavailable", upstream_block_id: "B0" },
+  ] } };
+  const criteria = { ...conditions, assessment_mode: "automatic" };
+  const scope = { assessment: { id: current.check.id, settings: current.check.settings } };
+  const forRef = (plan, ref) => plan.find(query => query.refs.includes(ref));
+  const plan = buildQueries(current, criteria, scope);
+  assert.equal(forRef(plan, "U1"), undefined);
+  assert.ok(forRef(plan, "U2").missing.includes("dropout_max_v"),
+    "A viable branch using the same model still needs voltage evidence");
+  assert.deepEqual(forRef(plan, "U3").missing, ["iout_max_a"],
+    "A blocked branch can still be checked independently for an operating limit");
+  assert.equal(forRef(plan, "R1"), undefined);
+  const anonymous = components(current).find(device => device.ref === "R1");
+  assert.deepEqual(buildQueries(current, criteria, { device_id: anonymous.id, key: "tol" })[0].missing, ["tol"]);
+  assert.ok(forRef(buildQueries(current, criteria, {
+    assessment: { id: current.check.id, settings: { ...current.check.settings, load: "0.1" } },
+  }), "U1").missing.includes("acc_total"), "Different settings invalidate the old overload decision");
+  current.revision++;
+  assert.ok(forRef(buildQueries(current, criteria, scope), "U1").missing.includes("acc_total"));
+});
+
+test("exact official facts are reused after an applicable condition change, but not outside the load/input envelope", async t => {
+  const f = researchFixture(t);
+  const targets = buildQueries(workspace(), conditions)[0].targets;
+  const source = candidate();
+  source.parameters = { acc_total: source.parameters.acc_total };
+  const initial = f.research.submit(f.file, 0, conditions, true, { device_id: targets[0], key: "acc_total" });
+  const task = f.request(initial);
+  const completed = f.publish(task, [{ id: task.groups[0].id, candidates: [source], missing: [] }]);
+  const check = (revision, criteria, vin, load) => f.store.analyze(f.file, revision, { mode: "strict" }, async () => ({
+    _analysis_status: "unavailable", _issues: [{ block_id: "B1", component_ref: "U2", parameter_diagnostics: [{ key: "acc_total", conditions: {
+      temp_min: criteria.temp_min, temp_max: criteria.temp_max, input_min_v: vin, input_max_v: vin + 2, load_a: load,
+    } }] }],
+  }));
+  const warmer = { ...conditions, temp_min: 0, temp_max: 95 };
+  await check(completed.revision, warmer, 12, 0.05);
+  const hit = f.research.submit(f.file, completed.revision, warmer, true, { device_id: targets[1], key: "acc_total" });
+  assert.equal(hit.enrichment.job.status, "complete");
+  assert.equal(properties(hit, targets[1]).find(field => field.key === "acc_total").value, 0.01);
+  await check(hit.revision, warmer, 30, 0.8);
+  const miss = f.research.submit(f.file, hit.revision, warmer, true, { device_id: targets[1], key: "acc_total" });
+  assert.equal(miss.revision, hit.revision, "An out-of-envelope cache hit must not rewrite values or provenance");
+  assert.deepEqual(f.request(miss).groups[0].missing, ["acc_total"]);
+});
+
+test("an explicit sourced absence is reused only in the same automatic scope; no result is retryable", async t => {
+  const original = workspace();
+  for (const block of original.baseline.blocks) {
+    block.components[0].parameters = { vout_nom: 5, dropout_max_v: 0.3, iout_max_a: 0.5 };
+    block.components[0].parameter_sources = Object.fromEntries(["vout_nom", "dropout_max_v", "iout_max_a"].map(key =>
+      [key, { kind: "datasheet", reference: "fixture", spec_kind: "rated_limit", limit_type: "guaranteed" }]));
+  }
+  const f = researchFixture(t, original);
+  const criteria = { ...conditions, assessment_mode: "automatic" };
+  const analyze = async values => (await f.store.analyze(f.file, 0, { mode: "automatic", tempMin: values.temp_min }, async () => ({
+    _analysis_status: "unavailable", _issues: original.baseline.blocks.map((block, index) => ({
+      block_id: block.id, component_ref: `U${index + 1}`, parameter_diagnostics: [{ key: "acc_total", conditions: {
+        temp_min: values.temp_min, temp_max: values.temp_max, load_a: values.load_current_a, input_min_v: 11, input_max_v: 13,
+      } }],
+    })),
+  }))).check;
+  let snapshot = await analyze(criteria);
+  const auto = values => f.research.submit(f.file, 0, values, true, { failed_only: true,
+    assessment: { id: snapshot.id, settings: snapshot.settings } });
+  const first = f.request(auto(criteria));
+  f.publish(first, [{ id: first.groups[0].id, candidates: [], missing: ["acc_total"], notes: "fixture network timed out" }]);
+  const retry = f.request(auto(criteria));
+  assert.notEqual(retry.fingerprint, first.fingerprint);
+  const { manufacturer, part, package: pkg, match, parameters } = candidate();
+  const documented = f.publish(retry, [{ id: retry.groups[0].id, candidates: [], missing: ["acc_total"], documented_absences: [{
+    key: "acc_total", reason: "no_guaranteed_limit", manufacturer, part, package: pkg, match,
+    source: { ...parameters.acc_total.source, quote: "Fixture: total output accuracy is not guaranteed." },
+  }] }]);
+  assert.equal(documented.revision, 0, "A negative result never becomes an input");
+  const saved = auto(criteria);
+  assert.equal(saved.enrichment.job.status, "complete");
+  assert.match(saved.enrichment.job.notice, /官方依据的缺项/);
+  assert.equal(fs.readdirSync(path.join(f.root, "copilot_inbox")).some(name => name.endsWith(".request.json")), false);
+  const changed = { ...criteria, temp_min: 0 };
+  snapshot = await analyze(changed);
+  assert.deepEqual(f.request(auto(changed)).groups[0].missing, ["acc_total"]);
+});
+
 test("scoped research limits a device and field without including unrelated missing parameters", () => {
   const current = workspace();
   const target = buildQueries(current, conditions)[0].targets[0];

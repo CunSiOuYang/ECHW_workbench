@@ -139,6 +139,10 @@ async function run(win) {
     await until(async () => !(await view()).waiting);
     await evaluate('document.getElementById("pdf-modal").style.display="none"');
     if (process.argv.includes("--automatic-assessment")) await require("./automatic-assessment.cjs")(win, root);
+    else if (process.argv.includes("--pdf-preparation-only")) await require("./pdf-joint.cjs").verifyPdfPreparation(win, root);
+    else if (process.argv.includes("--local-pdf-hints-only")) await require("./pdf-joint.cjs").verifyLocalPdfHints(win, root);
+    else if (process.argv.includes("--archive-restore-only")) await require("./archive-restore.cjs")(win, root, fixtureImage);
+    else if (process.argv.includes("--drawing-library-only")) await require("./drawing-library.cjs")(win, root, fixtureImage);
     else if (process.argv.includes("--supply-flow-only")) await require("./supply-flow.cjs")(win, root);
     else if (process.argv.includes("--scoped-research-only")) await require("./parameter-workflow.cjs").verifyScopedResearch(win, root, fixtureImage);
     else if (process.argv.includes("--document-only")) await require("./parameter-workflow.cjs").verifyDocuments(win, root, fixtureImage);
@@ -230,6 +234,7 @@ async function run(win) {
   }
   if (process.argv.includes("--bootstrap-only")) {
     await new Promise((resolve) => setTimeout(resolve, 6500));
+    assert.equal(win.getTitle(), "电路 WCCA Agent（开发版）");
     assert.deepEqual(chatAttempts, [], "Neither standalone nor managed startup may create a chat");
     assert.equal((await view()).waiting, true, "Startup mode must not bypass confirmation");
     assert.equal(fs.existsSync(path.join(inbox, ".copilot-confirmation.json")), false);
@@ -308,9 +313,12 @@ async function run(win) {
   await until(async () => (await view()).badge.includes("就绪"));
   assert.equal((await view()).mainVisible, true);
   await evaluate("document.querySelector('.tab[data-tab=\"library\"]').click()");
-  await until(() => evaluate("document.querySelectorAll('.lib-card').length === 2"));
-  await evaluate(`Array.from(document.querySelectorAll(".lib-card"))
-    .find(card => card.querySelector(".lib-fp").textContent === "222222222222").click()`);
+  await until(() => evaluate("document.querySelectorAll('.lib-archive').length === 2"));
+  await evaluate(`{
+    const button = document.querySelector('[data-archive="library:222222222222"] .lib-open');
+    button.closest("details").querySelector("summary").click();
+    button.click();
+  }`);
   await until(() => evaluate(`document.getElementById("json-text").value.includes(${JSON.stringify(historyMarker)})
     && document.querySelector('.tab[data-tab="overlay"]').classList.contains("active")`));
   assert.equal(fs.readFileSync(path.join(root, "library", "222222222222", "extraction.json"), "utf8"),

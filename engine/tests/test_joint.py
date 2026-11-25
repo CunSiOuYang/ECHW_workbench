@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config import WCCADefaults
-from src.joint import prepare
+from src.joint import prepare, resolve_supply
 from src.models import Extraction
 from src.wcca_engine import run
 from src.report import render
@@ -55,6 +55,80 @@ def load(data):
 
 
 class JointTests(unittest.TestCase):
+    def test_no_supported_power_blocks_produces_a_drawing_level_unassessed_report(self):
+        joint = model()
+        joint.update(blocks=[], connections=[], external_inputs=[])
+        for data in (joint, {"blocks": []}):
+            with self.subTest(schema=data.get("schema_version", 1)):
+                extraction = load(data)
+                cfg = WCCADefaults()
+                result = run(extraction, cfg)
+                self.assertFalse(result)
+                self.assertEqual(result.supply_graph["inputs"], {})
+                self.assertEqual([(issue.block_id, issue.code, issue.severity) for issue in result.issues],
+                                 [("", "no_supported_power_blocks", "unassessed")])
+                self.assertIn("本次图纸 [no_supported_power_blocks]", render(extraction, result, cfg))
+
+        bad = model()
+        bad.update(blocks=[], external_inputs=[])
+        with self.assertRaisesRegex(ValueError, "endpoint does not match"):
+            run(load(bad), WCCADefaults())
+
+    def test_supply_graph_records_the_edges_used_for_cascade_and_actual_blocking(self):
+        data = model()
+        expected = {"status": "connected", "upstream": "B1", "cross_page": True, "blocked": False}
+        result = run(load(data), WCCADefaults())
+        route = result.supply_graph["inputs"]["B2"]
+        self.assertEqual({key: route[key] for key in expected}, expected)
+        self.assertTrue(result["B2"])
+
+        data["blocks"][1]["components"][0]["part"] = "UNKNOWN_LDO"
+        result = run(load(data), WCCADefaults())
+        route = result.supply_graph["inputs"]["B2"]
+        self.assertEqual({key: route[key] for key in expected}, {**expected, "blocked": True})
+        self.assertEqual(next(issue.upstream_block_id for issue in result.issues if issue.block_id == "B2"), "B1")
+        self.assertEqual(result["B2"], [])
+
+    def test_supply_graph_refuses_ambiguous_rejected_and_cyclic_local_edges(self):
+        data = model()
+        data["connections"] = []
+        consumer, producer = data["blocks"]
+        consumer.update(input_net="+5V", source_id="S1")
+        alternative = {**producer, "id": "B3", "name": "Other source", "components": [], "input_net": "VIN2"}
+        data["blocks"].append(alternative)
+        inputs, _ = resolve_supply(load(data))
+        self.assertEqual((inputs["B2"].status, inputs["B2"].candidates), ("conflict", ["B1", "B3"]))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            run(load(data), WCCADefaults())
+        data["connections"] = [{
+            "id": "reject", "kind": "net_name", "status": "rejected", "evidence": "fixture, disconnected",
+            "from": {"block_id": "B3", "source_id": "S1", "net": "+5V"},
+            "to": {"block_id": "B2", "source_id": "S1", "net": "+5V"},
+        }]
+        inputs, _ = resolve_supply(load(data))
+        self.assertEqual(inputs["B2"].upstream, "B1")
+        alternative["source_id"] = "S2"
+        producer["input_net"] = consumer["output_net"]
+        data["external_inputs"] = []
+        inputs, _ = resolve_supply(load(data))
+        self.assertEqual((inputs["B1"].status, inputs["B2"].status, inputs["B3"].status), ("cycle", "cycle", "unknown"))
+        self.assertEqual(inputs["B1"].upstream, "")
+
+    def test_supply_inspection_accepts_pending_links_without_calculating_or_writing(self):
+        data = model()
+        data["connections"][0]["status"] = "pending"
+        data["connections"][0]["evidence"] = "同名端子尚待核对"
+        with tempfile.TemporaryDirectory() as root:
+            process = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "main.py"), "supply-graph"],
+                input=json.dumps(data, ensure_ascii=False).encode("utf-8"), capture_output=True, cwd=root, timeout=10)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            graph = json.loads(process.stdout)
+            self.assertEqual(graph["inputs"]["B2"]["status"], "pending")
+            self.assertEqual(graph["inputs"]["B2"]["candidates"], ["B1"])
+            self.assertFalse(graph["inputs"]["B2"]["upstream"])
+            self.assertNotIn("_analysis_status", graph)
+            self.assertFalse(list(Path(root).iterdir()))
+
     def test_trial_input_taints_only_dependent_results_and_pending_links_do_not_block_other_rails(self):
         data = model()
         manual = {"kind": "manual", "verified": True, "reference": "fixture confirmed conditions"}
@@ -591,6 +665,7 @@ class JointTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                     payload = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
                     self.assertEqual(payload["_analysis_status"], "unavailable")
+                    self.assertEqual(payload["_supply_graph"], {"schema_version": 1, "inputs": {}})
                     self.assertEqual(payload["_settings"]["temp_min"], WCCADefaults().temp_min)
                     self.assertEqual(payload["_settings"]["mode"], mode)
 

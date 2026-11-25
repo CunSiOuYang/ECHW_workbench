@@ -1,8 +1,21 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { requestHints, hintSummary } = require("./pdf-evidence");
+const { VERSION: RECOGNITION_VERSION, prepareRecognition, recognitionSlot } = require("./recognition");
 
-function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = null, provenance = null) {
+function savedJoint(dataRoot, fingerprint) {
+  for (const folder of ["copilot_outbox", "library"]) {
+    const archiveDir = path.join(dataRoot, folder, fingerprint);
+    const existingJson = path.join(archiveDir, "extraction.json");
+    if (fs.existsSync(existingJson)) {
+      return { existingJson, archiveDir, task: JSON.parse(fs.readFileSync(path.join(archiveDir, "task.json"), "utf8")) };
+    }
+  }
+  return null;
+}
+
+function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = null, provenance = null, crop) {
   if (!Array.isArray(imagePaths) || imagePaths.length < 2) {
     throw new Error("联合分析至少需要两张图片");
   }
@@ -36,24 +49,34 @@ function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = 
     const size = readSize(imagePath, bytes);
     if (!size.width || !size.height) throw new Error(`无法读取图片尺寸: ${imagePath}`);
     const sourceHash = pdf || origin || purposes ? crypto.createHash("sha256").update(key).digest("hex") : hash;
-    unique.set(key, { imagePath, bytes, hash, sourceHash, pageNo: pdf?.page_nos[i], origin,
+    unique.set(key, { imagePath, bytes, hash, sourceHash, pageNo: pdf?.page_nos[i], origin, localHint: provenance?.[i]?.localHint,
       sourceName: provenance?.[i]?.name, purpose: purposes?.[i], ...size });
   }
   if (unique.size < 2) throw new Error("去除相同内容后不足两张图片,请使用单图分析");
-  const fingerprint = crypto.createHash("sha256")
+  let fingerprint = crypto.createHash("sha256")
     .update((pdf ? "joint-pdf-v2:" : "joint-v2:") + [...unique.keys()].sort().join(":"))
     .digest("hex").slice(0, 12);
-  const inbox = path.join(dataRoot, "copilot_inbox");
-  const outbox = path.join(dataRoot, "copilot_outbox", fingerprint);
-  const library = path.join(dataRoot, "library", fingerprint);
-  const reqPath = path.join(inbox, `${fingerprint}.request.json`);
-  for (const dir of [outbox, library]) {
-    if (fs.existsSync(path.join(dir, "extraction.json"))) {
-      const task = JSON.parse(fs.readFileSync(path.join(dir, "task.json"), "utf8"));
-      return { fingerprint, alreadyDone: true, existingJson: path.join(dir, "extraction.json"),
-        sources: task.sources, archiveDir: dir };
+  let saved;
+  if (crop) {
+    const slot = recognitionSlot(dataRoot, fingerprint);
+    fingerprint = slot.fingerprint;
+    if (slot.existingJson) saved = savedJoint(dataRoot, fingerprint);
+  } else saved = savedJoint(dataRoot, fingerprint);
+  if (!crop && saved && !saved.task.recognition_version) {
+    const { blocks } = JSON.parse(fs.readFileSync(saved.existingJson, "utf8").replace(/^\uFEFF/, ""));
+    if (Array.isArray(blocks) && !blocks.length) {
+      // Re-submitting an old empty result gets one new recognition without rewriting the previous archive.
+      fingerprint = crypto.createHash("sha256").update(`joint-detail-v1:${fingerprint}`).digest("hex").slice(0, 12);
+      saved = savedJoint(dataRoot, fingerprint);
     }
   }
+  if (saved) {
+    return { fingerprint, alreadyDone: true, existingJson: saved.existingJson,
+      sources: saved.task.sources, archiveDir: saved.archiveDir };
+  }
+  const inbox = path.join(dataRoot, "copilot_inbox");
+  const outbox = path.join(dataRoot, "copilot_outbox", fingerprint);
+  const reqPath = path.join(inbox, `${fingerprint}.request.json`);
   if (fs.existsSync(reqPath)) {
     const task = JSON.parse(fs.readFileSync(path.join(outbox, "task.json"), "utf8"));
     return { fingerprint, alreadyDone: false, alreadyQueued: true, sources: task.sources, archiveDir: outbox };
@@ -75,20 +98,27 @@ function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = 
   [...unique.values()].forEach((image, i) => {
     fs.writeFileSync(path.join(outbox, sources[i].file), image.bytes);
   });
-  const task = { schema_version: 2, fingerprint, sources };
+  const recognition = crop ? prepareRecognition(outbox, sources, crop) : null;
+  const task = { schema_version: 2, recognition_version: recognition ? RECOGNITION_VERSION : 1, fingerprint, sources,
+    ...(recognition ? { recognition } : {}) };
   fs.writeFileSync(path.join(outbox, "task.json"), JSON.stringify(task, null, 2), "utf8");
   fs.mkdirSync(inbox, { recursive: true });
+  const localPdf = requestHints(sources, [...unique.values()].map(image => image.localHint));
   const request = {
     type: "joint", fingerprint, schema_version: 2,
     sources: sources.map(source => ({ ...source, image: path.join(outbox, source.file) })),
+    ...(recognition ? { recognition } : {}),
+    ...(localPdf ? { local_pdf: localPdf } : {}),
     created_at: new Date().toISOString(),
-    output: `copilot_outbox/${fingerprint}/extraction.json`,
-    note: "联合读取全部 sources；purpose=circuit 是分析电路页，purpose=bom 是器件物料表。先保存 bom.json（含 rows、refs、properties、source），再原子保存 extraction.json（含独立 inventory 器件框）；保留全部来源身份。无 BOM 不编造参数，同名网络不自动跨图连接，连接需 evidence 和 pending；按 README.md 执行。",
+    ...(recognition ? { note: "按软件给出的 recognition 计划先看整页、再核查分块。提交带覆盖与连线证据的候选；由软件决定复核与归档，不直接写正式模型。" }
+      : { output: `copilot_outbox/${fingerprint}/extraction.json`,
+        note: "联合读取全部 sources；电路页整页看不清或未找到电源模块时，先用 ImageDetails 分块核对，不能用 PDF 位号清单代替读图。电路结构有明确证据时，料号不明仍保留相应模块，未知参数留空。BOM 页不建电路模块。先保存 bom.json，再原子保存 extraction.json（含独立 inventory）；保留全部来源身份。跨图连接需证据且先标 pending；按 README.md 执行。" }),
   };
   const temp = reqPath + ".tmp";
   fs.writeFileSync(temp, JSON.stringify(request, null, 2), "utf8");
   fs.renameSync(temp, reqPath);
-  return { fingerprint, alreadyDone: false, alreadyQueued: false, sources, archiveDir: outbox };
+  return { fingerprint, alreadyDone: false, alreadyQueued: false, sources, archiveDir: outbox,
+    ...(localPdf ? { pdf_hints_summary: hintSummary(localPdf) } : {}) };
 }
 
 module.exports = { submitJointTask };

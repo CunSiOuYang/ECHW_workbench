@@ -6,7 +6,7 @@
     failure: "", comparison: null, selectedDifference: null, backendStatus: null,
     moduleId: null, moduleRunId: null, moduleReadonly: false, conditionEditor: null, conditionNotice: "",
     panelTarget: null, panelMarker: null, panelRun: null, panelBefore: false, researchFocus: null, evidenceEditing: false, documents: [], projectEditing: false,
-    automatic: null, pendingAutomatic: null, delivery: null };
+    automatic: null, pendingAutomatic: null, delivery: null, legacy: null, viewedReport: null };
   const hints = {
     "p-temp-min": "分析温度下限。当前影响电阻温漂；不代表所有芯片温度特性均已建模。正式分析需要工况依据。",
     "p-temp-max": "分析温度上限。与参考温度共同确定电阻温漂范围，当前主要用于 Buck 反馈电阻。",
@@ -16,40 +16,71 @@
     "p-load": "单位 A。当前主要影响电荷泵和串联元件压降，不会自动重新建模所有稳压器负载特性。",
   };
   const icons = () => window.lucide?.createIcons();
-  const currentRun = () => workflow.workspace?.runs.find(run => run.id === workflow.currentId);
-  const latestRun = () => workflow.workspace?.runs.at(-1);
-  const latestSnapshot = () => workflow.workspace?.check || latestRun();
-  const findSnapshot = id => workflow.workspace?.check && workflow.workspace.check.id === id
-    ? workflow.workspace.check : workflow.workspace?.runs.find(run => run.id === id);
+  const latestSnapshot = () => api.latestAssessmentSnapshot(workflow.workspace);
+  const findSnapshot = id => id === "legacy" ? workflow.legacy?.snapshot
+    : workflow.workspace?.check?.id === id ? workflow.workspace?.check
+      : workflow.workspace?.runs.find(run => run.id === id) || workflow.workspace?.checks?.find(check => check.id === id);
   const currentSnapshot = () => findSnapshot(workflow.currentId);
+  const comparableSnapshot = () => workflow.currentId === "legacy" ? null : currentSnapshot();
+  const previousSnapshot = () => {
+    const previous = findSnapshot(workflow.previousId);
+    return previous?.kind === "legacy" || previous?.id === workflow.currentId ? null : previous;
+  };
+  const snapshotRevision = snapshot => api.assessmentRevision(workflow.workspace, snapshot);
   const historicalSnapshot = (snapshot = currentSnapshot()) => Boolean(snapshot && snapshot.id !== latestSnapshot()?.id);
   const staleSnapshot = snapshot => Boolean(snapshot && !historicalSnapshot(snapshot) &&
-    (workflow.workspace.revision !== snapshot.revision || !api.sameSettings(settingsFromForm(), snapshot.settings)));
+    (workflow.workspace.revision !== snapshotRevision(snapshot) || !api.sameSettings(settingsFromForm(), snapshot.settings)));
   let comparisonView = null;
   let supplySelection = null;
-  const supplyLinkState = { pending: "供电连接待确认", conflict: "供电来源有冲突", cycle: "供电关系存在环路", unknown: "供电来源未记录" };
+  let supplyCleared = 0;
+  let listedModules = null;
+  const inspectedGraphs = new WeakMap();
+  const supplyLinkState = { pending: "供电连接待确认", conflict: "供电来源有冲突", cycle: "供电关系存在环路",
+    unknown: "供电来源未记录", connected: "未能核对上游模块" };
+  function checkedSupplyGraph(model, snapshot = currentSnapshot()) {
+    if (!model) return null;
+    const recorded = snapshot?.extraction === model && snapshot.results?._supply_graph;
+    return recorded?.schema_version === 1 ? recorded : inspectedGraphs.get(model)?.graph;
+  }
+
+  function inspectSupplyGraph(model) {
+    const existing = inspectedGraphs.get(model);
+    if (existing) return existing.promise;
+    const entry = {};
+    entry.promise = window.wcca.inspectSupplyGraph(workflow.file, model).then(graph => {
+      entry.graph = graph;
+      return graph;
+    }, failure => {
+      inspectedGraphs.delete(model);
+      throw failure;
+    });
+    inspectedGraphs.set(model, entry);
+    return entry.promise;
+  }
+
   function comparison() {
-    let previous = workflow.workspace?.runs.find(run => run.id === workflow.previousId);
-    const current = currentRun();
+    let previous = previousSnapshot();
+    const current = comparableSnapshot();
     if (!current) { workflow.comparison = null; return null; }
-    const form = settingsFromForm();
-    const pending = current.id === latestSnapshot()?.id && (workflow.workspace.revision !== current.revision ||
-      !api.sameSettings(form, current.settings));
+    const pending = !previous && staleSnapshot(current);
     if (!previous && pending) previous = current;
     if (!previous) { workflow.comparison = null; return null; }
-    const signature = JSON.stringify([workflow.workspace.revision, form, pending]);
+    const form = pending ? settingsFromForm() : null;
+    const signature = pending ? JSON.stringify([workflow.workspace.revision, form]) : "";
     if (workflow.comparison?.previous === previous && workflow.comparison?.savedCurrent === current &&
         workflow.comparison?.signature === signature) return workflow.comparison;
     const draft = pending ? { ...api.beginRun(workflow.workspace, form), number: current.number,
       results: current.results, id: current.id } : current;
     const changes = api.compareRuns(workflow.workspace, previous, draft);
-    if (pending) changes.results = [];
+    if (pending) { changes.results = []; changes.diagnostics = []; }
     const parameters = new Map(changes.parameters.map(change => [change.id, change]));
     const results = new Map(changes.results.filter(change => change.tp_id)
       .map(change => [JSON.stringify([change.block_id, change.tp_id]), change]));
-    const states = new Set(changes.results.filter(change => !change.tp_id || !change.before || !change.after ||
-      JSON.stringify(change.before_issues) !== JSON.stringify(change.after_issues)).map(change => change.block_id));
-    workflow.comparison = { previous, current: draft, savedCurrent: current, signature, pending, changes, parameters, results, states };
+    const stateChanges = [...changes.results.filter(change => !change.before || !change.after), ...changes.diagnostics];
+    const states = new Map(stateChanges.map(change => [change.block_id, change]));
+    const overlayChanges = [...changes.results, ...changes.diagnostics];
+    workflow.comparison = { previous, current: draft, savedCurrent: current, signature, pending,
+      changes, parameters, results, states, overlayChanges };
     workflow.selectedDifference = null;
     return workflow.comparison;
   }
@@ -60,7 +91,7 @@
     if (overlay.layers?.parameters && difference.parameters.has(id)) return { type: "parameters", id };
     const resultId = JSON.stringify([component.blockId, component.ref]);
     if (overlay.layers?.results && difference.results.has(resultId)) return { type: "results", id: resultId };
-    const state = difference.changes.results.find(change => change.block_id === component.blockId && difference.states.has(component.blockId));
+    const state = difference.states.get(component.blockId);
     return overlay.layers?.results && state ? { type: "results", id: state.id } : null;
   }
 
@@ -70,13 +101,17 @@
     if (!selected || !difference) return 0;
     const parameters = difference.changes.parameters;
     return selected.type === "parameters" ? parameters.findIndex(change => change.id === selected.id) + 1
-      : parameters.length + difference.changes.results.findIndex(change => change.id === selected.id) + 1;
+      : parameters.length + difference.overlayChanges.findIndex(change => change.id === selected.id) + 1;
   }
 
-  function changeMarker(model, selected) {
-    return collectOverlayComponents(model, overlay.sourceId).find(component => selected.type === "parameters"
-      ? JSON.stringify([component.board_id, api.canonicalRef(component.ref)]) === selected.id
-      : JSON.stringify([component.blockId, component.ref]) === selected.id);
+  function changeMarker(model, selected, change = null) {
+    const markers = collectOverlayComponents(model, overlay.sourceId);
+    if (selected.type === "parameters") return markers.find(component =>
+      JSON.stringify([component.board_id, api.canonicalRef(component.ref)]) === selected.id);
+    const block = markers.filter(component => component.blockId === change?.block_id);
+    return change?.kind === "diagnostic"
+      ? block.find(component => component.role === "regulator") || block.find(component => component.role === "testpoint")
+      : block.find(component => component.role === "testpoint" && component.ref === change?.tp_id);
   }
 
   function changeValue(value, unit = "") {
@@ -89,6 +124,80 @@
     return `${typeof value === "number" ? Number(value.toPrecision(8)) : value}${unit ? " " + unit : ""}`;
   }
 
+  function differenceField(field) {
+    if (field.key === "conditionSources") return `${field.label}已更新`;
+    if (field.key.startsWith("load.")) {
+      return `${field.label}：${changeValue(field.before?.value, "A")} → ${changeValue(field.after?.value, "A")}`;
+    }
+    return `${field.label}：${changeValue(field.before, field.unit)} → ${changeValue(field.after, field.unit)}`;
+  }
+
+  const diagnosticLines = change => [
+    ...change.removed.map(item => `本次未再报告的${item.category}：${item.line}`),
+    ...change.added.map(item => `本次报告的${item.category}：${item.line}`),
+  ];
+
+  function voltageLabel(point, mode) {
+    if (!point) return "未算出电压";
+    const unit = point.unit || "V";
+    const details = [];
+    if (Number.isFinite(point.nominal)) details.push(`标称 ${changeValue(point.nominal, unit)}`);
+    for (const [label, low, high] of [["EVA", point.eva_min, point.eva_max], ["RSS", point.rss_min, point.rss_max]]) {
+      if (Number.isFinite(low) && Number.isFinite(high)) details.push(`${label} ${changeValue(low)}～${changeValue(high, unit)}`);
+    }
+    return [api.resultLabel(point, mode), ...details].join(" · ");
+  }
+
+  function recordLabel(snapshot) {
+    if (snapshot.number) return `第 ${snapshot.number} 轮`;
+    if (snapshot.history_order) return `检查记录 ${snapshot.history_order}`;
+    const position = api.assessmentSnapshots(workflow.workspace).findIndex(record => record.id === snapshot.id);
+    return position < 0 ? "检查记录" : `检查记录 ${position + 1}`;
+  }
+
+  function renderComparisonSummary(difference) {
+    const summary = $("comparison-summary");
+    summary.hidden = !difference;
+    if (!difference) { delete summary.dataset.pair; return; }
+    const { previous, savedCurrent, changes } = difference;
+    const pair = `${previous.id}:${savedCurrent.id}`;
+    if (summary.dataset.pair === pair) return;
+    summary.dataset.pair = pair;
+    summary.open = true;
+    const inputs = new Map(changes.settings.map(field => [field.key, differenceField(field)]));
+    for (const device of changes.parameters) for (const field of device.fields) {
+      if (field.key.startsWith("settings.")) continue;
+      const scoped = /^(input|load|connections)\.(.+)$/.exec(field.key);
+      const block = scoped && savedCurrent.extraction.blocks.find(block => block.id === scoped[2]);
+      const label = block ? api.moduleLabel(block) : device.ref;
+      inputs.set(scoped ? field.key : JSON.stringify([device.id, field.key]), `${label} · ${differenceField(field)}`);
+    }
+    const voltageStatus = !changes.beforePoints && !changes.afterPoints ? "两次均未算出电压"
+      : !changes.beforePoints ? "旧记录未算出电压" : !changes.afterPoints ? "新记录未算出电压"
+        : changes.results.length ? `${changes.results.length} 个测试点电压结果有变化` : "已计算的电压结果无变化";
+    $("comparison-summary-title").textContent =
+      `${recordLabel(previous)} → ${recordLabel(savedCurrent)} · ${inputs.size} 项输入变化 · ${changes.diagnostics.length} 处风险或缺项变化 · ${voltageStatus}`;
+    const content = $("comparison-summary-content");
+    content.replaceChildren();
+    const section = (title, lines, fallback) => {
+      const group = document.createElement("section");
+      const heading = document.createElement("h4"); heading.textContent = title; group.appendChild(heading);
+      if (lines.length) {
+        const list = document.createElement("ul");
+        for (const line of lines) {
+          const row = document.createElement("li"); row.textContent = line; list.appendChild(row);
+        }
+        group.appendChild(list);
+      } else {
+        const note = document.createElement("p"); note.textContent = fallback; group.appendChild(note);
+      }
+      content.appendChild(group);
+    };
+    section("参数与工况", [...inputs.values()], "本次没有记录到输入变化");
+    section("风险与缺项", changes.diagnostics.flatMap(diagnosticLines), "本次没有记录到风险或缺项变化");
+    section("电压结果", changes.results.map(change => `${change.tp_id}：${voltageLabel(change.before, previous.settings.mode)} → ${voltageLabel(change.after, savedCurrent.settings.mode)}`), voltageStatus);
+  }
+
   function drawConnector() {
     const line = $("comparison-change-connector");
     const detail = $("comparison-change-detail");
@@ -98,13 +207,13 @@
     const selected = workflow.selectedDifference;
     if (!difference || !selected || !overlay.layers?.[selected.type]) return;
     const change = selected.type === "parameters" ? difference.parameters.get(selected.id)
-      : difference.changes.results.find(item => item.id === selected.id);
+      : difference.overlayChanges.find(item => item.id === selected.id);
     if (!change) return;
-    const before = changeMarker(difference.previous.extraction, selected);
-    const after = changeMarker(difference.current.extraction, selected);
+    const before = changeMarker(difference.previous.extraction, selected, change);
+    const after = changeMarker(difference.current.extraction, selected, change);
     detail.replaceChildren();
     const title = document.createElement("strong");
-    title.textContent = `${change.ref || change.tp_id || change.block_id} · 第 ${difference.previous.number} 轮 → 第 ${difference.current.number} 轮`;
+    title.textContent = `${change.ref || change.tp_id || change.label || change.block_id} · ${recordLabel(difference.previous)} → ${difference.pending ? "当前输入" : recordLabel(difference.savedCurrent)}`;
     detail.appendChild(title);
     const actions = document.createElement("div"); actions.className = "comparison-change-actions";
     for (const [side, marker, icon, label] of [["before", before, "history", "查看旧版属性"], ["after", after, "square-pen", "查看新版属性"]]) {
@@ -119,18 +228,21 @@
     icons();
     const addLine = text => { const row = document.createElement("p"); row.textContent = text; detail.appendChild(row); };
     if (selected.type === "parameters") {
-      for (const field of change.fields) addLine(`${field.label}：${changeValue(field.before, field.unit)} → ${changeValue(field.after, field.unit)}`);
-      const points = change.block_ids.flatMap(id => difference.current.results[id] || []);
-      const issues = (difference.current.results._issues || []).filter(issue => change.block_ids.includes(issue.block_id));
+      for (const field of change.fields) addLine(differenceField(field));
+      const hasVoltage = snapshot => change.block_ids.some(id => snapshot.results[id]?.length);
       if (difference.pending) addLine("参数已修改，待重新分析；没有新的计算结果");
       else if (!change.fields.some(field => field.engine)) addLine("未参与当前计算模型");
-      else if (!points.length && issues.length) addLine("新轮次仍无法计算：" + issues[0].reason);
-      else if (!difference.changes.results.some(item => change.block_ids.includes(item.block_id))) addLine("计算结果未变化");
+      else if (!hasVoltage(difference.previous) && !hasVoltage(difference.current)) addLine("两次均未算出电压");
+      else if (!hasVoltage(difference.current)) addLine("新记录未算出电压");
+      else if (!difference.changes.results.some(item => change.block_ids.includes(item.block_id))) addLine("已计算的电压结果无变化");
+      for (const issue of difference.changes.diagnostics.filter(issue => change.block_ids.includes(issue.block_id))) {
+        for (const message of diagnosticLines(issue)) addLine(message);
+      }
+    } else if (change.kind === "diagnostic") {
+      for (const message of diagnosticLines(change)) addLine(message);
     } else {
-      const interval = (result, issues) => result ? `${result.quality === "reference" ? "参考估算 " : ""}${changeValue(result.eva_min)} ~ ${changeValue(result.eva_max)} ${result.unit || "V"}`
-        : "无法计算" + (issues[0]?.reason ? "：" + issues[0].reason : "／无数值结果");
-      addLine("旧：" + interval(change.before, change.before_issues));
-      addLine("新：" + interval(change.after, change.after_issues));
+      addLine("旧：" + voltageLabel(change.before, difference.previous.settings.mode));
+      addLine("新：" + voltageLabel(change.after, difference.current.settings.mode));
     }
     detail.classList.remove("hidden");
     detail.style.left = ""; detail.style.transform = ""; detail.style.maxWidth = "";
@@ -173,7 +285,8 @@
         overlay.detailsVisible = false; updateOverlayPanels();
       }
       const difference = comparison();
-      const marker = changeMarker(difference.current.extraction, selected) || changeMarker(difference.previous.extraction, selected);
+      const change = difference.overlayChanges.find(item => item.id === selected.id);
+      const marker = changeMarker(difference.current.extraction, selected, change) || changeMarker(difference.previous.extraction, selected, change);
       if (marker) for (const wrapper of document.querySelectorAll(".overlay-canvas-wrapper,.comparison-canvas-wrapper")) {
         wrapper.scrollLeft = Math.max(0, marker.bbox[0] * overlay.scale - wrapper.clientWidth / 2 + marker.bbox[2] * overlay.scale / 2);
         wrapper.scrollTop = Math.max(0, marker.bbox[1] * overlay.scale - wrapper.clientHeight / 2 + marker.bbox[3] * overlay.scale / 2);
@@ -243,7 +356,8 @@
     $("btn-choose-pdf-pages").hidden = !selectingPages;
     $("btn-copilot").classList.toggle("hidden", !selected);
     const submitting = $("btn-copilot").getAttribute("aria-busy") === "true";
-    $("btn-copilot").disabled = !selected || !circuits || submitting;
+    const preparingBom = $("btn-add-bom").getAttribute("aria-busy") === "true";
+    $("btn-copilot").disabled = !selected || !circuits || submitting || preparingBom;
     $("btn-retry-recognition").classList.toggle("hidden", !failed);
     $("workbench-source-options").hidden = !selected;
     markStep(submitted ? "analysis" : "import");
@@ -279,9 +393,47 @@
 
   function updateSchematicTitle() {
     const snapshot = currentSnapshot();
-    const saved = snapshot?.number ? `第 ${snapshot.number} 轮结果` : snapshot ? "上次检查结果" : "尚无计算结果";
+    const saved = snapshot?.kind === "legacy" ? "旧版归档结果"
+      : snapshot ? `${recordLabel(snapshot)}${snapshot.kind === "check" ? " · 无电压结果" : "结果"}` : "尚无计算结果";
     $("schematic-title").textContent = historicalSnapshot(snapshot) ? `${saved} · 历史只读`
       : `当前输入 · ${workflow.busy ? "暂不可改" : "可编辑"} · ${saved}${staleSnapshot(snapshot) ? "（输入已修改，待重算）" : ""}`;
+  }
+
+  function renderModuleBrowser() {
+    const browser = $("schematic-modules");
+    const model = workflow.workspace ? overlay.data : null;
+    if (model === listedModules) return;
+    listedModules = model;
+    const blocks = model?.blocks || [];
+    browser.hidden = blocks.length === 0;
+    if (!blocks.length) browser.open = false;
+    $("schematic-module-count").textContent = `模块（${blocks.length}）`;
+    const list = $("schematic-module-list");
+    list.replaceChildren();
+    const sources = new Map((model?.sources || []).map(source => [source.id, source]));
+    for (const block of blocks) {
+      const label = api.moduleLabel(block);
+      const locations = blockIssueLocations(block, model)
+        .filter(location => validOverlayBox(location.bbox) && (!sources.size || sources.has(location.source_id)));
+      const location = locations.find(item => item.source_id === block.source_id) || locations[0];
+      const sourceId = location?.source_id || block.source_id || "";
+      const source = sources.get(sourceId);
+      const page = source?.pdf?.page_no ? `第 ${source.pdf.page_no} 页` : source?.name || (!sources.size ? "当前图纸" : sourceId);
+      const button = document.createElement("button");
+      button.type = "button"; button.className = "ghost"; button.dataset.locateModule = block.id;
+      const key = JSON.stringify(["module", block.id]);
+      button.dataset.locationKey = key;
+      button.setAttribute("aria-pressed", String(overlay.selectedLocation?.key === key));
+      button.textContent = [label, page, location ? "" : source ? "仅定位图页" : "无定位坐标"].filter(Boolean).join(" · ");
+      button.disabled = (!location && !source) || !overlay.imgPath;
+      button.onclick = () => {
+        if (overlay.data !== model) return;
+        clearIssueSelection();
+        clearSupplyOverlay();
+        jumpToLocation(location ? { ...location, moduleFocus: { label, flashUntil: 0 } } : { source_id: sourceId, blockId: block.id }, key);
+      };
+      list.appendChild(button);
+    }
   }
 
   function setOverlayDisplay(value, remember = true) {
@@ -300,52 +452,60 @@
   }
 
   function refreshRounds() {
-    const runs = workflow.workspace?.runs || [];
+    const records = api.assessmentSnapshots(workflow.workspace);
+    const current = comparableSnapshot();
+    const others = current ? records.filter(record => record.id !== current.id) : [];
+    if (workflow.previousId && !others.some(record => record.id === workflow.previousId)) workflow.previousId = null;
     for (const [id, selected] of [["current-round", workflow.currentId], ["previous-round", workflow.previousId]]) {
       const select = $(id);
       select.replaceChildren();
       if (id === "previous-round") select.add(new Option("不对比", ""));
-      if (id === "current-round" && workflow.workspace?.check) {
-        select.add(new Option("当前检查 · 未生成分析轮次", workflow.workspace.check.id));
+      for (const record of id === "current-round" ? records : others) {
+        const label = record.kind === "check"
+          ? `${recordLabel(record)} · ${record.id === latestSnapshot()?.id ? "当前检查" : "历史检查"} · 无电压结果`
+          : `${recordLabel(record)} · ${record.settings.mode === "automatic" ? "自动评估" : record.settings.mode === "strict" ? "正式" : "试算"}`;
+        select.add(new Option(label, record.id));
       }
-      for (const run of runs) select.add(new Option(`第 ${run.number} 轮 · ${run.settings.mode === "automatic" ? "自动评估" : run.settings.mode === "strict" ? "正式" : "试算"}`, run.id));
+      if (id === "current-round" && workflow.legacy?.snapshot) {
+        if (!latestSnapshot()) select.add(new Option("当前输入", ""));
+        select.add(new Option("旧版归档 · 只读", "legacy"));
+      }
       select.value = selected || "";
-      select.disabled = workflow.busy || id === "previous-round" && (!currentRun() || runs.length < 2) ||
-        !(runs.length || id === "current-round" && workflow.workspace?.check);
+      select.disabled = workflow.busy || (id === "previous-round" ? !others.length : !records.length && !workflow.legacy?.snapshot);
     }
-    $("btn-generate-report").disabled = workflow.busy || !(currentRun() || workflow.delivery?.snapshot_id === workflow.currentId);
+    $("history-comparison-hint").textContent = records.length < 2
+      ? "至少需要两条不同的评估记录。修改输入后重新评估或仅计算一次，只有风险或缺项也可对比。"
+      : !current ? "请选择一条评估记录，再选对比记录。旧版归档报告单独查看。" : "选择另一条记录，查看参数、风险与缺项、电压的变化。";
+    const snapshot = currentSnapshot();
+    $("btn-generate-report").disabled = workflow.busy || !(snapshot?.kind === "legacy" ? workflow.legacy.reportPath : snapshot);
     $("btn-auto-assess").disabled = workflow.busy || !workflow.workspace ||
       ["researching", "running"].includes(workflow.automatic?.phase);
-    const snapshot = currentSnapshot();
-    const run = currentRun();
-    const stale = snapshot && (workflow.workspace.revision !== snapshot.revision ||
-      !api.sameSettings(settingsFromForm(), snapshot.settings));
-    if (snapshot?.kind === "check") $("workflow-status").textContent = stale
-      ? "检查后参数已修改，待重新分析（先检查条件）" : "检查发现缺项或无可计算项，未新增分析轮次";
+    const run = current;
+    const stale = staleSnapshot(snapshot);
+    if (snapshot?.kind === "legacy") $("workflow-status").textContent = "旧版归档 · 只读，不计入分析轮次";
+    else if (snapshot?.kind === "check") $("workflow-status").textContent = stale
+      ? "检查后参数已修改，待重新分析（先检查条件）" : "已保存检查记录 · 无电压结果，可与其他记录对比";
     else if (run) $("workflow-status").textContent = stale
       ? `第 ${run.number} 轮结果 · 参数已修改，待重新分析`
       : `第 ${run.number} 轮 · ${run.results._analysis_status === "complete" ? "计算完成" : run.results._analysis_status === "unavailable"
         ? "不可计算：请补充有据参数或受支持的电路模型" : "存在缺项或不可计算项"}`;
     else $("workflow-status").textContent = "待首次分析";
     $("btn-reanalyze").disabled = workflow.busy || !workflow.workspace;
-    const previous = run && runs.find(item => item.id === workflow.previousId);
+    const previous = run && previousSnapshot();
     $("comparison-pane").classList.toggle("hidden", !previous);
     $("overlay-workspace").classList.toggle("comparing", Boolean(previous));
     updateSchematicTitle();
+    renderModuleBrowser();
     const display = $("overlay-display");
     const changes = comparison();
-    const hasChanges = Boolean(changes && (changes.changes.parameters.length || changes.changes.results.length));
+    const hasChanges = Boolean(changes && (changes.changes.parameters.length || changes.overlayChanges.length));
     const choice = display.querySelector('option[value="changes"]');
     choice.disabled = choice.hidden = !hasChanges;
     if (!hasChanges && display.value === "changes") setOverlayDisplay("focus", false);
     if (previous) {
-      const difference = comparison();
-      const before = Object.values(previous.results).filter(Array.isArray).flat().filter(point => point.tp_id);
-      const after = Object.values(run?.results || {}).filter(Array.isArray).flat().filter(point => point.tp_id);
-      const risksBefore = before.filter(point => point.warnings?.length).length + (previous.results._issues || []).length;
-      const risksAfter = after.filter(point => point.warnings?.length).length + (run?.results._issues || []).length;
-      $("comparison-title").textContent = `第 ${previous.number} 轮 · 历史只读 · 参数变化 ${difference.changes.parameters.length} · 结果变化 ${difference.changes.results.length} · 问题 ${risksBefore} → ${risksAfter}`;
+      $("comparison-title").textContent = `${recordLabel(previous)} · 历史只读${previous.kind === "check" ? " · 无电压结果" : ""}`;
     }
+    renderComparisonSummary(previous && changes);
     if (workflow.failure) $("workflow-status").textContent = `本轮失败，上一轮结果保留：${workflow.failure}`;
     renderSupplyInputs();
     renderConditionOverview();
@@ -369,13 +529,31 @@
     renderSearch();
     drawOverlay();
     refreshRounds();
+    renderResearch();
     drawComparison();
+  }
+
+  function showLatest() {
+    if (latestSnapshot()) { showRun(latestSnapshot().id); return; }
+    closeModule();
+    supplySelection = null;
+    workflow.currentId = null;
+    overlay.resultMode = null;
+    overlay.results = {};
+    overlay.issues = {};
+    clearIssueSelection();
+    clearLocationSelection();
+    applyDraft();
+    renderResearch();
   }
 
   async function analyze(initial = false, automatic = false) {
     if (!workflow.workspace || workflow.busy) return;
     if (!await savePanel()) return;
-    if (!automatic && workflow.automatic) workflow.automatic = null;
+    if (currentSnapshot()?.kind === "legacy") showLatest();
+    const intent = automatic ? workflow.automatic : null;
+    if (!automatic) workflow.automatic = null;
+    const file = workflow.file;
     const settings = settingsFromForm();
     if (settings.mode !== "automatic" && (api.effectiveExtraction(workflow.workspace).connections || []).some(link => link.status === "pending")) {
       error(new Error("跨图连接仍待确认，请先在连接列表核对"));
@@ -387,16 +565,25 @@
     $("workflow-status").textContent = "正在检查条件并计算可用支路，已有结果保留";
     log(`[检查] ${initial === true ? "首次检查" : "检查当前输入"}；调用 Python 校验条件、来源并计算可用支路`);
     try {
-      const workspace = await window.wcca.analyzeWorkspace(workflow.file, workflow.workspace.revision, settings);
-      if (workflow.file !== state.jsonPath) return;
+      const response = await window.wcca.analyzeWorkspace(file, workflow.workspace.revision, settings, automatic);
+      if (workflow.file !== file || state.jsonPath !== file || automatic &&
+          (workflow.automatic !== intent || intent?.phase === "paused")) return;
+      if (automatic) {
+        intent.preflight = response;
+        log(`[检查] ${response.results._issues?.length || 0} 项诊断；自动评估结束后才保存历史`);
+        return response;
+      }
+      const previousId = latestSnapshot()?.id;
+      const workspace = response;
       workflow.workspace = workspace;
-      if (workspace.check) workflow.previousId = null;
+      workflow.delivery = null;
       showRun(latestSnapshot().id);
       const completed = latestSnapshot();
       const points = Object.entries(completed.results).filter(([id, value]) => !id.startsWith("_") && Array.isArray(value))
         .reduce((count, [, value]) => count + value.length, 0);
-      log(completed.kind === "check"
-        ? `[检查] ${completed.results._issues?.length || 0} 项缺项或不可计算项；诊断已保存，未新增分析轮次`
+      log(completed.id === previousId ? "[检查] 输入与结果相同，保留既有评估记录"
+        : completed.kind === "check"
+        ? `[检查] ${completed.results._issues?.length || 0} 项风险或缺项；已保存可对比的检查记录，未生成电压`
         : `[计算] 第 ${completed.number} 轮完成：${points} 个 TP 数值、${completed.results._issues?.length || 0} 项缺项或不可计算项；快照已保存`);
       $("component-popover").classList.add("hidden");
       return completed;
@@ -422,17 +609,26 @@
     const visible = snapshot && (historical || !workflow.busy && !["running", "researching", "needs-input"].includes(phase));
     container.classList.toggle("hidden", !visible);
     if (!visible) return;
-    const stale = !historical && (snapshot.revision !== workflow.workspace.revision ||
+    const stale = !historical && (snapshotRevision(snapshot) !== workflow.workspace.revision ||
       !api.sameSettings(snapshot.settings, settingsFromForm()));
     const summary = workflow.delivery?.snapshot_id === snapshot.id ? workflow.delivery.summary : api.assessmentSummary(snapshot);
     const heading = document.createElement("h3");
-    heading.textContent = stale ? "上次结果 · 未按新输入重算" : "风险与结果";
+    heading.textContent = snapshot.kind === "legacy" ? "旧版归档 · 风险与结果"
+      : stale ? "上次结果 · 未按新输入重算" : "风险与结果";
     container.appendChild(heading);
     const counts = document.createElement("p"); counts.className = "assessment-counts";
     const results = summary.supported.length + summary.reference.length;
     counts.textContent = `风险 ${summary.risks.length} 项 · 电压结果 ${results} 个${
       summary.reference.length ? `（${summary.reference.length} 个参考估算）` : ""} · 未评估 ${summary.unassessed.length} 项`;
     container.appendChild(counts);
+    const recognition = snapshot.extraction?.recognition;
+    if (recognition && recognition.status !== "accepted") {
+      const notice = document.createElement("p");
+      notice.textContent = recognition.status === "partial"
+        ? `部分识别：采用 ${snapshot.extraction.blocks.length} 个模块；仍有区域或供电关系未确认。`
+        : "识图未确认：本次没有足够证据建立电源模块，不代表原图没有电源电路。";
+      container.appendChild(notice);
+    }
     const hasRisks = summary.risks.length > 0;
     const priority = hasRisks ? summary.risks : summary.unassessed;
     if (!priority.length) return;
@@ -441,10 +637,13 @@
       list.dataset.assessmentCategory = hasRisks ? "risks" : "unassessed";
       for (const item of items) {
         const row = document.createElement("li");
-        const locate = document.createElement("button"); locate.type = "button"; locate.className = "assessment-location";
-        locate.textContent = item.location; locate.title = "在图上定位并查看原因";
-        locate.onclick = () => { void openModule(item.block_id, null, false, true, { item, risk: hasRisks }).catch(error); };
-        row.append(locate, document.createTextNode(`：${item.title}${item.observation && item.observation !== item.title ? ` · ${item.observation}` : ""}`));
+        if (item.block_id) {
+          const locate = document.createElement("button"); locate.type = "button"; locate.className = "assessment-location";
+          locate.textContent = item.location; locate.title = "在图上定位并查看原因";
+          locate.onclick = () => { void openModule(item.block_id, null, false, true, { item, risk: hasRisks }).catch(error); };
+          row.append(locate);
+        } else row.append(item.location);
+        row.append(`：${item.title}${item.observation && item.observation !== item.title ? ` · ${item.observation}` : ""}`);
         list.appendChild(row);
       }
       return list;
@@ -475,8 +674,11 @@
   async function startAutomatic() {
     if (!workflow.workspace || workflow.busy || !await savePanel()) return;
     clearError();
+    const file = workflow.file;
     const status = await window.wcca.readStatus();
+    if (workflow.file !== file || state.jsonPath !== file) return;
     if (status.connection_state !== "connected") { error(new Error("软件连接已结束，未开始自动评估")); return; }
+    if (historicalSnapshot()) showLatest();
     workflow.backendStatus = status;
     workflow.automatic = { file: workflow.file, session: status.session_id, phase: "running",
       queried: false, running: false, expectedRevision: workflow.workspace.revision };
@@ -501,6 +703,8 @@
       }
       const settings = settingsFromForm();
       intent.criteria = settings;
+      const assessed = () => [intent.preflight, latestSnapshot()].find(snapshot => snapshot &&
+        snapshotRevision(snapshot) === workflow.workspace.revision && api.sameSettings(settings, snapshot.settings));
       if (settings.mode !== "automatic" && ((api.effectiveExtraction(workflow.workspace).connections || []).some(link => link.status === "pending") ||
           api.conditionTodos(workflow.workspace, settings).some(todo => todo.type !== "model"))) {
         intent.phase = "needs-input"; return;
@@ -509,8 +713,7 @@
       if (intent.waitingId && job?.id === intent.waitingId && job.status === "queued") {
         intent.phase = "researching"; return;
       }
-      if (!latestSnapshot() || latestSnapshot().revision !== workflow.workspace.revision ||
-          !api.sameSettings(settings, latestSnapshot().settings)) {
+      if (!assessed()) {
         intent.phase = "running";
         const snapshot = await analyze(true, true);
         if (!current() || !snapshot) {
@@ -521,10 +724,13 @@
           intent.phase = "paused"; intent.message = "计算期间条件发生变化，未继续套用旧条件"; return;
         }
       }
-      if (!intent.queried) {
+      const initial = assessed();
+      if (!initial) { intent.phase = "paused"; intent.message = "当前输入尚未完成检查，请重新评估"; return; }
+      if (!intent.queried && initial.extraction.blocks.length) {
         intent.queried = true;
         const before = workflow.workspace.revision;
-        const found = await requestResearch(true, false, null, { failed_only: true });
+        const found = await requestResearch(true, false, null, { failed_only: true,
+          assessment: { id: initial.id, settings } });
         if (!current()) return;
         if (!found) { intent.phase = "paused"; intent.message = "资料查询未完成，请查看明确的失败原因"; return; }
         intent.expectedRevision = workflow.workspace.revision;
@@ -540,16 +746,18 @@
           if (!snapshot) { intent.phase = "paused"; intent.message = workflow.failure || "重算未完成，已保留上次结果"; return; }
         }
       }
-      const snapshot = latestSnapshot();
-      if (hasPendingEdits() || snapshot.revision !== workflow.workspace.revision ||
+      const snapshot = assessed();
+      if (!snapshot || hasPendingEdits() ||
           !api.sameSettings(snapshot.settings, settingsFromForm())) {
         intent.phase = "paused"; intent.message = "当前输入已有新修改，未将旧计算作为本次结论"; return;
       }
-      const delivery = await window.wcca.deliverWorkspace(workflow.file, snapshot.id);
+      const { workspace, ...delivery } = await window.wcca.deliverWorkspace(workflow.file, snapshot.id);
       if (!current()) return;
-      workflow.currentId = snapshot.id;
+      workflow.workspace = workspace;
       workflow.delivery = delivery;
+      intent.preflight = null;
       intent.phase = "delivered";
+      if (workflow.currentId !== delivery.snapshot_id) showRun(delivery.snapshot_id);
       log(`[自动评估] 已交付：有据 ${delivery.summary.supported.length}、参考 ${delivery.summary.reference.length}、风险 ${delivery.summary.risks.length}、未评估 ${delivery.summary.unassessed.length}；没有反复要求逐项确认`);
     } catch (failure) {
       if (current()) { intent.phase = "paused"; intent.message = failure.message; error(failure); }
@@ -922,9 +1130,11 @@
 
   function renderSupplyCard(body, marker, device, snapshot, stale, activate) {
     const previous = supplySelection;
+    const selectionEpoch = supplyCleared;
     supplySelection = null;
-    const model = snapshot?.extraction || overlay.data;
+    const model = workflow.panelReadonly ? snapshot?.extraction : overlay.data;
     if (!model || marker.role === "connection") return;
+    const matchingSnapshot = model === snapshot?.extraction ? snapshot : null;
     const ref = api.canonicalRef(marker.ref);
     const board = marker.board_id || device?.board;
     const boardOf = (item, block) => item?.board_id || block.board_id || model.source_image || "board";
@@ -932,7 +1142,6 @@
       ? (!board || board === boardOf(null, block)) && block.test_points?.some(point => point.id === marker.ref)
       : block.components?.some(component => api.canonicalRef(component.ref) === ref && (!board || boardOf(component, block) === board)));
     const block = owners.find(item => item.id === marker.blockId) || (owners.length === 1 ? owners[0] : null);
-    const flow = block && api.supplyFlow(model, block.id, snapshot?.results, snapshot?.settings?.mode);
     const card = document.createElement("section");
     card.className = "component-supply-flow";
     card.setAttribute("aria-label", "供电影响链");
@@ -941,12 +1150,40 @@
     body.appendChild(card);
     const note = (text, className = "muted") => {
       const row = document.createElement("p"); row.className = className; row.textContent = text; card.appendChild(row);
+      return row;
     };
-    if (!flow) {
+    if (!block) {
       note(owners.length > 1 ? "关联多条供电支路，当前图上无法确定所属支路。" : "未关联供电支路。");
       return;
     }
+    const paint = graph => {
+      const flow = api.supplyFlow(model, block.id, matchingSnapshot?.results, matchingSnapshot?.settings?.mode, graph);
+      if (!flow) { note("引擎没有记录该模块的供电关系，不画箭头。"); return; }
+      renderSupplyDetails(card, note, { model, block, flow, marker, ref, boardOf, snapshot: matchingSnapshot,
+        snapshotId: snapshot?.id, stale: stale && Boolean(matchingSnapshot),
+        activate: activate && selectionEpoch === supplyCleared, previous: selectionEpoch === supplyCleared ? previous : null });
+    };
+    const graph = checkedSupplyGraph(model, matchingSnapshot);
+    if (graph) { paint(graph); return; }
+    if (!activate && $("component-popover").classList.contains("hidden")) return;
+    const status = note("正在本地核对供电关系…");
+    const file = workflow.file;
+    const active = () => card.isConnected && workflow.file === file && workflow.panelMarker === marker &&
+      !$("component-popover").classList.contains("hidden") &&
+      model === (workflow.panelReadonly ? workflow.panelRun?.extraction : overlay.data);
+    void inspectSupplyGraph(model).then(graph => {
+      if (!active()) return;
+      status.remove();
+      paint(graph);
+      if (model === overlay.data) renderJointControls();
+      drawOverlay();
+      drawComparison();
+    }, failure => {
+      if (active()) status.textContent = `未能核对供电关系，不画箭头。${failure.message}`;
+    });
+  }
 
+  function renderSupplyDetails(card, note, { model, block, flow, marker, ref, boardOf, snapshot, snapshotId, stale, activate, previous }) {
     const incoming = flow.inputs.flatMap(input => input.edge ? [input.edge] : []);
     const edges = [...incoming, ...flow.outputs.flatMap(output => output.downstream)];
     const modeled = new Map([[block.id, flow.current]]);
@@ -977,8 +1214,8 @@
     }));
     const current = nodes.get(block.id);
     const selected = {
-      file: workflow.file, snapshotId: snapshot?.id, before: workflow.panelBefore, marker, blockId: block.id,
-      visible: activate || Boolean(previous?.visible && previous.marker === marker && previous.snapshotId === snapshot?.id),
+      file: workflow.file, snapshotId, before: workflow.panelBefore, marker, blockId: block.id,
+      visible: activate || Boolean(previous?.visible && previous.marker === marker && previous.snapshotId === snapshotId),
       focus: previous?.marker === marker ? previous.focus : null, nodes, edges, sourceById, pages: new Map(),
     };
     supplySelection = selected;
@@ -1033,7 +1270,7 @@
         target(list, from, `${net} · ${supplyState(from)}`, input.edge.crossPage ? from.block.source_id : overlay.sourceId);
       } else if (input.status === "external") {
         const tolerance = input.tolerance == null ? " · 容差未记录" : ` ±${changeValue(input.tolerance * 100)}%`;
-        const trial = input.source?.kind === "proposal" ? " · 试算条件" : "";
+        const trial = input.trial ? " · 试算条件" : "";
         add(list, `${input.net ? `${input.net} · ` : ""}外部供电：设定 ${changeValue(input.nominal)} V${tolerance}${trial}`);
       } else add(list, `${input.net ? `${input.net} · ` : ""}${supplyLinkState[input.status]}`);
     }
@@ -1105,6 +1342,7 @@
   }
 
   function clearSupplyOverlay() {
+    supplyCleared++;
     if (!supplySelection?.visible) return;
     supplySelection.visible = false;
     drawOverlay(overlay.hoverComp);
@@ -1120,18 +1358,21 @@
     if (!difference) return;
     const changes = difference.parameters.get(id)?.fields || [];
     const result = difference.results.get(JSON.stringify([marker.blockId, marker.ref]));
-    if (!changes.length && !result) return;
+    const diagnostic = difference.changes.diagnostics.find(change => change.block_id === marker.blockId);
+    if (!changes.length && !result && !diagnostic) return;
     const detail = document.createElement("details"); detail.className = "component-value-changes"; detail.open = true;
     const title = document.createElement("summary"); title.textContent = difference.pending ? "已保存 → 当前输入（待重算）" : "历史 → 所选结果";
     detail.appendChild(title);
     for (const field of changes) {
-      const row = document.createElement("p"); row.textContent = `${field.label}：${changeValue(field.before, field.unit)} → ${changeValue(field.after, field.unit)}`;
+      const row = document.createElement("p"); row.textContent = differenceField(field);
       detail.appendChild(row);
     }
     if (result) {
-      const show = (point, mode) => point ? `${api.resultLabel(point, mode)} ${changeValue(point.eva_min)}～${changeValue(point.eva_max)} V` : "未评估";
-      const row = document.createElement("p"); row.textContent = `电压：${show(result.before, difference.previous.settings.mode)} → ${show(result.after, difference.current.settings.mode)}`;
+      const row = document.createElement("p"); row.textContent = `电压：${voltageLabel(result.before, difference.previous.settings.mode)} → ${voltageLabel(result.after, difference.current.settings.mode)}`;
       detail.appendChild(row);
+    }
+    if (diagnostic) for (const line of diagnosticLines(diagnostic)) {
+      const row = document.createElement("p"); row.textContent = line; detail.appendChild(row);
     }
     if (workflow.previousId && selectedChange(marker)) {
       const locate = document.createElement("button"); locate.type = "button"; locate.className = "ghost";
@@ -1217,7 +1458,7 @@
     const allowed = ["confirmation_missing", "source_missing", "reference_missing", "source_unverified"];
     const run = findSnapshot(detail.run_id);
     if (!workflow.panelReadonly && !detail.legacy && detail.state === "source_unverified" &&
-        run?.revision === workflow.workspace.revision && detail.checks.length && detail.checks.every(check => allowed.includes(check.code))) {
+        snapshotRevision(run) === workflow.workspace.revision && detail.checks.length && detail.checks.every(check => allowed.includes(check.code))) {
       const form = document.createElement("form"); form.className = "parameter-review-form"; form.dataset.evidenceReview = detail.key;
       const title = document.createElement("h3"); title.textContent = "确认本项来源"; form.appendChild(title);
       const label = document.createElement("label"); label.textContent = "资料名称及引用位置";
@@ -1429,15 +1670,14 @@
     if (!workflow.workspace) return;
     const historical = historicalSnapshot();
     const model = historical ? currentSnapshot().extraction : api.effectiveExtraction(workflow.workspace);
+    const graph = historical || !staleSnapshot() ? checkedSupplyGraph(overlay.data) : null;
     const details = document.createElement("details");
     const summary = document.createElement("summary"); summary.textContent = "已有输入配置";
     details.appendChild(summary);
     for (const block of model.blocks || []) {
       const previous = model.external_inputs?.find(entry => entry.block_id === block.id);
       if (!previous) continue;
-      const connected = (model.connections || []).some(link => link.status === "confirmed" && link.to.block_id === block.id) ||
-        model.blocks.some(parent => parent.id !== block.id && parent.source_id === block.source_id && parent.output_net === block.input_net);
-      if (connected) continue;
+      if (api.inputConfiguration(model, block.id, graph).upstream) continue;
       const row = document.createElement("p"); row.textContent = `${block.id} · ${block.input_net} 网络 · 采用 ${previous.nominal} V`;
       const button = document.createElement("button"); button.type = "button"; button.className = "ghost";
       button.textContent = "查看配置"; button.dataset.inputBlock = block.id;
@@ -1571,6 +1811,12 @@
     } else if (step.stage === "paused") {
       title = "评估已暂停";
       message = step.result;
+    } else if (step.stage === "no-supported-blocks") {
+      message = step.result;
+    } else if (snapshot?.kind === "legacy") {
+      title = "已恢复旧版归档结果";
+      message = "仅展示原有结果，不覆盖当前输入，也不新增轮次。";
+      action = canReport ? "original-report" : "latest";
     } else if (historical) {
       message = "历史结果只读，不会覆盖当前输入。";
     } else if (outcome && canReport) {
@@ -1587,8 +1833,10 @@
       if (!["module", "parameter"].includes(action)) action = "automatic";
     }
     if (outcome && !canReport && researchState === "error") message = "资料查询未完成，可重试评估。";
+    const legacy = workflow.legacy;
+    const savedReportAction = canReport && snapshot?.kind !== "legacy" && !inProgress && action !== "report";
     const view = JSON.stringify([step.stage, title, message, activity, conditions, needsConnection, action, step.condition_type, step.block_id, step.parameter?.device_id,
-      step.parameter?.key, workflow.busy, snapshot?.id, workflow.file]);
+      step.parameter?.key, workflow.busy, snapshot?.id, workflow.file, legacy?.reportPath, legacy?.notice, savedReportAction]);
     if (container.dataset.view === view) return;
     container.dataset.view = view;
     container.replaceChildren();
@@ -1597,6 +1845,7 @@
     const copy = document.createElement("div");
     const heading = document.createElement("strong"); heading.textContent = title; copy.appendChild(heading);
     if (message) { const row = document.createElement("p"); row.textContent = message; copy.appendChild(row); }
+    if (legacy?.notice) { const row = document.createElement("p"); row.textContent = legacy.notice; copy.appendChild(row); }
     if (activity) {
       const row = document.createElement("p");
       row.id = "workbench-research-progress"; row.className = "workbench-task-progress";
@@ -1632,23 +1881,29 @@
       automatic: [snapshot ? "重新评估" : "开始评估", () => startAutomatic()],
       parameter: ["补充器件数值", () => openParameter({ ...step.parameter, run_id: snapshot?.id })],
       report: ["查看评估报告", () => $("btn-generate-report").click()],
-      latest: ["返回最新结果", () => showRun(latestSnapshot().id)],
+      "original-report": ["查看原归档报告", () => openReport("legacy")],
+      latest: [latestSnapshot() ? "返回最新结果" : "切回当前输入", showLatest],
       module: ["查看模块诊断", () => { if (step.block_id) void openModule(step.block_id); }],
     };
-    if (actions[action]) {
+    const addAction = (action, secondary = false) => {
       const button = document.createElement("button"); button.type = "button";
+      if (secondary) button.className = "ghost";
       button.textContent = actions[action][0];
       button.dataset.workflowAction = action;
       button.onclick = () => { clearError(); return actions[action][1](); };
       button.disabled = workflow.busy;
       section.appendChild(button);
-    }
+    };
+    if (actions[action]) addAction(action);
+    if (savedReportAction) addAction("report", true);
+    if (legacy?.reportPath && action !== "original-report") addAction("original-report", true);
+    if (action === "original-report") addAction("latest", true);
     container.appendChild(section);
   }
 
   function startConditionEditor(type) {
     if (workflow.busy || workflow.moduleReadonly) return;
-    void openAnalysisConditions(type);
+    void openAnalysisConditions({ focus: type, blockId: workflow.moduleId });
   }
 
   function conditionHelp(key, hint) {
@@ -1668,22 +1923,69 @@
     return help;
   }
 
-  async function openAnalysisConditions(focus = null) {
+  function loadConditionRisks(run, blockId) {
+    if (!run) return [];
+    const sharedLoad = conditionValues(run.settings, "load").load;
+    return (run.results?._issues || []).flatMap(issue => {
+      if (issue.severity !== "risk" || issue.code !== "output_current_rating_exceeded" ||
+          blockId && issue.block_id !== blockId) return [];
+      const check = issue.parameter_diagnostics?.find(parameter => parameter.key === "iout_max_a")?.checks
+        ?.find(item => item.code === "load_exceeds_rating");
+      const block = run.extraction.blocks.find(block => block.id === issue.block_id);
+      if (!block || !Number.isFinite(check?.actual) || !Number.isFinite(check.documented)) return [];
+      const separate = api.conditionConfirmed(block.parameter_sources?.load_current_a, { load: block.load_current_a });
+      if (!separate && !api.conditionConfirmed(run.settings.conditionSources?.load, { load: sharedLoad })) return [];
+      if ((separate ? block.load_current_a : sharedLoad) !== check.actual) return [];
+      return [{ field: separate ? `load.${block.id}` : "load",
+        message: `${api.moduleLabel(block)}：${api.checkDescription(check)}` }];
+    });
+  }
+
+  async function openAnalysisConditions({ focus = null, blockId = null, snapshot = null } = {}) {
     if (!workflow.workspace || workflow.busy || !await savePanel()) return;
-    const historical = historicalSnapshot();
-    const run = currentSnapshot();
+    const historical = Boolean(snapshot) || historicalSnapshot();
+    const run = snapshot || currentSnapshot();
     const model = historical ? run.extraction : api.effectiveExtraction(workflow.workspace);
     const settings = historical ? run.settings : settingsFromForm();
     const trial = historical ? run?.trial : api.assessmentTrial(workflow.workspace, settings, model);
+    const graph = checkedSupplyGraph(model, run) || (!historical && snapshotRevision(run) === workflow.workspace.revision
+      ? checkedSupplyGraph(run.extraction, run) : null);
     const form = $("analysis-conditions-form"); form.replaceChildren();
     const inputRows = [];
     const loadRows = [];
-    const fields = {};
+    const fields = Object.create(null);
+    const warnings = [];
+    const riskFields = new Map();
+    const todosByMode = new Map();
+    const numeric = input => input.value === "" ? null : Number(input.value);
+    const invalid = (input, allowed) => !Number.isFinite(numeric(input)) || !allowed(numeric(input));
+    const unchanged = (...inputs) => inputs.every(input => input.value === input.defaultValue);
+    const warn = (parent, message, show, input = null) => {
+      const warning = document.createElement("small");
+      warning.id = `analysis-condition-warning-${warnings.length + 1}`;
+      warning.className = "analysis-condition-warning";
+      warning.textContent = message;
+      parent.appendChild(warning);
+      warnings.push(() => {
+        warning.hidden = !show();
+        if (input) {
+          if (warning.hidden) {
+            input.removeAttribute("aria-invalid");
+            input.removeAttribute("aria-describedby");
+          } else {
+            input.setAttribute("aria-invalid", "true");
+            input.setAttribute("aria-describedby", warning.id);
+          }
+        }
+      });
+    };
+    const warnField = (input, message, show) => warn(input.parentElement, message, show, input);
     const addHeading = (text, parent = form) => { const heading = document.createElement("h3"); heading.textContent = text; parent.appendChild(heading); };
     const addInput = (key, label, value, parent = form, suggestion = null) => {
       const row = document.createElement("label"); row.textContent = label;
       const input = document.createElement("input"); input.type = "number"; input.step = "any";
       input.value = value ?? ""; input.placeholder = suggestion == null ? "未设置" : `试算 ${suggestion}`;
+      input.defaultValue = input.value;
       input.dataset.analysisField = key; input.disabled = historical;
       input.oninput = () => { workflow.projectEditing = true; };
       row.appendChild(input);
@@ -1694,7 +1996,7 @@
         row.classList.add("analysis-field-help");
         row.appendChild(conditionHelp(key, hint));
       }
-      parent.appendChild(row); return input;
+      parent.appendChild(row); fields[key] = input; return input;
     };
     const options = document.createElement("details");
     const optionsTitle = document.createElement("summary"); optionsTitle.textContent = "分析方式与备注"; options.appendChild(optionsTitle);
@@ -1704,19 +2006,43 @@
     mode.add(new Option("正式分析", "strict")); mode.add(new Option("方案试算（含假设）", "exploratory"));
     mode.value = settings.mode; mode.disabled = historical; mode.onchange = () => { workflow.projectEditing = true; };
     modeRow.appendChild(mode); options.appendChild(modeRow);
+    const needs = (type, id = blockId) => {
+      if (historical) return false;
+      if (!todosByMode.has(mode.value)) {
+        todosByMode.set(mode.value, api.conditionTodos(workflow.workspace, { ...settings, mode: mode.value }));
+      }
+      return todosByMode.get(mode.value).some(todo => todo.type === type && (!id || todo.block_ids.includes(id)));
+    };
+    const selected = model.blocks?.find(block => block.id === blockId);
+    if (selected) {
+      const context = document.createElement("p"); context.className = "muted";
+      context.textContent = `当前模块：${api.moduleLabel(selected)}`;
+      form.appendChild(context);
+    }
     addHeading("项目共用条件");
-    if (trial) {
+    if (trial || settings.mode === "automatic" && !historical) {
       const help = document.createElement("p"); help.className = "muted";
-      help.textContent = historical ? "本轮曾采用标注的试算工况。" : "留空沿用当前试算建议；输入实际条件可替换它。试算值不会自动保存为项目条件。";
+      help.textContent = historical ? "本轮曾采用标注的试算工况。"
+        : "只有标有「试算」的条件可按建议留空。未知的供电范围和实际负载不自动填；试算不会写入项目条件。";
       form.appendChild(help);
     }
     const grid = document.createElement("div"); grid.className = "grid"; form.appendChild(grid);
     for (const [key, label] of [["tempMin", "温度下限 C"], ["tempMax", "温度上限 C"], ["load", "共用负载 A"]]) {
-      fields[key] = addInput(key, label, historical ? trial?.temperature?.values[key] ?? settings[key] : settings[key], grid, trial?.temperature?.values[key]);
+      addInput(key, label, historical ? trial?.temperature?.values[key] ?? settings[key] : settings[key], grid, trial?.temperature?.values[key]);
     }
+    const temperatureNeedsInput = () => needs("temperature") &&
+      !(mode.value === "automatic" && trial?.temperature && unchanged(fields.tempMin, fields.tempMax));
+    const temperatureReversed = () => Number.isFinite(numeric(fields.tempMin)) && Number.isFinite(numeric(fields.tempMax)) &&
+      numeric(fields.tempMin) > numeric(fields.tempMax);
+    const badTempMin = () => invalid(fields.tempMin, value => value >= -273.15) || temperatureReversed();
+    const badTempMax = () => invalid(fields.tempMax, value => value >= -273.15) || temperatureReversed();
+    warnField(fields.tempMin, "待补：填写有效的温度下限。", () => temperatureNeedsInput() && badTempMin());
+    warnField(fields.tempMax, "待补：填写有效的温度上限。", () => temperatureNeedsInput() && badTempMax());
+    warn(form, "温度数值已填，来源待确认。核对后可在「分析方式与备注」中记录依据。",
+      () => temperatureNeedsInput() && !badTempMin() && !badTempMax() && unchanged(fields.tempMin, fields.tempMax));
     addHeading("外部供电");
     for (const block of model.blocks || []) {
-      const current = api.inputConfiguration(model, block.id);
+      const current = api.inputConfiguration(model, block.id, graph);
       if (current.upstream) continue;
       const row = document.createElement("section"); row.className = "analysis-condition-row"; row.dataset.analysisInput = block.id;
       const title = document.createElement("strong"); title.textContent = block.input_net || block.name || block.id; row.appendChild(title);
@@ -1724,6 +2050,16 @@
       const estimate = trial?.inputs.find(input => input.block_id === block.id);
       const nominal = addInput("input." + block.id + ".nominal", "标称电压 V", current.nominal, values, estimate?.nominal);
       const tolerance = addInput("input." + block.id + ".tolerance", "容差比例", current.tolerance, values, estimate?.tolerance);
+      const selectable = !["pending", "conflict", "cycle"].includes(graph?.inputs?.[block.id]?.status) &&
+        !model.connections?.some(link => link.to.block_id === block.id && link.status === "pending");
+      const supplyNeedsInput = () => (!blockId || block.id === blockId) && selectable && needs("input", block.id) &&
+        !(mode.value === "automatic" && estimate && unchanged(nominal, tolerance));
+      const badNominal = () => invalid(nominal, value => value !== 0);
+      const badTolerance = () => invalid(tolerance, value => value >= 0 && value < 1);
+      warnField(nominal, "待补：填写实际标称输入电压。", () => supplyNeedsInput() && badNominal());
+      warnField(tolerance, "待补：填写实际输入容差比例。", () => supplyNeedsInput() && badTolerance());
+      warn(row, "输入数值已填，来源待确认。核对后可在「分析方式与备注」中记录依据。",
+        () => supplyNeedsInput() && !badNominal() && !badTolerance() && unchanged(nominal, tolerance));
       if (estimate) {
         const label = document.createElement("small"); label.className = "muted";
         label.textContent = `试算：${estimate.nominal} V ±${Number((estimate.tolerance * 100).toPrecision(8))}%`;
@@ -1754,11 +2090,35 @@
       separate.onchange = () => { input.disabled = !separate.checked; workflow.projectEditing = true; };
       exceptions.appendChild(row); loadRows.push({ block, separate, input });
     }
+    const needsLoad = row => (!blockId || row.block.id === blockId) && needs("moduleLoad", row.block.id);
+    const badLoad = input => invalid(input, value => value >= 0);
+    const needsSharedLoad = () => loadRows.some(row => !row.separate.checked && needsLoad(row));
+    warnField(fields.load, "待补：填写实际共用负载，也可设置模块单独负载。", () => needsSharedLoad() && badLoad(fields.load));
+    warn(grid, "共用负载数值已填，来源待确认。核对后可在「分析方式与备注」中记录依据。",
+      () => needsSharedLoad() && !badLoad(fields.load) && unchanged(fields.load));
+    for (const row of loadRows) {
+      const required = () => row.separate.checked && needsLoad(row) && !api.conditionConfirmed(settings.conditionSources?.load, { load: numeric(fields.load) });
+      warnField(row.input, "待补：填写此模块的实际负载。", () => required() && badLoad(row.input));
+      warn(row.input.parentElement.parentElement, "模块负载数值已填，来源待确认。",
+        () => required() && !badLoad(row.input) && unchanged(row.input));
+    }
+    for (const { field, message } of loadConditionRisks(run, blockId)) {
+      const input = fields[field];
+      if (!input) continue;
+      if (!riskFields.has(input)) {
+        const note = document.createElement("small");
+        note.id = `analysis-condition-risk-${riskFields.size + 1}`;
+        note.className = "analysis-condition-warning";
+        input.parentElement.appendChild(note);
+        riskFields.set(input, { note, messages: new Set() });
+      }
+      riskFields.get(input).messages.add(message);
+    }
     form.appendChild(exceptions);
     const advanced = document.createElement("details"); advanced.className = "analysis-shared-resistors";
     const advancedTitle = document.createElement("summary"); advancedTitle.textContent = "电阻共用规格"; advanced.appendChild(advancedTitle);
     const resistorGrid = document.createElement("div"); resistorGrid.className = "grid"; advanced.appendChild(resistorGrid);
-    for (const [key, label] of [["rTol", "容差比例"], ["tcr", "温漂 ppm/C"], ["aging", "老化漂移比例"]]) fields[key] = addInput(key, label, settings[key], resistorGrid);
+    for (const [key, label] of [["rTol", "容差比例"], ["tcr", "温漂 ppm/C"], ["aging", "老化漂移比例"]]) addInput(key, label, settings[key], resistorGrid);
     form.appendChild(advanced);
     const noteLabel = document.createElement("label"); noteLabel.textContent = "项目资料或说明（可选）";
     const note = document.createElement("input"); note.type = "text"; note.maxLength = 2000; note.disabled = historical;
@@ -1784,7 +2144,6 @@
       event.preventDefault(); if (!form.reportValidity() || historical) return;
       save.disabled = true;
       try {
-        const numeric = input => input.value === "" ? null : Number(input.value);
         const source = (previous, values, canTrial = false) => {
           if (previous?.values && api.sameData(previous.values, values) &&
               (!note.value.trim() || note.value.trim() === previous.reference)) return previous;
@@ -1834,9 +2193,42 @@
         }
       } catch (failure) { error.textContent = failure.message; save.disabled = false; }
     };
-    $("analysis-conditions-dialog").showModal();
-    if (focus === "moduleLoad") exceptions.open = true;
+    const updateWarnings = () => {
+      warnings.forEach(update => update());
+      const stale = !historical && (staleSnapshot(run) || workflow.projectEditing);
+      for (const [input, { note, messages }] of riskFields) {
+        input.dataset.analysisRisk = stale ? "stale" : "current";
+        note.textContent = `${stale ? "上次风险（待重算）" : "本轮风险"}：${[...messages].join("；")}`;
+        const descriptions = new Set(input.getAttribute("aria-describedby")?.split(" ") || []);
+        descriptions.add(note.id);
+        input.setAttribute("aria-describedby", [...descriptions].join(" "));
+      }
+    };
+    updateWarnings();
+    for (const input of form.querySelectorAll("input, select")) {
+      input.addEventListener("input", updateWarnings);
+      input.addEventListener("change", updateWarnings);
+    }
+    if ((focus === "moduleLoad" && !riskFields.has(fields.load)) ||
+        [...riskFields.keys()].some(input => exceptions.contains(input))) exceptions.open = true;
     if (focus === "resistors") advanced.open = true;
+    $("analysis-conditions-dialog").showModal();
+    if (!historical) {
+      const supply = inputRows.find(row => row.block.id === blockId);
+      const moduleLoad = loadRows.find(row => row.block.id === blockId);
+      const preferred = focus === "input" && supply ? [supply.nominal, supply.tolerance]
+        : focus === "temperature" ? [fields.tempMin, fields.tempMax]
+        : focus === "moduleLoad" && moduleLoad ? [moduleLoad.input, moduleLoad.separate] : [];
+      const marked = input => !input.disabled && input.getAttribute("aria-invalid") === "true";
+      const risky = (!focus || focus === "moduleLoad") && [...riskFields.keys()].find(input => !input.disabled);
+      const target = risky || preferred.find(marked) || form.querySelector('input[aria-invalid="true"]:not(:disabled)') ||
+        preferred.find(input => !input.disabled);
+      if (target) {
+        const details = target.closest("details");
+        if (details) details.open = true;
+        target.focus();
+      }
+    }
     icons();
   }
 
@@ -1844,7 +2236,7 @@
     const type = workflow.conditionEditor;
     const fields = conditionFields[type];
     const settings = settingsFromForm();
-    const input = api.inputConfiguration(model, block.id);
+    const input = api.inputConfiguration(model, block.id, checkedSupplyGraph(model));
     const connections = type === "input" ? (model.connections || []).filter(link => link.to.block_id === block.id) : [];
     const entry = type === "input" ? { values: { nominal: input.nominal, tolerance: input.tolerance }, source: input.source }
       : type === "moduleLoad" ? { values: { load: block.load_current_a }, source: block.parameter_sources?.load_current_a }
@@ -1976,12 +2368,13 @@
     const detail = diagnosis.byBlock[workflow.moduleId];
     if (!detail) { closeModule(); return; }
     const readonly = workflow.moduleReadonly || historicalSnapshot(run);
-    const pending = !readonly && run && (workflow.workspace.revision !== run.revision ||
+    const pending = !readonly && run && (workflow.workspace.revision !== snapshotRevision(run) ||
       !api.sameSettings(settingsFromForm(), run.settings));
     const group = diagnosis.groups.find(item => item.id === detail.group_id);
     $("module-diagnostic-title").textContent = `${detail.block.id} · ${detail.block.name || "模块诊断"}`;
-    $("module-diagnostic-round").textContent = run?.kind === "check" ? "当前检查 · 未生成分析轮次"
-      : run ? `第 ${run.number} 轮${readonly ? " · 历史只读" : " · 当轮诊断"}` : "待首次分析";
+    $("module-diagnostic-round").textContent = run
+      ? `${run.kind === "legacy" ? "旧版归档" : recordLabel(run)}${readonly ? " · 历史只读" : " · 当轮诊断"}${run.kind === "check" ? " · 无电压结果" : ""}`
+      : "待首次分析";
     body.replaceChildren();
     let destination = body;
     const paragraph = (text, className = "") => {
@@ -2008,9 +2401,16 @@
     if (workflow.conditionEditor && !readonly) { renderConditionEditor(body, configurationBlock, configurationModel); return; }
     const summary = api.analysisSummary(readonly ? { ...workflow.workspace, baseline: run.extraction, conditions: run.conditions || {},
       inputChoices: {}, loadChoices: {}, overrides: {}, enrichment: {}, bom: { rows: [] } } : workflow.workspace, run, readonly ? run.settings : settingsFromForm());
-    if (summary.conditions.some(todo => todo.block_ids.includes(detail.block.id))) {
-      paragraph("需要设置分析条件", "diagnostic-pending");
-      const button = action(readonly ? "查看分析条件" : "设置分析条件", "settings-2", () => openAnalysisConditions(), workflow.busy);
+    const riskLoad = loadConditionRisks(run, detail.block.id).length > 0;
+    const missingConditions = summary.conditions.some(todo => todo.block_ids.includes(detail.block.id));
+    for (const risk of detail.issues.filter(issue => issue.severity === "risk")) {
+      paragraph(`${pending ? "上次风险：" : ""}${risk.reason}`, "issue-warning");
+    }
+    if (missingConditions || riskLoad) {
+      if (missingConditions) paragraph("需要设置分析条件", "diagnostic-pending");
+      const focus = riskLoad ? "moduleLoad" : { input: "input", project: "temperature", module: "moduleLoad" }[detail.scope];
+      const button = action(readonly ? "查看分析条件" : "设置分析条件", "settings-2",
+        () => openAnalysisConditions({ focus, blockId: detail.block.id, snapshot: readonly ? run : null }), workflow.busy);
       button.dataset.analysisConditions = "true"; body.appendChild(button);
     }
     const owned = summary.groups.find(group => group.affected_block_ids.includes(detail.block.id));
@@ -2029,13 +2429,6 @@
           }, workflow.busy);
           trial.dataset.analysisTrial = "true"; body.appendChild(trial);
         }
-      }
-      for (const risk of detail.issues.filter(issue => issue.severity === "risk")) {
-        paragraph(risk.reason, "issue-warning");
-        for (const parameter of risk.parameter_diagnostics || []) for (const check of parameter.checks || []) {
-          paragraph(api.checkDescription(check));
-        }
-        if (!readonly) body.appendChild(action("修改本项目实际负载", "settings-2", () => openAnalysisConditions("moduleLoad"), workflow.busy));
       }
     }
     for (const point of results[detail.block.id] || []) paragraph(`${point.tp_id}：${point.quality === "reference" ? "参考估算 " : ""}${changeValue(point.eva_min)} ~ ${changeValue(point.eva_max)} ${point.unit || "V"}`);
@@ -2135,7 +2528,7 @@
     const configurations = document.createElement("details"); configurations.className = "module-configurations";
     const configurationTitle = document.createElement("summary"); configurationTitle.textContent = "已有配置"; configurations.appendChild(configurationTitle);
     const settings = readonly ? run.settings : settingsFromForm();
-    const input = api.inputConfiguration(configurationModel, detail.block.id);
+    const input = api.inputConfiguration(configurationModel, detail.block.id, checkedSupplyGraph(configurationModel, run));
     const configurationRow = (title, text, type, source, values, legacy = "") => {
       const row = document.createElement("div"); row.className = "module-configuration-row";
       const description = document.createElement("p"); description.textContent = `${title}：${text} · ${sourceLabel(source, values, legacy)}`;
@@ -2233,13 +2626,13 @@
 
   function drawComparison() {
     comparisonView = null;
-    if (!currentRun() || !workflow.enabled || !workflow.workspace || !overlay.img?.complete) return;
-    const previous = workflow.workspace.runs.find(run => run.id === workflow.previousId);
+    if (!comparableSnapshot() || !workflow.enabled || !workflow.workspace || !overlay.img?.complete) return;
+    const previous = previousSnapshot();
     if (!previous) return;
     const canvas = $("comparison-canvas");
     canvas.width = overlay.img.naturalWidth; canvas.height = overlay.img.naturalHeight;
     const issues = Object.fromEntries((previous.results._issues || []).map(issue => [issue.block_id, issue]));
-    const blockIssues = collectOverlayIssues(previous.extraction, issues);
+    const blockIssues = collectOverlayIssues(previous.extraction, issues, checkedSupplyGraph(previous.extraction, previous));
     const results = {};
     for (const list of Object.values(previous.results.results || previous.results)) {
       if (!Array.isArray(list)) continue;
@@ -2259,26 +2652,27 @@
     drawConnector();
   }
 
-  async function openArchive(file) {
+  async function openArchive(file, submitted = false) {
     if (!workflow.enabled) return;
-    const workspace = await window.wcca.loadWorkspace(file);
+    const [{ workspace, legacy }, documents] = await Promise.all([
+      window.wcca.openWorkspace(file), window.wcca.readWorkspaceDocuments(file),
+    ]);
     if (state.jsonPath !== file) return;
-    if (workflow.file !== file) {
-      workflow.automatic = null; workflow.delivery = null;
-      supplySelection = null;
-      $("component-popover").classList.add("hidden");
-      overlay.detailsVisible = false;
-    }
+    workflow.automatic = null; workflow.delivery = null;
+    $("schematic-modules").open = false;
+    supplySelection = null;
+    $("component-popover").classList.add("hidden");
+    overlay.detailsVisible = false;
     clearError();
     workflow.file = file; workflow.workspace = workspace;
-    workflow.documents = await window.wcca.readWorkspaceDocuments(file);
-    if (workflow.file !== file) return;
+    workflow.documents = documents;
+    workflow.legacy = legacy;
     closeModule();
     workflow.failure = "";
     workflow.panelId = null; workflow.panelWorkspace = null;
     document.body.classList.add("has-workspace");
     overlay.data = api.effectiveExtraction(workspace);
-    workflow.currentId = latestSnapshot()?.id || null;
+    workflow.currentId = latestSnapshot()?.id || legacy.snapshot?.id || null;
     workflow.previousId = null;
     const settings = latestSnapshot()?.settings;
     const preferredMode = $("analysis-mode").value || "automatic";
@@ -2287,19 +2681,30 @@
       $(id).value = settings?.[key] ?? (key === "mode" ? preferredMode : "");
     }
     for (const [type, entry] of Object.entries(workspace.conditions || {})) applyConditionValues(type, entry.values);
-    applyDraft();
+    if (workflow.currentId) showRun(workflow.currentId);
+    else { applyDraft(); renderResearch(); }
     renderImportStep();
     const fingerprint = file.replace(/[\\/][^\\/]+$/, "").split(/[\\/]/).pop();
-    if (workflow.pendingAutomatic?.fingerprint === fingerprint &&
+    if (submitted && workflow.pendingAutomatic?.fingerprint === fingerprint &&
         workflow.pendingAutomatic.sequence === state.sourceSequence) {
       workflow.pendingAutomatic = null;
       await startAutomatic();
-      return;
     }
-    if (workflow.currentId) showRun(workflow.currentId);
-    else if (!(overlay.data.connections || []).some(link => link.status === "pending")) await analyze(true);
-    renderResearch();
-    if (!workflow.workspace.enrichment?.job) await requestResearch();
+  }
+
+  async function openReport(snapshotId) {
+    try {
+      const file = workflow.file;
+      const report = workflow.delivery?.snapshot_id === snapshotId ? workflow.delivery
+        : await window.wcca.reportWorkspace(file, snapshotId);
+      if (workflow.file !== file) return;
+      workflow.viewedReport = { file, snapshotId };
+      $("generated-report-path").textContent = report.path || "已保存结果的预览（未写入档案）";
+      $("generated-report-path").title = report.path || "";
+      $("generated-report-content").innerHTML =
+        (report.notice ? mdToHtml(`> ${report.notice}\n\n`) : "") + mdToHtml(report.content);
+      $("generated-report").showModal();
+    } catch (failure) { error(failure); }
   }
 
   async function saveChoices(choices) {
@@ -2330,8 +2735,9 @@
   function reset() {
     if (!workflow.enabled) return;
     workflow.workspace = null; workflow.file = null; workflow.currentId = null; workflow.previousId = null; workflow.panelId = null;
+    renderModuleBrowser();
     workflow.comparison = null; workflow.selectedDifference = null; drawConnector();
-    workflow.automatic = null; workflow.pendingAutomatic = null; workflow.delivery = null;
+    workflow.automatic = null; workflow.pendingAutomatic = null; workflow.delivery = null; workflow.legacy = null;
     supplySelection = null;
     comparisonView = null; workflow.panelMarker = null; workflow.panelRun = null;
     $("assessment-delivery").classList.add("hidden");
@@ -2345,11 +2751,12 @@
   }
 
   async function submitSources(sequence) {
+    if ($("btn-add-bom").getAttribute("aria-busy") === "true") throw new Error("BOM 正在准备，请完成后再提交");
     const base = state.pdfSelection ? state.previewSources : state.imagePaths.map(imagePath => ({
       imagePath, name: imagePath.split(/[\\/]/).pop() }));
     const sources = [...base, ...state.additionalSources].map(source => {
       const key = source.pdf ? `${source.pdf.doc_fp}:${source.pdf.page_no}` : source.imagePath;
-      return { imagePath: source.imagePath, name: source.name, pdf: source.pdf,
+      return { imagePath: source.imagePath, name: source.name, pdf: source.pdf, localHint: source.localHint,
         purpose: state.sourcePurposes[key] || source.purpose || "circuit" };
     });
     const result = await window.wcca.sendSourcesToCopilot(sources.filter(source => source.purpose !== "ignore"));
@@ -2360,8 +2767,10 @@
     if (result.status) handleStatus(result.status);
     $("workflow-status").textContent = "识别已提交，等待电路和 BOM 结果";
     const submitted = sources.filter(source => source.purpose !== "ignore");
+    const hints = result.pdf_hints_summary;
+    if (hints) log(`[PDF 预处理] ${hints.usable}/${hints.pages} 页有可用文本线索，提取 ${hints.bomRows} 条 BOM 行；按原图核对，不自动采用参数`);
     log(`[识别] 已提交 ${submitted.filter(source => source.purpose === "circuit").length} 张电路图、${submitted.filter(source => source.purpose === "bom").length} 张 BOM；等待实际接管`);
-    if (result.alreadyDone) await loadJson(result.existingJson);
+    if (result.alreadyDone) await loadJson(result.existingJson, { submitted: true });
     renderImportStep();
   }
 
@@ -2369,37 +2778,51 @@
     try {
       if (workflow.workspace) throw new Error("当前任务已有识别基线；请先选择新电路图后再添加 BOM");
       if (!state.pdfSelection && !state.imagePaths.length) throw new Error("请先选择电路图，再添加关联的 BOM");
-      const file = await window.wcca.pickFile([{ name: "BOM PDF 或图片", extensions: ["pdf", "png", "jpg", "jpeg", "bmp"] }]);
-      if (!file) return;
       const sequence = state.sourceSequence;
+      const selection = state.pdfSelection;
+      const current = () => state.sourceSequence === sequence && state.pdfSelection === selection && !workflow.workspace && state.awaitingSubmit;
+      const file = await window.wcca.pickFile([{ name: "BOM PDF 或图片", extensions: ["pdf", "png", "jpg", "jpeg", "bmp"] }]);
+      if (!file || !current()) return;
+      const name = file.split(/[\\/]/).pop();
+      const sources = [];
       if (/\.pdf$/i.test(file)) {
         const info = await window.wcca.pdfOpen(file);
+        if (!current()) return;
         pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
-        const document = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(info.base64), value => value.charCodeAt(0)) }).promise;
+        const doc = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(info.base64), value => value.charCodeAt(0)) }).promise;
+        const budget = pdfTextBudget();
         try {
-          for (let pageNo = 1; pageNo <= document.numPages; pageNo++) {
-            if (sequence !== state.sourceSequence) return;
-            $("workflow-status").textContent = `准备 BOM 第 ${pageNo}/${document.numPages} 页`;
-            const page = await document.getPage(pageNo);
-            const base = page.getViewport({ scale: 1 });
-            const viewport = page.getViewport({ scale: Math.min(2400 / base.width, 2400 / base.height, 3) });
-            const canvas = window.document.createElement("canvas"); canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
-            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-            const saved = await window.wcca.pdfSavePage(info.docFp, pageNo, canvas.toDataURL("image/png").split(",")[1], file);
-            state.additionalSources.push({ imagePath: saved.imagePath, name: `${file.split(/[\\/]/).pop()} · 第 ${pageNo} 页`,
-              purpose: "bom", pdf: { doc_fp: info.docFp, page_no: pageNo, name: file.split(/[\\/]/).pop() } });
-            canvas.width = 0; canvas.height = 0; page.cleanup();
+          for (let pageNo = 1; pageNo <= doc.numPages; pageNo++) {
+            if (!current()) return;
+            $("workflow-status").textContent = `准备 BOM 第 ${pageNo}/${doc.numPages} 页`;
+            const page = await doc.getPage(pageNo);
+            const canvas = document.createElement("canvas");
+            try {
+              if (!current()) return;
+              const base = page.getViewport({ scale: 1 });
+              const viewport = page.getViewport({ scale: Math.min(2400 / base.width, 2400 / base.height, 3) });
+              canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+              await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+              if (!current()) return;
+              const saved = await window.wcca.pdfSavePage(info.docFp, pageNo, canvas.toDataURL("image/png").split(",")[1], file);
+              if (!current()) return;
+              const localHint = await readLocalPdfHints(page, info.docFp, pageNo, budget);
+              if (!current()) return;
+              sources.push({ imagePath: saved.imagePath, name: `${name} · 第 ${pageNo} 页`,
+                purpose: "bom", pdf: { doc_fp: info.docFp, page_no: pageNo, name }, localHint });
+            } finally { canvas.width = canvas.height = 0; page.cleanup(); }
           }
-        } finally { await document.destroy(); }
-      } else state.additionalSources.push({ imagePath: file, name: file.split(/[\\/]/).pop(), purpose: "bom" });
-      state.awaitingSubmit = true;
+        } finally { await doc.destroy(); }
+      } else sources.push({ imagePath: file, name, purpose: "bom" });
+      if (!current()) return;
+      state.additionalSources.push(...sources);
       renderSourceList();
       $("workflow-status").textContent = `已添加 ${state.additionalSources.length} 张 BOM 来源`;
     } catch (failure) { error(failure); }
   }
 
   window.WorkflowUI = { get enabled() { return workflow.enabled; }, get state() { return workflow; }, comparison,
-    selectDifference, drawConnector, changeNumber, issueText, startAutomatic, supplyOverlay, clearSupplyOverlay,
+    selectDifference, drawConnector, changeNumber, issueText, startAutomatic, supplyOverlay, clearSupplyOverlay, checkedSupplyGraph,
     openArchive, openComponent, openOverlayTarget, openModule, renderIssueGroups, saveChoices, drawComparison, reset, analyze, submitSources, prepareNavigation,
     renderImportStep, clearError, showError: error };
   window.wcca.workflowInfo().then(info => {
@@ -2496,8 +2919,10 @@
     };
     window.wcca.onStatusUpdate(status => {
       workflow.backendStatus = status;
-      if (workflow.automatic && status.connection_state !== "connected") {
-        workflow.automatic.phase = "paused"; workflow.automatic.message = "软件连接已结束，不再继续自动评估";
+      const intent = workflow.automatic;
+      if (intent && !["paused", "delivered"].includes(intent.phase) &&
+          (status.connection_state !== "connected" || status.session_id !== intent.session)) {
+        intent.phase = "paused"; intent.message = "软件连接已结束，不再继续自动评估";
         refreshRounds();
       }
       if (workflow.automatic?.phase === "researching" && status.task_state === "error" &&
@@ -2512,11 +2937,18 @@
         $("parameter-research-status").textContent = status.message || progress.message;
         $("research-job-status").textContent = status.message || progress.message;
       }
-      if (progress && !workflow.busy && !workflow.workspace?.runs.length) {
+      if (progress && !workflow.busy && !latestSnapshot()) {
         $("workflow-status").textContent = status.message || progress.message;
       }
     });
-    $("btn-add-bom").onclick = addBom;
+    $("btn-add-bom").onclick = () => {
+      const button = $("btn-add-bom");
+      if (button.disabled) return;
+      return withBusy(button, async () => {
+        renderImportStep();
+        await addBom();
+      }).finally(renderImportStep);
+    };
     $("component-save").onclick = savePanel;
     $("component-close").onclick = async () => { if (await savePanel()) hideComponent(); };
     bindComponentPanelPosition();
@@ -2524,25 +2956,17 @@
     $("current-round").onchange = async () => {
       if (!await savePanel()) { $("current-round").value = workflow.currentId; return; }
       $("component-popover").classList.add("hidden");
-      showRun($("current-round").value);
+      if ($("current-round").value) showRun($("current-round").value);
+      else showLatest();
     };
     $("previous-round").onchange = () => { workflow.previousId = $("previous-round").value; refreshRounds(); drawOverlay(); drawComparison(); };
-    $("btn-generate-report").onclick = async () => {
-      try {
-        if (!await savePanel()) return;
-        const report = workflow.delivery?.snapshot_id === workflow.currentId ? workflow.delivery
-          : await window.wcca.reportWorkspace(workflow.file, workflow.currentId);
-        $("generated-report-path").textContent = report.path;
-        $("generated-report-path").title = report.path;
-        $("generated-report-content").innerHTML = mdToHtml(report.content);
-        $("generated-report").showModal();
-      } catch (failure) { error(failure); }
-    };
+    $("btn-generate-report").onclick = () => openReport(workflow.currentId);
     $("report-close").onclick = () => $("generated-report").close();
     $("report-export").onclick = async () => {
       try {
-        const file = await window.wcca.exportWorkspaceReport(workflow.file, workflow.currentId,
-          workflow.delivery?.snapshot_id === workflow.currentId);
+        const viewed = workflow.viewedReport;
+        if (!viewed) return;
+        const file = await window.wcca.exportWorkspaceReport(viewed.file, viewed.snapshotId);
         if (file) $("generated-report-path").textContent = file;
       } catch (failure) { error(failure); }
     };

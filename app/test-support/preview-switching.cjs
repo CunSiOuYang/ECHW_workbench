@@ -3,12 +3,19 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-function makePdf(sizes = [[100, 120], [140, 160]]) {
+function makePdf(sizes = [[100, 120], [140, 160]], textPages = null, drawingPages = null) {
+  const fontId = 2 * sizes.length + 3;
+  const resources = textPages ? `<< /Font << /F1 ${fontId} 0 R >> >>` : "<< >>";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     `<< /Type /Pages /Kids [${sizes.map((_size, i) => `${i + 3} 0 R`).join(" ")}] /Count ${sizes.length} >>`,
-    ...sizes.map(([width, height], i) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << >> /Contents ${sizes.length + i + 3} 0 R >>`),
-    ...sizes.map(() => "<< /Length 0 >>\nstream\nendstream"),
+    ...sizes.map(([width, height], i) => `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources ${resources} /Contents ${sizes.length + i + 3} 0 R >>`),
+    ...sizes.map((_size, i) => {
+      const body = (drawingPages?.[i] || "") + (textPages?.[i] || []).map(([x, y, text]) =>
+        `BT /F1 10 Tf 1 0 0 1 ${x} ${y} Tm (${text.replace(/[\\()]/g, "\\$&")}) Tj ET\n`).join("");
+      return `<< /Length ${Buffer.byteLength(body)} >>\nstream\n${body}endstream`;
+    }),
+    ...(textPages ? ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"] : []),
   ];
   let pdf = "%PDF-1.4\n";
   const offsets = [0];
@@ -110,7 +117,8 @@ module.exports = async function verifyPreviewSwitching(win, root, fixtureImage) 
 
     await pick("btn-pick-image", null);
     assert.deepEqual(await preview(), page, "Canceling image selection preserves the PDF page");
-    await evaluate(`document.getElementById("pdf-select-all").onclick();
+    await evaluate(`document.getElementById("btn-pdf-pages").onclick();
+      document.getElementById("pdf-select-all").onclick();
       document.getElementById("pdf-confirm").onclick()`);
     assert.equal(fs.readdirSync(path.join(root, "copilot_inbox"))
       .filter(name => name.endsWith(".request.json")).length, 0);

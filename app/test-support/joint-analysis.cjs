@@ -353,10 +353,13 @@ module.exports = async function verifyJointAnalysis(win, root) {
     };
 
     await evaluate('document.querySelector(".tab[data-tab=library]").click()');
-    await until(() => evaluate('document.querySelectorAll(".lib-card").length === 3'));
-    await evaluate(`Array.from(document.querySelectorAll(".lib-card"))
-      .find(card => card.querySelector(".lib-fp").textContent === "${request.fingerprint}")
-      .querySelector(".lib-delete").click()`);
+    const archiveDelete = `document.querySelector('[data-archive="library:${request.fingerprint}"] .lib-delete')`;
+    await until(() => evaluate(`Boolean(${archiveDelete})`));
+    await evaluate(`{
+      const button = ${archiveDelete};
+      button.closest("details").querySelector("summary").click();
+      button.click();
+    }`);
     await until(() => !fs.existsSync(archivedDir));
     await until(() => evaluate('document.getElementById("json-text").value === ""'));
     assert.equal(fs.existsSync(a) && fs.existsSync(b), true, "Deleting joint archive preserves imported originals");
