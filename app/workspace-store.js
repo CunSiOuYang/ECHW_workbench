@@ -3,14 +3,30 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { createWorkspace, editProperty, beginRun, completeRun, editCondition, conditionSource, conditionSettings, reviewParameter,
   effectiveExtraction, sameData, sameSettings, latestAssessmentSnapshot, assessmentSnapshots,
-  assessmentSummary, assessmentConclusion, components, calculationProperties } = require("./component-workspace");
+  assessmentSummary, assessmentConclusion, components, calculationProperties, projectSupply, supplyRange, idealPassOptions } = require("./component-workspace");
+const { saveParameters: saveRouteParameters, saveLocalInputs, removeLocalInput, recordedBoundaries, saveRouteVoltage } = require("./calculation-route");
+
+function savePowerRange(workspace, id, range) {
+  const previous = workspace.powerEntryRanges?.[id] || null;
+  let next = null;
+  if (range !== null) {
+    if (!supplyRange(range) || typeof range.reference !== "string" || !range.reference.trim())
+      throw new Error("请填写同极性、不含 0 V 的直流电压上下限和项目依据");
+    const values = { min_v: range.min_v, max_v: range.max_v };
+    next = { ...values, source: conditionSource({ kind: "project", verified: true, reference: range.reference }, values) };
+  }
+  if (sameData(previous, next)) return;
+  workspace.powerEntryRanges ||= {};
+  if (next) workspace.powerEntryRanges[id] = next; else delete workspace.powerEntryRanges[id];
+  workspace.revision++;
+}
 
 function renderAssessmentReport(snapshot) {
   const summary = assessmentSummary(snapshot);
   const text = value => String(value ?? "").replace(/[|\r\n]/g, " ");
   const shown = value => value === undefined || value === null || value === "" ? "未设置" : text(value);
   const outputs = [...summary.supported, ...summary.reference];
-  const calculated = new Set(outputs.map(point => point.block_id)).size;
+  const calculated = new Set([...outputs.map(point => point.block_id), ...(summary.modeledRails || []).map(rail => rail.stage_id)]).size;
   const lines = ["# 电源电路评估报告", "",
     `## 结论${snapshot.number ? ` · 第 ${snapshot.number} 轮` : ""}`, "", `**${assessmentConclusion(summary)}**`, "",
     `已计算 ${calculated} 条支路、${outputs.length} 个测试点；${summary.risks.length} 项风险，${summary.unassessed.length} 项未评估。`, ""];
@@ -35,6 +51,28 @@ function renderAssessmentReport(snapshot) {
       lines.push(`- ${text(item.location)}：${(item.assumptions || []).map(text).join("；") || "按方案试算条件计算，尚未形成保证范围"}`);
       if (item.trial) for (const warning of item.warnings || []) lines.push(`  - 试算条件下的告警：${text(warning)}`);
     }
+    lines.push("");
+  }
+  if (summary.idealPass?.length) {
+    lines.push("## 理想直通试算（仅稳态，不作为正式 WCCA 结论）", "",
+      "这些是上游输出节点的试算范围，不是新增测试点或实物保证值。", "");
+    for (const output of summary.idealPass) lines.push(
+      `- ${text(output.net)} · ${text(output.label)}：${output.min_v}～${output.max_v} V`,
+      ...(output.assumptions || []).map(note => `  - ${text(note)}`));
+    lines.push("");
+  }
+  if (summary.modeledRails?.length) {
+    lines.push("## 固定隔离 DC/DC 模块输出", "", "这里是模块端口的稳态直流范围，不是新增测试点。", "");
+    for (const rail of summary.modeledRails) lines.push(
+      `- ${text(rail.location)}：${rail.min_v}～${rail.max_v} V${rail.quality === "reference" ? "（参考试算）" : ""}`,
+      ...(rail.assumptions || []).map(note => `  - ${text(note)}`));
+    lines.push("");
+  }
+  const localInputs = recordedBoundaries(snapshot.extraction);
+  if (localInputs.length) {
+    lines.push("## 局部分析的输入范围", "", "以下范围由用户提供，仅作为对应模块的输入，不是软件从板卡入口推算的结果。", "");
+    for (const input of localInputs) lines.push(
+      `- ${text(input.point)}：${input.min_v}～${input.max_v} V。${text(input.reference)}。${input.skipped.length ? `未评估的前级：${text(input.skipped.join("、"))}。` : "不作为前级计算结果。"}`);
     lines.push("");
   }
   if (summary.unassessed.length) {
@@ -67,6 +105,17 @@ function renderAssessmentReport(snapshot) {
   for (const input of snapshot.extraction.external_inputs || []) {
     const block = snapshot.extraction.blocks?.find(block => block.id === input.block_id);
     lines.push(`| ${text(block?.output_net || block?.name || input.block_id)} | ${shown(input.nominal)} V | ${Number.isFinite(input.tolerance) ? `${input.tolerance * 100}%` : "未记录"} | ${text(input.reference || "未记录")} |`);
+  }
+  const entrances = projectSupply(snapshot.extraction, snapshot.results._supply_graph).entries;
+  if (entrances.length) {
+    lines.push("", "| 图上供电入口 | 登记范围 | 项目依据 |", "|---|---|---|");
+    for (const entry of entrances) {
+      lines.push(`| ${text(entry.label)}${entry.manual_evidence ? "（人工核对）" : ""} | ${entry.range ? `${shown(entry.range.min_v)}～${shown(entry.range.max_v)} V` : "未提供"} | ${shown(entry.range?.source?.reference)} |`);
+    }
+    lines.push("", "入口范围仅传给有据的直接计算支路，不代替未建模的前级。");
+    for (const entry of entrances.filter(entry => entry.manual_evidence)) {
+      lines.push(`- ${text(entry.ref)} 供电脚 ${text(entry.pin)} / 回流脚 ${text(entry.return_pin)}：${text([...new Set(Object.values(entry.manual_evidence))].join("；"))}`);
+    }
   }
   lines.push("", "### 采用的器件参数", "", "| 器件 | 参数 | 采用值 | 依据 |", "|---|---|---|---|");
   const workspace = { baseline: snapshot.extraction, bom: { rows: [] }, overrides: {}, runs: [] };
@@ -244,6 +293,24 @@ class WorkspaceStore {
       workspace.inputChoices[id] = candidate;
       workspace.revision++;
     }
+    if (choices.powerEntryBinding !== undefined) throw new Error("供电入口由识图证据确认，不再接收手填接线记录");
+    if (choices.removePowerEntryBinding !== undefined) {
+      const id = choices.removePowerEntryBinding;
+      if (typeof id !== "string" || !Object.hasOwn(workspace.manualPowerEntries || {}, id))
+        throw new Error("人工入口记录已变化，不能撤销");
+      delete workspace.manualPowerEntries[id];
+      if (!workspace.baseline.power_entries?.some(entry => entry.id === id) && workspace.powerEntryRanges) delete workspace.powerEntryRanges[id];
+      workspace.revision++;
+    }
+    if (choices.powerEntries !== undefined) {
+      if (!choices.powerEntries || typeof choices.powerEntries !== "object" || Array.isArray(choices.powerEntries))
+        throw new Error("供电入口范围设置无效");
+      const entries = projectSupply(effectiveExtraction(workspace)).entries;
+      for (const [id, range] of Object.entries(choices.powerEntries)) {
+        if (!entries.some(entry => entry.id === id)) throw new Error("此供电入口未确认或已变化，请重新打开项目条件");
+        savePowerRange(workspace, id, range);
+      }
+    }
     for (const [name, condition] of Object.entries(choices.conditions || {})) {
       workspace = editCondition(workspace, name, condition.values, condition.source);
     }
@@ -264,6 +331,27 @@ class WorkspaceStore {
       workspace.revision++;
     }
     if (choices.parameterReview) workspace = reviewParameter(workspace, choices.parameterReview);
+    if (choices.routeParameters !== undefined) {
+      const run = this.pendingAssessment(jsonPath, choices.routeParameters?.run_id) || latestAssessmentSnapshot(workspace);
+      workspace = saveRouteParameters(workspace, run, choices.routeParameters);
+    }
+    if (choices.routeInputs !== undefined) {
+      const run = this.pendingAssessment(jsonPath, choices.routeInputs?.run_id) || latestAssessmentSnapshot(workspace);
+      workspace = saveLocalInputs(workspace, run, choices.routeInputs);
+    }
+    if (choices.removeRouteInput !== undefined) workspace = removeLocalInput(workspace, choices.removeRouteInput);
+    if (choices.routeVoltage !== undefined) workspace = saveRouteVoltage(workspace, choices.routeVoltage);
+    if (choices.idealPassThrough !== undefined) {
+      const { id, enabled } = choices.idealPassThrough || {};
+      if (typeof enabled !== "boolean" || !idealPassOptions(workspace.baseline).has(id))
+        throw new Error("此环节没有足够的原图证据，不能登记理想直通试算。");
+      if ((Object.hasOwn(workspace.idealPassThrough || {}, id) && workspace.idealPassThrough[id] === true) !== enabled) {
+        workspace.idealPassThrough = { ...workspace.idealPassThrough };
+        if (enabled) Object.defineProperty(workspace.idealPassThrough, id, { value: true, enumerable: true, configurable: true, writable: true });
+        else delete workspace.idealPassThrough[id];
+        workspace.revision++;
+      }
+    }
     if (workspace.revision === originalRevision) return workspace;
     atomicJson(path.join(directory, "workspace.json"), workspace);
     return workspace;
@@ -275,6 +363,13 @@ class WorkspaceStore {
     const workspace = this.load(jsonPath);
     if (latestAssessmentSnapshot(workspace) || Object.keys(workspace.overrides).length) throw new Error("已有调参或评估记录；更换 BOM 需要新建分析任务，以保留最初识别基线");
     const next = createWorkspace(workspace.baseline, bom);
+    if (workspace.powerEntryRanges || workspace.manualPowerEntries || workspace.routeVoltageRanges || workspace.idealPassThrough) {
+      next.powerEntryRanges = workspace.powerEntryRanges;
+      next.manualPowerEntries = workspace.manualPowerEntries;
+      next.routeVoltageRanges = workspace.routeVoltageRanges;
+      next.idealPassThrough = workspace.idealPassThrough;
+      next.revision = workspace.revision + 1;
+    }
     atomicJson(path.join(directory, "bom.json"), next.bom);
     atomicJson(path.join(directory, "workspace.json"), next);
     return next;
@@ -289,6 +384,10 @@ class WorkspaceStore {
     if (JSON.stringify(next.baseline) !== JSON.stringify(workspace.baseline) ||
         JSON.stringify(next.runs) !== JSON.stringify(workspace.runs) ||
         JSON.stringify(next.checks) !== JSON.stringify(workspace.checks) ||
+        !sameData(next.powerEntryRanges, workspace.powerEntryRanges) ||
+        !sameData(next.routeVoltageRanges, workspace.routeVoltageRanges) ||
+        !sameData(next.idealPassThrough, workspace.idealPassThrough) ||
+        !sameData(next.manualPowerEntries, workspace.manualPowerEntries) ||
         next.assessment_revision !== workspace.assessment_revision ||
         JSON.stringify(next.check) !== JSON.stringify(workspace.check) ||
         JSON.stringify(next.overrides) !== JSON.stringify(workspace.overrides)) throw new Error("补参不能修改原始基线、历史或手动覆盖");
@@ -322,7 +421,8 @@ class WorkspaceStore {
       if (!results || !["complete", "partial", "unavailable"].includes(results._analysis_status)) throw new Error("引擎未返回有效分析结果");
       if (!isActive()) throw new Error("本次计算已取消，保留已保存的评估");
       if (!fs.existsSync(jsonPath)) throw new Error("分析档案已被删除");
-      const hasValues = Object.entries(results).some(([id, points]) =>
+      const hasValues = Object.keys(results._ideal_outputs || {}).length > 0 || Object.keys(results._rail_outputs || {}).length > 0 ||
+        Object.entries(results).some(([id, points]) =>
         !id.startsWith("_") && Array.isArray(points) && points.length > 0);
       const { number, ...inputs } = run;
       const snapshot = { ...inputs, ...(hasValues ? { number } : { kind: "check" }),

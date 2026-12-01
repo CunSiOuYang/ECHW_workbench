@@ -4,10 +4,14 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
+const { spawnSync } = require("node:child_process");
 const { DatasheetCache, documentUrl } = require("../datasheet-cache");
-const { WorkspaceStore } = require("../workspace-store");
-const { createWorkspace, components, editProperty, properties } = require("../component-workspace");
+const { WorkspaceStore, renderAssessmentReport } = require("../workspace-store");
+const { createWorkspace, components, editProperty, properties, beginRun } = require("../component-workspace");
+const route = require("../calculation-route");
 const { buildQueries, validateCandidate, applyResult, ParameterResearch, DatasheetBroker } = require("../parameter-enrichment");
+const { LocalDatasheets } = require("../local-datasheet");
+const { makePdf } = require("../test-support/preview-switching.cjs");
 
 function workspace() {
   return createWorkspace({ source_image: "board", blocks: ["U1", "U2"].map((ref, index) => ({
@@ -59,6 +63,150 @@ function researchFixture(t, original = workspace()) {
   };
   return { root, file, store, research, request, publish };
 }
+
+test("the public ADI evaluation-board topology uses the same lookup-to-engine path and publishes a module rail without a TP", t => {
+  const root = path.resolve(__dirname, "..", "..");
+  const python = path.join(root, "python", "python.exe");
+  if (process.platform !== "win32" || !fs.existsSync(python)) return t.skip("embedded Windows Python not available");
+  const guide = "ADI UG-1263 Rev A, p. 3 and Fig. 5";
+  const part = "ADuM5028-5BRIZ";
+  const values = { nominal: 5, tolerance: 0.02 };
+  const condition = (reference, values) => ({ kind: "project", verified: true, reference, values });
+  const model = { source_image: "public-adi-evm", parameter_workflow: true,
+    blocks: [{ id: "ISO_EVAL", source_id: "EVM5", name: "ADI U2", topology: "isolated_dc_dc_fixed",
+      input_net: "VDDP", output_net: "VISO", load_current_a: 0.01,
+      parameter_sources: { load_current_a: condition("Validation fixture: constant current load at VISO", { load: 0.01 }) },
+      fixed_dc_dc: { part, paired_ports: true, enable_wiring: "input_return", output_mode: "select_low",
+        evidence: `${guide}: JP1 3/4 is fitted for this test; R3 0 ohm, R2 DNI; local bypass populated` },
+      components: [{ role: "regulator", ref: "U2", part, parameters: { vout_nom: 3.3 },
+        parameter_sources: { vout_nom: { kind: "schematic", verified: true, reference: guide } } }], test_points: [],
+    }],
+    external_inputs: [{ block_id: "ISO_EVAL", ...values, reference: "Fixture at the U2 input pair",
+      source: condition("Validation fixture input at U2 VDDP–GND1", values) }],
+  };
+  const workspace = createWorkspace(model);
+  const temperatures = { tempMin: 20, tempMax: 25 };
+  const settings = { mode: "strict", ...temperatures, conditionSources: {
+    temperature: condition("Controlled validation fixture ambient range", temperatures),
+  } };
+  const [query] = buildQueries(workspace, { assessment_mode: "strict" }, { preparation: true });
+  assert.deepEqual(query.missing, ["vout_min_v", "vout_max_v"]);
+  assert.deepEqual(query.configuration, { enable_wiring: "input_return", output_mode: "select_low" });
+  const proof = { url: "https://www.analog.com/media/en/technical-documentation/data-sheets/adum5020.pdf",
+    revision: "Rev E", page: 5, quote: "Table 4: Setpoint 3.135 / 3.3 / 3.465 V at IISO = 10 mA",
+    spec_kind: "fixed_output_envelope", condition_scope: "bounded_operating_range", temperature_basis: "ambient",
+    vin_min_v: 4.5, vin_max_v: 5.5, load_min_a: 0.01, load_max_a: 0.01, temp_min: -40, temp_max: 125,
+    enable_wiring: "input_return", output_mode: "select_low" };
+  const raw = { manufacturer: "Analog Devices", part, package: "RI-8-1", match: "exact",
+    parameters: { vout_min_v: { value: 3.135, unit: "V", limit_type: "guaranteed", source: proof },
+      vout_max_v: { value: 3.465, unit: "V", limit_type: "guaranteed", source: proof } } };
+  const candidate = validateCandidate(query, raw, { preparation: true });
+  assert.equal(candidate.parameters.vout_min_v.source.verified, true);
+  assert.equal(candidate.parameters.vout_min_v.source.conditions_covered, false);
+  assert.throws(() => validateCandidate(query, { ...raw, parameters: { vout_min_v: {
+    ...raw.parameters.vout_min_v, source: { ...proof, output_mode: "select_high" },
+  } } }), /不适用于本图/);
+  assert.throws(() => validateCandidate(query, { ...raw, parameters: { vout_min_v: {
+    ...raw.parameters.vout_min_v, source: { ...proof, condition_scope: "test_point" },
+  } } }), /稳态输出保证限值/);
+  const enriched = applyResult(workspace, query, candidate);
+  assert.deepEqual(enriched.runs, [], "Preparation does not calculate");
+  const run = beginRun(enriched, settings);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-fixed-isolated-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const input = path.join(temp, "model.json");
+  const md = path.join(temp, "test.md");
+  const evaluate = extraction => {
+    fs.writeFileSync(input, JSON.stringify(extraction));
+    const execution = spawnSync(python, [path.join(root, "engine", "main.py"), "analyze", "--json", input, "--out", md,
+      "--strict", "--temp-min", "20", "--temp-max", "25", "--condition-sources", JSON.stringify(settings.conditionSources),
+      "--partial-branches"], { encoding: "utf8", timeout: 15_000, windowsHide: true,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+    assert.equal(execution.status, 0, execution.error?.message || execution.stderr);
+    return JSON.parse(fs.readFileSync(path.join(temp, "test.json"), "utf8"));
+  };
+  const results = evaluate(run.extraction);
+  assert.equal(results._analysis_status, "complete");
+  assert.deepEqual(results.ISO_EVAL, []);
+  assert.equal(results._rail_outputs.ISO_EVAL.min_v, 3.135);
+  assert.equal(results._rail_outputs.ISO_EVAL.max_v, 3.465);
+  const snapshot = { ...run, results };
+  const visible = route.build(enriched, run.extraction, snapshot);
+  assert.equal(visible.nodes.get("stage:ISO_EVAL").hasResult, true);
+  assert.match(renderAssessmentReport(snapshot).content, /3\.135～3\.465 V/);
+
+  const outOfLoad = structuredClone(run.extraction);
+  outOfLoad.blocks[0].load_current_a = 0.02;
+  outOfLoad.blocks[0].parameter_sources.load_current_a.values.load = 0.02;
+  const rejected = evaluate(outOfLoad);
+  assert.equal(rejected._rail_outputs, undefined, "The 10 mA guaranteed setpoint is not extended to 20 mA");
+  assert.equal(rejected._issues[0].parameter_diagnostics[0].checks[0].code, "load_uncovered");
+});
+
+test("skipping a preparation job prevents late adoption and does not create a replacement", t => {
+  const { research, file, request, publish } = researchFixture(t);
+  const first = research.submit(file, 0, conditions, false, { preparation: true });
+  const task = request(first);
+  const skipped = research.skip(file, task.fingerprint);
+  assert.equal(skipped.enrichment.job.status, "skipped");
+  assert.equal(publish(task, [{ id: task.groups[0].id, candidates: [candidate()] }]), undefined);
+  const reopened = research.submit(file, 0, conditions, false, { preparation: true });
+  assert.deepEqual(reopened, skipped);
+  assert.deepEqual(reopened.enrichment.values, {});
+  assert.equal(reopened.runs.length, 0);
+});
+
+test("private PDF evidence is device-bound, batch-reviewed and rechecked without leaking into online queries", async t => {
+  const { root, file, store } = researchFixture(t);
+  const local = new LocalDatasheets(store);
+  const [first, second] = components(store.load(file));
+  const pdf = path.join(root, "private-fixture.pdf");
+  const writePdf = (part = "MIC5209-5.0") => fs.writeFileSync(pdf, makePdf([[880, 320]], [[
+    [20, 290, `Part number: ${part}`],
+    [20, 270, "Manufacturer: Microchip"],
+    [20, 250, "Rated output current: 120 mA"],
+    [20, 230, "Guaranteed total output accuracy: +/- 2%; TA: 0 to 50 C; VIN: 6 to 20 V; IOUT: 0 to 120 mA"],
+    [20, 210, "Typical maximum dropout voltage: 300 mV; TA: 0 to 50 C; VIN: 6 to 20 V; IOUT: 0 to 120 mA"],
+  ]]));
+  writePdf("MIC5209-3.3");
+  let workspace = await local.attach(file, 0, first.id, pdf);
+  assert.equal(workspace.enrichment.local_datasheets[first.id].rows.length, 0);
+  assert.match(workspace.enrichment.local_datasheets[first.id].notice, /精确型号/);
+  writePdf();
+  workspace = await local.attach(file, 0, first.id, pdf);
+  const doc = workspace.enrichment.local_datasheets[first.id];
+  assert.deepEqual(doc.rows.map(row => row.key), ["iout_max_a", "acc_total", "dropout_max_v"]);
+  assert.equal(workspace.revision, 0);
+  assert.equal(workspace.enrichment.values, undefined);
+  assert.equal(workspace.enrichment.local_datasheets[second.id], undefined);
+  assert.throws(() => local.approve(file, 0, first.id, doc.digest, [1, 3]), /典型值/);
+  assert.equal(store.load(file).enrichment.values, undefined, "An invalid batch is atomic");
+  const source = { kind: "manual", verified: true, reference: "Fixture actual temperature" };
+  workspace = store.save(file, 0, [], { conditions: { temperature: { values: { tempMin: -40, tempMax: 85 }, source } } });
+  assert.throws(() => local.approve(file, 0, first.id, doc.digest, [2]), /版本/);
+  assert.throws(() => local.approve(file, workspace.revision, first.id, doc.digest, [2]), /未覆盖.*温度/);
+  workspace = store.save(file, workspace.revision, [], { conditions: { temperature: { values: { tempMin: 0, tempMax: 50 }, source } } });
+  workspace = local.approve(file, workspace.revision, first.id, doc.digest, [1, 2]);
+  const field = key => properties(workspace, first.id).find(field => field.key === key);
+  assert.equal(field("iout_max_a").value, 0.12);
+  assert.equal(field("acc_total").value, 0.02);
+  assert.equal(field("acc_total").source.document_sha256, doc.digest);
+  assert.equal(field("acc_total").source.page, 1);
+  assert.equal(field("dropout_max_v").value, null);
+  assert.equal(workspace.runs.length, 0);
+  assert.equal(fs.existsSync(path.join(path.dirname(file), "reports")), false);
+  const groups = buildQueries(workspace, { ...conditions, temp_min: 0, temp_max: 50, include_operating_limits: true }, { device_id: first.id });
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].known.acc_total, undefined);
+  assert.equal(groups[0].known.iout_max_a, undefined);
+  assert.doesNotMatch(JSON.stringify(groups), /local_pdf|private-fixture|0\.12/);
+  workspace = store.save(file, workspace.revision, [{ id: first.id, key: "dropout_max_v", value: 0.35 },
+    { id: first.id, key: "acc_total", reset: true }]);
+  assert.throws(() => local.approve(file, workspace.revision, first.id, doc.digest, [2]), /已重置/);
+  workspace = store.save(file, workspace.revision, [{ id: first.id, key: "part", value: "MIC5209-3.3" }]);
+  assert.equal(field("iout_max_a").value, null);
+  assert.throws(() => local.approve(file, workspace.revision, first.id, doc.digest, [1]), /当前器件型号/);
+});
 
 test("datasheet downloads reuse validated documents and time out, fall back or cancel without publishing partial files", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-datasheets-"));
@@ -491,6 +639,18 @@ test("official quoted estimates import without becoming guarantees and ratings r
   const rated = validateCandidate(ratingQuery, rating);
   assert.equal(rated.parameters.iout_max_a.value, 0.5);
   assert.equal(rated.parameters.iout_max_a.source.verified, true);
+});
+
+test("preparation preserves an exact official guarantee without inventing actual operating conditions", () => {
+  const query = buildQueries(workspace(), {}, { preparation: true })[0];
+  const raw = candidate();
+  raw.parameters.dropout_max_v.source = { ...raw.parameters.dropout_max_v.source, condition_scope: "specified_test_conditions" };
+  const found = validateCandidate(query, raw, { preparation: true });
+  assert.equal(found.automatic, false);
+  assert.equal(found.automatic_import, true);
+  assert.equal(found.parameters.acc_total.source.verified, true);
+  assert.equal(found.parameters.acc_total.source.conditions_covered, false);
+  assert.equal(found.parameters.dropout_max_v.source.verified, false);
 });
 
 test("strict numerical assessments can request rated limits without making them depend on voltage test conditions", t => {

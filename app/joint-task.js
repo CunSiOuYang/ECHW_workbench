@@ -53,9 +53,12 @@ function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = 
       sourceName: provenance?.[i]?.name, purpose: purposes?.[i], ...size });
   }
   if (unique.size < 2) throw new Error("去除相同内容后不足两张图片,请使用单图分析");
-  let fingerprint = crypto.createHash("sha256")
-    .update((pdf ? "joint-pdf-v2:" : "joint-v2:") + [...unique.keys()].sort().join(":"))
-    .digest("hex").slice(0, 12);
+  const identity = crypto.createHash("sha256")
+    .update((pdf ? "joint-pdf-v2:" : "joint-v2:") + [...unique.keys()].sort().join(":"));
+  const boundaries = [...unique.values()].filter(image => image.origin?.upstream_unresolved?.length)
+    .map(image => JSON.stringify([image.sourceHash, image.origin.upstream_unresolved])).sort();
+  if (boundaries.length) identity.update(JSON.stringify(boundaries));
+  let fingerprint = identity.digest("hex").slice(0, 12);
   let saved;
   if (crop) {
     const slot = recognitionSlot(dataRoot, fingerprint);
@@ -98,19 +101,20 @@ function submitJointTask(dataRoot, imagePaths, readSize, pdf = null, purposes = 
   [...unique.values()].forEach((image, i) => {
     fs.writeFileSync(path.join(outbox, sources[i].file), image.bytes);
   });
-  const recognition = crop ? prepareRecognition(outbox, sources, crop) : null;
+  const hints = [...unique.values()].map(image => image.localHint);
+  const recognition = crop ? prepareRecognition(outbox, sources, crop, hints) : null;
   const task = { schema_version: 2, recognition_version: recognition ? RECOGNITION_VERSION : 1, fingerprint, sources,
     ...(recognition ? { recognition } : {}) };
   fs.writeFileSync(path.join(outbox, "task.json"), JSON.stringify(task, null, 2), "utf8");
   fs.mkdirSync(inbox, { recursive: true });
-  const localPdf = requestHints(sources, [...unique.values()].map(image => image.localHint));
+  const localPdf = requestHints(sources, hints);
   const request = {
     type: "joint", fingerprint, schema_version: 2,
     sources: sources.map(source => ({ ...source, image: path.join(outbox, source.file) })),
     ...(recognition ? { recognition } : {}),
     ...(localPdf ? { local_pdf: localPdf } : {}),
     created_at: new Date().toISOString(),
-    ...(recognition ? { note: "按软件给出的 recognition 计划先看整页、再核查分块。提交带覆盖与连线证据的候选；由软件决定复核与归档，不直接写正式模型。" }
+    ...(recognition ? { note: "先通看 recognition 计划内全部电路整页的供电关系，再核查每个分块。自动补看的页只是范围线索，仍需两端证据确认连接。提交候选，由软件决定复核与归档，不直接写正式模型。" }
       : { output: `copilot_outbox/${fingerprint}/extraction.json`,
         note: "联合读取全部 sources；电路页整页看不清或未找到电源模块时，先用 ImageDetails 分块核对，不能用 PDF 位号清单代替读图。电路结构有明确证据时，料号不明仍保留相应模块，未知参数留空。BOM 页不建电路模块。先保存 bom.json，再原子保存 extraction.json（含独立 inventory）；保留全部来源身份。跨图连接需证据且先标 pending；按 README.md 执行。" }),
   };

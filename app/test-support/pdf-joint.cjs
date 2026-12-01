@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
 const { makePdf } = require("./preview-switching.cjs");
 const { makeModel } = require("./joint-analysis.cjs");
 
@@ -529,4 +530,162 @@ module.exports.verifyLocalPdfHints = async function verifyLocalPdfHints(win, roo
   await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8")).task_progress?.request_id === single.fingerprint);
   fs.unlinkSync(singleFile);
   console.log("LOCAL_PDF_HINTS_OK");
+};
+
+module.exports.verifyPdfUpstream = async function verifyPdfUpstream(win, root) {
+  const evaluate = source => win.webContents.executeJavaScript(source);
+  const inbox = path.join(root, "copilot_inbox");
+  const file = path.join(root, "synthetic-cascaded-supply.pdf");
+  const paper = [380, 260];
+  const pdf = makePdf([paper, paper, paper], [
+    [[20, 220, "U1"], [90, 190, "RAIL_A"], [180, 140, "PWR_A"], [20, 140, "VIN 12V +/-10%"], [265, 20, "SHEET 8 OF 17"]],
+    [[20, 220, "U2"], [90, 190, "RAIL_A FROM SHEET 8"], [180, 140, "PWR_A"], [250, 170, "TP7"], [265, 20, "SHEET 9 OF 17"]],
+    [[20, 220, "U99"], [90, 190, "RAIL_A"], [265, 20, "SHEET 1 OF 17"]],
+  ]);
+  fs.writeFileSync(file, pdf);
+  const requests = () => fs.readdirSync(inbox).filter(name => name.endsWith(".request.json"));
+  const until = async predicate => {
+    const deadline = Date.now() + 12000;
+    while (!(await predicate())) {
+      if (Date.now() >= deadline) throw new Error(await evaluate('$("log").textContent'));
+      await new Promise(resolve => setTimeout(resolve, 45));
+    }
+  };
+  await evaluate(`selectPdf(${JSON.stringify(file)})`);
+  await until(() => evaluate("Boolean(pdfState.pages[0]?.thumbnail)"));
+  assert.equal(await evaluate('[...document.querySelectorAll("#pdf-grid .pdf-exclusion")]' +
+    '.some(button => button.getClientRects().length > 0)'), false,
+  "Ordinary page selection must not show per-page exclusion controls");
+  await evaluate('$("pdf-select-none").onclick(); $("pdf-card-2").click(); $("pdf-confirm").onclick()');
+  assert.deepEqual(await evaluate("pdfState.pages.filter(page => page.hiSaved).map(page => page.no)"), [2]);
+  assert.deepEqual(requests(), []);
+  await evaluate('$("btn-copilot").onclick()');
+  assert.equal(requests().length, 1);
+  const request = JSON.parse(fs.readFileSync(path.join(inbox, requests()[0]), "utf8"));
+  assert.equal(request.type, "joint", "The selected downstream page and its named upstream sheet must be submitted together");
+  assert.deepEqual(request.sources.map(source => source.pdf.page_no).sort(), [1, 2],
+    "Printed sheet 8 is PDF page 1; the unrelated same-net page must not be added");
+  const [upstream, downstream] = [...request.sources].sort((a, b) => a.pdf.page_no - b.pdf.page_no);
+  assert.deepEqual(upstream.pdf.upstream_reference, { from_page_no: 2, reference: "RAIL_A FROM SHEET 8" });
+  assert.deepEqual(await evaluate("pdfState.pages.filter(page => page.hiSaved).map(page => page.no)"), [1, 2]);
+  assert.match(await evaluate('$("pdf-render-status").textContent'), /自动补看 PDF 第 1 页/);
+
+  let monitor;
+  await until(() => {
+    monitor = JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"));
+    return monitor.task_progress?.request_id === request.fingerprint;
+  });
+  const invoke = (mode, extra = []) => new Promise((resolve, reject) => {
+    const args = ["-NoProfile", "-NonInteractive", "-File", path.resolve(__dirname, "..", "scripts", "wcca-session.ps1"),
+      "-Mode", mode, "-DataRoot", root, "-SessionId", monitor.session_id, "-RequestId", request.fingerprint,
+      "-DispatchId", monitor.task_progress.dispatch_id, ...extra];
+    execFile("powershell.exe", args, { encoding: "utf8", timeout: 18000 }, (error, stdout) => {
+      if (error) reject(new Error(stdout, { cause: error }));
+      else {
+        try { resolve(JSON.parse(stdout)); } catch (failure) { reject(failure); }
+      }
+    });
+  });
+  const claim = await invoke("Claim");
+  assert.equal(claim.result, "CLAIMED");
+  const model = makeModel([upstream, downstream], request.fingerprint);
+  delete model.sources;
+  const [b2, b1] = model.blocks;
+  b1.output_net = b2.input_net = "RAIL_A";
+  b1.test_points = [];
+  b2.test_points[0].id = "TP7";
+  model.external_inputs[0].reference = "Synthetic PDF page 1: VIN 12V +/-10%";
+  const { nominal, tolerance, reference } = model.external_inputs[0];
+  model.external_inputs[0].source = { kind: "schematic", verified: true, reference, values: { nominal, tolerance } };
+  const inlet = { ref: "J1", source_id: b1.source_id, region_id: `${b1.source_id}.overview`, bbox: [15, 222, 20, 20],
+    drawing_kind: "connector", functional_areas: ["input_power"] };
+  model.inventory = [...(model.inventory || []), inlet];
+  model.power_entries = [{ ...inlet, pin: "1", return_pin: "2", net: b1.input_net, reference_net: "GND_IN",
+    target_ids: [b1.id], evidence: "Synthetic board inlet feeds B1 directly; its return is GND_IN" }];
+  const port = (block, kind, bbox) => ({
+    block_id: block.id, source_id: block.source_id, kind, ref: "PWR_A", pin: kind,
+    net: kind === "input" ? block.input_net : block.output_net, region_id: `${block.source_id}.overview`, bbox,
+  });
+  b1.anchors = [port(b1, "input", [40, 222, 100, 18]), port(b1, "output", [180, 122, 72, 20])];
+  b2.anchors = [port(b2, "input", [180, 122, 218, 20]), port(b2, "output", [500, 162, 40, 20])];
+  model.power_checks = [b1, b2].map(stage => ({
+    stage_id: stage.id, source_id: stage.source_id,
+    input: { status: "confirmed", reference: { pin: "INPUT RETURN", bbox: [30, 260, 12, 12],
+      region_id: `${stage.source_id}.overview`, ...(stage === b1 ? { net: "GND_IN" } : {}) },
+    evidence: "Synthetic input trace and return" },
+    output: { status: "confirmed", reference: { pin: "OUTPUT RETURN", bbox: [300, 160, 12, 12],
+      region_id: `${stage.source_id}.overview` }, evidence: "Synthetic output trace and return" },
+    control: { status: "not_applicable" }, input_limit: { status: "not_provided" },
+  }));
+  delete b1.components[0].locations;
+  model.connections = [{
+    id: "fixture-link", kind: "cross_reference", evidence: "Synthetic PWR_A marks on pages 1 and 2",
+    from: { ...port(b1, "output", [360, 224, 64, 20]), cross_ref: "PWR_A" },
+    to: { ...port(b2, "input", [360, 224, 64, 20]), cross_ref: "PWR_A" },
+  }];
+  const candidate = path.join(claim.candidate_dir, "candidate-1.json");
+  fs.writeFileSync(`${candidate}.tmp`, JSON.stringify({
+    session_id: claim.session_id, request_id: claim.request_id, dispatch_id: claim.dispatch_id, claim_id: claim.claim_id,
+    round: 1, coverage: request.recognition.pages.flatMap(page => page.regions)
+      .map(region => ({ region_id: region.id, status: "readable" })), extraction: model,
+  }));
+  // Use the real one-shot engine path instead of initiating the separate online research flow.
+  await evaluate("WorkflowUI.state.pendingPreparation = null");
+  fs.renameSync(`${candidate}.tmp`, candidate);
+  const accepted = await invoke("SubmitDrawing", ["-ClaimId", claim.claim_id, "-Round", "1"]);
+  assert.equal(accepted.result, "DRAWING_ACCEPTED");
+  assert.equal(accepted.recognition_status, "accepted");
+  const directory = path.join(root, "copilot_outbox", request.fingerprint);
+  const archived = JSON.parse(fs.readFileSync(path.join(directory, "extraction.json"), "utf8"));
+  assert.deepEqual(archived.external_inputs.map(input => input.block_id), ["B1"], "No downstream input was filled");
+  assert.equal(archived.connections[0].status, "confirmed", "Both cross-page anchors must be validated before calculation");
+  assert.equal(archived.power_entries[0].ref, "J1");
+  await until(() => evaluate("Boolean(WorkflowUI.state.workspace)"));
+  await evaluate('$("btn-module-conditions").onclick()');
+  assert.match(await evaluate('document.querySelector("[data-analysis-power-entry]").textContent'), /J1.*已记录.*10\.8～13\.2 V/s);
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-analysis-power-entry] input"))'), false,
+    "The input proven by the original drawing is shown read-only, not requested again");
+  assert.equal(await evaluate(`Boolean(document.querySelector('[data-analysis-input="B2"]'))`), false,
+    "The linked downstream module must not get a duplicate external supply field");
+  await evaluate('$("analysis-conditions-close").onclick()');
+  assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 0);
+  await evaluate(`(() => {
+    $("analysis-mode").value = "exploratory";
+    $("analysis-mode").dispatchEvent(new Event("input"));
+    return $("btn-reanalyze").onclick();
+  })()`);
+  const { runs } = JSON.parse(fs.readFileSync(path.join(directory, "workspace.json"), "utf8"));
+  assert.equal(runs.length, 1, await evaluate('$("log").textContent'));
+  const { results } = runs[0];
+  assert.deepEqual(runs[0].extraction.external_inputs.map(input => [input.block_id, input.nominal, input.source.kind]),
+    [["B1", 12, "schematic"]], "Only B1 receives the source documented on the original drawing");
+  assert.equal(results._supply_graph.inputs.B2.upstream, "B1");
+  assert.equal(results.B1.length, 0, "The upstream output must propagate even without a physical upstream TP");
+  assert.equal(results.B2[0].tp_id, "TP7");
+  assert.ok(Number.isFinite(results.B2[0].eva_min) && Number.isFinite(results.B2[0].eva_max));
+  assert.match(await evaluate('$("source-list").textContent'), /第 1 页 · 自动补看/);
+  await until(() => evaluate('$("system-status").textContent.includes("就绪")'));
+
+  await evaluate(`selectPdf(${JSON.stringify(file)})`);
+  await until(() => evaluate("Boolean(pdfState.pages[0]?.thumbnail)"));
+  await evaluate(`$("pdf-select-none").onclick(); $("pdf-card-2").click(); $("pdf-page-options").querySelector("summary").click()`);
+  assert.ok(await evaluate('$("pdf-exclusion-1").getClientRects().length'),
+    "Advanced page settings must still expose per-page exclusion");
+  await evaluate(`$("pdf-exclusion-1").click(); $("pdf-confirm").onclick()`);
+  assert.deepEqual(await evaluate("state.pdfSelection.excludedPageNos"), [1]);
+  await evaluate('$("btn-copilot").onclick()');
+  assert.equal(requests().length, 1);
+  const excluded = JSON.parse(fs.readFileSync(path.join(inbox, requests()[0]), "utf8"));
+  assert.equal(excluded.page_no, 2, "An explicitly excluded upstream page must not be submitted");
+  assert.equal(excluded.recognition.pages.length, 1);
+  const excludedManifest = JSON.parse(fs.readFileSync(path.join(root, "copilot_outbox", excluded.fingerprint, "task.json"), "utf8"));
+  assert.deepEqual(excludedManifest.sources[0].pdf.upstream_unresolved, [
+    { reference: "RAIL_A FROM SHEET 8", reason: "unavailable" },
+  ], "The unavailable upstream page is retained as a scope notice, not an inferred electrical connection");
+  assert.match(await evaluate('$("log").textContent'), /找不到目标页/);
+  assert.equal(fs.readFileSync(file, "utf8"), pdf);
+  await until(() => JSON.parse(fs.readFileSync(path.join(inbox, ".status.json"), "utf8"))
+    .task_progress?.request_id === excluded.fingerprint);
+  fs.unlinkSync(path.join(inbox, `${excluded.fingerprint}.request.json`));
+  console.log("PDF_UPSTREAM_OK");
 };

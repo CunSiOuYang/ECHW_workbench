@@ -5,10 +5,12 @@ const { dialog, nativeImage } = require("electron");
 const { execFileSync, execFile } = require("node:child_process");
 const { makePdf } = require("./preview-switching.cjs");
 
-module.exports = async function verifyAutomaticAssessment(win, root) {
+module.exports = async function verifyAutomaticAssessment(win, root, engineLaunches) {
   const strict = process.argv.includes("--strict-automatic");
   const noSupported = process.argv.includes("--no-supported-auto");
   const evaluate = source => win.webContents.executeJavaScript(source);
+  const records = () => evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length");
+  const click = action => evaluate(`document.querySelector('[data-workflow-action="${action}"]').onclick()`);
   const inbox = path.join(root, "copilot_inbox");
   const progressText = kind => evaluate(`(() => {
     const row = document.getElementById("workbench-${kind}-progress");
@@ -16,7 +18,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   })()`);
   const screen = () => evaluate(`(() => {
     const visible = element => element.getClientRects().length && !element.closest("details:not([open])");
-    const primary = document.querySelectorAll(".input-card button, #condition-overview button:not([data-modify-conditions])");
+    const primary = document.querySelectorAll(".input-card button, #condition-overview button");
     const advanced = ["analysis-mode", "current-round", "previous-round", "btn-parameter-research", "log"];
     return {
       step: document.querySelector("#workbench-steps [aria-current=step]").dataset.step,
@@ -38,6 +40,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   const sourceFile = path.join(root, strict ? "synthetic-schematic.pdf" : "synthetic-automatic.png");
   const bomFile = path.join(root, "synthetic-bom.pdf");
   const regulatorPart = "MIC5209-5.0";
+  const unknownPart = "UNIDENTIFIED-FIX42";
   const stockCode = "FIXTURE-STOCK-100";
   const image = nativeImage.createFromBitmap(Buffer.alloc(480 * 240 * 4, 255), { width: 480, height: 240 }).toPNG();
   const drawing = strict ? makePdf([[1080, 684], [1080, 690]], [
@@ -129,7 +132,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     topology: "ldo_fixed", input_net: ["U8", "U9"].includes(ref) ? "VIN" + index : "12V", output_net: "OUT" + index,
     ...(["U1", "U8"].includes(ref) ? { load_current_a: ref === "U8" ? 2 : 0.02, parameter_sources: {
       load_current_a: { ...manual, values: { load: ref === "U8" ? 2 : 0.02 } } } } : {}),
-    components: [{ ref, role: "regulator", part: ref === "U9" ? "UNIDENTIFIED-FIXTURE" : strict && ref === "U1" ? "" : regulatorPart,
+    components: [{ ref, role: "regulator", part: ref === "U9" ? unknownPart : strict && ref === "U1" ? "" : regulatorPart,
       bbox: strict ? index < 4 ? [402, 295 + index * 215, 24, 16] : [1240, 510 + (index - 4) * 215, 24, 16]
         : [20 + index * 100, 55, 40, 30], ...(index >= 3 ? {
         parameters: { vout_nom: 5, acc_total: 0.01, dropout_max_v: 0.3, iout_max_a: 0.5 },
@@ -143,6 +146,41 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   const extraction = { schema_version: manifest ? 2 : 1, source_image: "automatic-fixture",
     ...(manifest ? { sources: manifest.sources } : {}), blocks: noSupported ? [] : blocks, connections: [],
     ...(noSupported ? { inventory: [{ ref: "U1", part: regulatorPart, source_id: manifest.sources[0].id, bbox: [30, 30, 15, 10] }] } : {}) };
+  if (noSupported) {
+    const source_id = manifest.sources[0].id;
+    const region_id = `${source_id}.overview`;
+    const stage = (id, name, input_net, output_net, x) => ({
+      id, name, source_id, topology: "unmodeled_fixture", input_net, output_net,
+      anchors: [
+        { kind: "input", region_id, pin: "IN", net: input_net, bbox: [x, 30, 5, 5] },
+        { kind: "output", region_id, pin: "OUT", net: output_net, bbox: [x + 25, 30, 5, 5] },
+      ],
+    });
+    const filter = stage("EMI", "输入 EMI 滤波", "VBAT_IN", "VBAT_FILT", 45);
+    const converter = stage("U1_DCDC", "U1 封装 DC/DC", "VBAT_FILT", "+5V", 100);
+    const connector = { ref: "J1", source_id, region_id, bbox: [20, 28, 12, 14],
+      drawing_kind: "connector", functional_areas: ["input_power"] };
+    extraction.inventory.push(connector);
+    extraction.observed_stages = [filter, converter];
+    extraction.observed_connections = [{ kind: "net_name", status: "confirmed", evidence: "Fixture wire from filter output to converter",
+      return_evidence: "Fixture common return from filter to converter",
+      from: { ...filter.anchors[1], source_id, block_id: filter.id },
+      to: { ...converter.anchors[0], source_id, block_id: converter.id } }];
+    extraction.power_entries = [{ ...connector, pin: "1", return_pin: "2", net: "VBAT_IN", reference_net: "GND_IN",
+      evidence: "Fixture J1 supply and return pins traced to the filter input", target_ids: [filter.id] }];
+  } else if (strict) {
+    const values = { nominal: 12, tolerance: 0.1 };
+    const reference = "Synthetic schematic supply requirement";
+    extraction.external_inputs = blocks.filter(block => block.id !== "B4").map(block => ({
+      block_id: block.id, ...values, reference, source: { kind: "schematic", verified: true, reference, values },
+    }));
+    const source_id = blocks[3].source_id;
+    const connector = { ref: "J1", source_id, region_id: `${source_id}.overview`, bbox: [55, 30, 12, 14],
+      drawing_kind: "connector", functional_areas: ["input_power"] };
+    extraction.inventory = [connector];
+    extraction.power_entries = [{ ...connector, pin: "1", return_pin: "2", net: blocks[3].input_net, reference_net: "GND_IN",
+      evidence: "Fixture J1 is wired directly to B4", target_ids: ["B4"] }];
+  }
   const file = path.join(directory, "extraction.json");
   assert.equal(claim.recognition_version, 2);
   const expectedRegions = request.recognition.pages.flatMap(page => page.regions);
@@ -155,6 +193,14 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       { kind: "output", region_id: region, pin: "OUT", net: block.output_net, bbox: [20, 20, 10, 10] },
     ];
   }
+  extraction.power_checks = [...extraction.blocks, ...(extraction.observed_stages || [])].map(stage => ({
+    stage_id: stage.id, source_id: stage.source_id || "single",
+    input: { status: "confirmed", reference: { pin: "INPUT RETURN", bbox: [25, 45, 6, 6], region_id: stage.anchors[0].region_id },
+      evidence: "Synthetic identified input return" },
+    output: { status: "confirmed", reference: { pin: "OUTPUT RETURN", bbox: [40, 45, 6, 6], region_id: stage.anchors[1].region_id },
+      evidence: "Synthetic identified output return" },
+    control: { status: "not_applicable" }, input_limit: { status: "not_provided" },
+  }));
   const submit = async (round, regions, model) => {
     const output = path.join(claim.candidate_dir, `candidate-${round}.json`);
     fs.writeFileSync(`${output}.tmp`, JSON.stringify({
@@ -180,12 +226,19 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     const reviewed = await submit(2, first.regions, { blocks: [], connections: [] });
     assert.equal(reviewed.result, "DRAWING_ACCEPTED");
     assert.equal(reviewed.recognition_status, "unconfirmed");
+    await until(() => evaluate('document.querySelector("#condition-overview strong")?.textContent === "待开始分析"'));
+    assert.equal(engineLaunches(), 0, "Even an unsupported recognition must not run numerical preflight");
+    assert.equal(await records(), 0);
+    assert.match(await evaluate('document.querySelector("[data-project-supply-notice]").textContent'), /输入 EMI 滤波 缺计算模型.*不要求补.*入口电压/);
+    assert.equal(await evaluate('Boolean(document.querySelector("[data-blocking-conditions]"))'), false);
+    assert.equal(await evaluate('document.getElementById("analysis-conditions-dialog").open'), false);
+    await click("automatic");
     await until(() => evaluate('WorkflowUI.state.automatic?.phase === "delivered"'));
     assert.equal((await screen()).step, "result");
-    assert.match(await evaluate('document.getElementById("condition-overview").textContent'), /未识别到受支持的电源模块.*本次未计算电压/);
+    assert.match(await evaluate('document.getElementById("condition-overview").textContent'), /未识别到受支持的电源模块/);
     const summary = await evaluate('document.querySelector("#assessment-delivery").textContent');
-    assert.match(summary, /电压结果 0 个.*未评估 1 项/);
-    assert.equal(await evaluate('document.querySelector("#assessment-delivery .assessment-location")'), null);
+    assert.match(summary, /电压结果 0 个.*未评估 2 项/);
+    assert.match(summary, /前级缺计算模型.*图上入口 J1/);
     assert.equal(await evaluate('document.getElementById("workbench-error").hidden'), true);
     const workspace = JSON.parse(fs.readFileSync(path.join(directory, "workspace.json"), "utf8"));
     assert.equal(workspace.baseline.inventory[0].ref, "U1");
@@ -195,6 +248,13 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     const deliveredPath = await evaluate("WorkflowUI.state.delivery.path");
     assert.match(fs.readFileSync(deliveredPath, "utf8"),
       /未识别到受支持的电源模块/);
+    assert.equal(await evaluate('Boolean(document.querySelector("[data-project-condition-result]"))'), false);
+    await evaluate('document.querySelector("#assessment-delivery .assessment-location").onclick()');
+    assert.equal(await evaluate('document.getElementById("analysis-conditions-dialog").open'), false, "A model gap links to the drawing, not to an input form");
+    assert.equal(await evaluate('overlay.selectedLocation.moduleFocus.label'), "输入 EMI 滤波");
+    assert.equal(await evaluate('overlay.sourceId'), manifest.sources[0].id);
+    assert.equal(engineLaunches(), 1, "Location and inspection do not calculate again");
+    assert.equal(await records(), 1);
     await evaluate(`(() => {
       const mode = document.getElementById("analysis-mode");
       mode.value = "exploratory";
@@ -202,6 +262,9 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       return document.getElementById("btn-reanalyze").onclick();
     })()`);
     assert.equal(await evaluate("WorkflowUI.state.workspace.runs.length"), 0);
+    assert.equal(await evaluate("WorkflowUI.state.workspace.check.extraction.external_inputs.length"), 0,
+      "The entered supply must not be copied through the unmodeled input filter");
+    assert.match(await evaluate('document.querySelector("#assessment-delivery").textContent'), /图上入口 J1.*仍没有可用模型/);
     assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 2);
     await evaluate(`(() => {
       const select = document.getElementById("previous-round");
@@ -210,8 +273,8 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     })()`);
     assert.equal(await evaluate('document.getElementById("previous-round").disabled'), false,
       "Two diagnostic records must be comparable without any numbered voltage round");
-    assert.match(await evaluate('document.getElementById("comparison-summary").textContent'),
-      /1 项输入变化.*两次均未算出电压/);
+    const comparison = await evaluate('document.getElementById("comparison-summary").textContent');
+    assert.match(comparison, /1 项输入变化.*两次均未算出电压/);
     console.log("NO_SUPPORTED_MODULE_ASSESSMENT_OK");
     return;
   }
@@ -219,59 +282,32 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   assert.equal(first.recognition_status, "accepted");
   const savedExtraction = fs.readFileSync(file, "utf8");
   assert.deepEqual(JSON.parse(savedExtraction).blocks.map(block => block.id), blocks.map(block => block.id));
-  if (strict) {
-    await until(() => evaluate('WorkflowUI.state.automatic?.phase === "needs-input"'));
-    assert.deepEqual(await screen(), { step: "analysis", primary: ["conditions"], advanced: [] });
-    assert.equal(await evaluate("WorkflowUI.state.workspace.runs.length"), 0);
-    await evaluate('document.querySelector("[data-workflow-action=conditions]").click()');
-    assert.match(await evaluate('document.querySelector("[data-analysis-apply]").textContent'), /保存并继续/);
-    assert.equal(await evaluate('document.querySelector("[data-analysis-mode]").closest("details").open'), false);
-    assert.equal(await evaluate('document.querySelector("[data-analysis-field=tempMin]").getAttribute("aria-invalid")'), "true",
-      "The formal mode cannot use the automatic temperature assumption");
-    await evaluate(`(() => {
-    for (const [key, value] of Object.entries({tempMin:"-40",tempMax:"85",load:"0.02"})) {
-      const input=document.querySelector('[data-analysis-field="'+key+'"]');input.value=value;input.dispatchEvent(new Event("input"));
-    }
-    for(const input of document.querySelectorAll('[data-analysis-field^="input."]')) {
-      input.value=input.dataset.analysisField.endsWith(".nominal")?"12":"0.1";input.dispatchEvent(new Event("input"));
-    }
-    document.querySelector("[data-analysis-apply]").click();
-    })()`);
-  }
-  await until(() => evaluate('WorkflowUI.state.automatic?.phase === "researching"'));
-  assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 0,
-    "The first engine result only scopes research; it must not be recorded as history");
+  await until(() => evaluate('WorkflowUI.state.workspace?.enrichment?.job?.status === "queued"'));
+  assert.equal(engineLaunches(), 0, "Planning the first lookup must not launch numerical Python");
+  assert.equal(await records(), 0);
   assert.equal(await progressText("recognition"), "");
-  assert.deepEqual(await screen(), { step: "analysis", primary: [], advanced: [] },
-    "Querying should progress automatically instead of asking the user to select another action");
+  assert.deepEqual(await screen(), { step: "analysis", primary: ["skip"], advanced: [] },
+    "The first query starts automatically and is optional");
   if (!strict) {
-    assert.match(await evaluate('document.querySelector(".workbench-condition-summary").textContent'), /0～50 °C（试算）.*12 V ±5%.*实际负载待补/);
+    assert.match(await evaluate('document.querySelector(".workbench-condition-summary").textContent'), /0～50 °C（试算）.*12 V ±5%/);
+    assert.doesNotMatch(await evaluate('document.querySelector(".workbench-condition-summary").textContent'), /实际负载待补/,
+      "Do not announce unverified load requirements before any analysis");
     assert.deepEqual(await evaluate('WorkflowUI.state.workspace.conditions'), {});
     assert.deepEqual(await evaluate('WorkflowUI.state.workspace.inputChoices'), {});
     assert.equal(await evaluate('document.getElementById("analysis-conditions-dialog").open'), false);
-    await evaluate('document.querySelector("[data-modify-conditions]").click()');
+    await evaluate('document.getElementById("btn-module-conditions").onclick()');
     assert.equal(await evaluate('document.querySelector("[data-analysis-field=tempMin]").value'), "");
     assert.match(await evaluate('document.querySelector("[data-analysis-field=tempMin]").placeholder'), /试算/);
     await evaluate('document.getElementById("analysis-conditions-close").click()');
     await evaluate('WorkflowUI.openModule("B3")');
-    await evaluate('document.querySelector("[data-analysis-conditions]").click()');
-    await until(() => evaluate('document.getElementById("analysis-conditions-dialog").open'));
-    const missing = () => evaluate(`Array.from(document.querySelectorAll('#analysis-conditions-form input[aria-invalid="true"]'),
-      input => input.dataset.analysisField).sort()`);
-    assert.deepEqual(await missing(), ["input.B3.nominal", "input.B3.tolerance", "load"],
-      "Only the selected module's unknown input and actual load are red; trial temperature and another module's fields are not");
-    assert.equal(await evaluate("document.activeElement.dataset.analysisField"), "input.B3.nominal");
-    assert.equal(await evaluate(`getComputedStyle(document.activeElement).borderTopColor`), "rgb(220, 38, 38)");
-    await evaluate(`(() => {
-      const input = document.querySelector('[data-analysis-field="input.B3.nominal"]');
-      input.value = "12"; input.dispatchEvent(new Event("input"));
-    })()`);
-    assert.deepEqual(await missing(), ["input.B3.tolerance", "load"], "Filling one field must leave the other missing fields marked");
-    await evaluate('document.getElementById("analysis-conditions-close").click(); document.getElementById("module-diagnostic-close").click()');
+    assert.equal(await evaluate('Boolean(document.querySelector("[data-analysis-conditions]"))'), false,
+      "Don't ask for a module's load or unknown upstream voltage before it has been evaluated");
+    await evaluate('document.getElementById("module-diagnostic-close").click()');
   }
   assert.equal(await evaluate("WorkflowUI.state.workspace.loadChoices.B2?.value || WorkflowUI.state.workspace.baseline.blocks[1].load_current_a"), 2);
   const id = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
   const lookup = JSON.parse(fs.readFileSync(path.join(inbox, id + ".request.json"), "utf8"));
+  assert.deepEqual(lookup.scope, { preparation: true });
   if (strict) {
     assert.deepEqual(await evaluate("WorkflowUI.state.workspace.bom.rows[0].source"),
       { source_id: bomSource.id, page_no: 1, reference: "Synthetic BOM page 1" });
@@ -300,7 +336,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   fs.writeFileSync(path.join(root, lookup.output), JSON.stringify({
     session_id: lookupMonitor.session_id, request_id: id, dispatch_id: lookupMonitor.task_progress.dispatch_id,
     claim_id: lookupClaim.claim_id,
-    groups: lookup.groups.map(group => group.part === "UNIDENTIFIED-FIXTURE"
+    groups: lookup.groups.map(group => group.part === unknownPart
       ? { id: group.id, candidates: [], missing: group.missing, notes: "Synthetic fixture deliberately has no public data" }
       : { id: group.id, missing: [], candidates: [{
         manufacturer: "Microchip", part: "MIC5209-5.0", match: "exact", parameters: {
@@ -312,6 +348,70 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
         },
       }] }),
   }));
+  await until(() => evaluate('document.querySelector("#condition-overview strong")?.textContent === "待开始分析"'));
+  assert.equal(engineLaunches(), 0, "Lookup completion must not run numerical Python");
+  assert.equal(await records(), 0);
+  assert.equal(fs.existsSync(path.join(directory, "reports")), false);
+  assert.equal(await evaluate("WorkflowUI.state.workspace.enrichment.job.id"), id);
+  if (!strict) {
+    const privatePdf = path.join(root, "private-specification.pdf");
+    fs.writeFileSync(privatePdf, makePdf([[830, 240]], [[
+      [20, 190, `Part number: ${unknownPart}`],
+      [20, 165, "Rated output current: 120 mA"],
+      [20, 140, "Guaranteed nominal output voltage: 5 V; TA: 0 to 75 C; VIN: 6 to 26 V"],
+      [20, 115, "Typical maximum dropout voltage: 130 mV"],
+    ]]));
+    await evaluate('WorkflowUI.openComponent({ref:"U9", blockId:"B3"})');
+    await evaluate('document.querySelector("[data-local-datasheet-device]").onclick()');
+    try {
+      dialog.showOpenDialog = async (_owner, options) => {
+        assert.deepEqual(options.filters[0].extensions, ["pdf"]);
+        return { canceled: false, filePaths: [privatePdf] };
+      };
+      await evaluate('document.getElementById("local-datasheet-attach").onclick()');
+    } finally { dialog.showOpenDialog = previousDialog; }
+    const readFields = () => evaluate(`ComponentWorkspace.calculationProperties(WorkflowUI.state.workspace, WorkflowUI.state.panelId)
+      .filter(field => ["iout_max_a", "vout_nom", "dropout_max_v"].includes(field.key)).map(field=>[field.key,field.value])`);
+    assert.match(await evaluate('document.getElementById("local-datasheet-rows").textContent'), /第 1 页.*Rated output current: 120 mA/);
+    assert.ok((await readFields()).every(([, value]) => value === null), "Attaching a PDF does not adopt its values");
+    assert.equal(engineLaunches(), 0);
+    assert.equal(await records(), 0);
+    await evaluate(`(() => {
+      const inputs = [...document.querySelectorAll("#local-datasheet-rows input[type=checkbox]")];
+      if (inputs.length !== 3 || !inputs[2].disabled) throw new Error("A typical result must not be selectable");
+      for (const input of inputs.filter(input => !input.disabled)) input.click();
+      return document.getElementById("local-datasheet-adopt").onclick();
+    })()`);
+    assert.deepEqual(Object.fromEntries(await readFields()), { iout_max_a: 0.12, vout_nom: 5, dropout_max_v: null });
+    assert.equal(engineLaunches(), 0, "Batch adoption must not invoke numerical analysis");
+    assert.equal(await records(), 0);
+    await evaluate('document.getElementById("local-datasheet-dialog").close(); document.getElementById("component-close").onclick()');
+  }
+  await click("automatic");
+  if (strict) {
+    await until(() => evaluate('WorkflowUI.state.automatic?.phase === "needs-input"'));
+    assert.equal(engineLaunches(), 1, "A user can start strict analysis with incomplete actual conditions");
+    assert.equal(await records(), 0, "An active preview must not enter history");
+    await click("conditions");
+    assert.match(await evaluate('document.querySelector("[data-analysis-apply]").textContent'), /保存并继续/);
+    const entryId = await evaluate("WorkflowUI.state.workspace.baseline.power_entries[0].id");
+    const power = `power.${entryId}`;
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("#analysis-conditions-form [data-analysis-field]")].map(el => el.dataset.analysisField).sort()'),
+      [`${power}.max`, `${power}.min`, `${power}.reference`, "tempMax", "tempMin"].sort(),
+      "Only the proven missing range and temperature are requested, not wiring, known drawing inputs or untested loads");
+    await evaluate(`(() => {
+      const data = ${JSON.stringify({ tempMin: "-40", tempMax: "85", [`${power}.min`]: "10.8", [`${power}.max`]: "13.2",
+        [`${power}.reference`]: "Fixture project supply range" })};
+      for (const [key, value] of Object.entries(data)) {
+        const input=document.querySelector('[data-analysis-field="'+key+'"]');input.value=value;input.dispatchEvent(new Event("input"));
+      }
+      document.querySelector("[data-analysis-apply]").click();
+    })()`);
+  } else if (await evaluate('WorkflowUI.state.automatic?.phase === "needs-input"')) {
+    assert.equal(await records(), 0);
+    await click("finish");
+    assert.equal(engineLaunches(), 1, "Finishing an unchanged partial preview must not recalculate it");
+  }
   await until(() => evaluate('WorkflowUI.state.automatic?.phase === "delivered"'));
   const timings = await evaluate('document.getElementById("log").textContent');
   for (const phase of ["图纸识别", "资料查询"]) {
@@ -328,8 +428,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   assert.deepEqual((await screen()).advanced, ["analysis-mode", "btn-parameter-research"]);
   await evaluate('document.getElementById("previous-round").closest("details").querySelector("summary").click()');
   assert.equal(await evaluate('document.getElementById("previous-round").disabled'), true);
-  assert.equal(await evaluate("ComponentWorkspace.assessmentSnapshots(WorkflowUI.state.workspace).length"), 1,
-    "An automatic assessment with local preflight and a later recalculation must deliver exactly one record");
+  assert.equal(await records(), 1, "Only delivery creates an assessment record");
   await evaluate('document.querySelector("#workbench-tools > summary").click()');
   assert.deepEqual((await screen()).advanced, []);
   const summary = await evaluate("WorkflowUI.state.delivery.summary");
@@ -409,7 +508,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       await evaluate(`WorkflowUI.saveChoices(${JSON.stringify({ loads })})`);
       await calculateOnce();
     };
-    const visibleRisks = () => evaluate(String.raw`Array.from(document.querySelectorAll("#assessment-delivery .assessment-location"))
+    const visibleRisks = () => evaluate(String.raw`Array.from(document.querySelectorAll("#assessment-delivery [data-assessment-category=risks] .assessment-location"))
       .filter(button => button.getClientRects().length && !button.closest("details:not([open])"))
       .map(button => /· (U\d+)（/.exec(button.textContent)?.[1])`);
     const clickRisk = ref => evaluate(`Array.from(document.querySelectorAll(".assessment-location"))
@@ -432,7 +531,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       assert.match(note, status === "current" ? /本轮风险/ : /上次风险（待重算）/);
       assert.match(note, /实际负载 2 A；器件额定输出 0\.5 A/);
     };
-    const overflowSummary = "#assessment-delivery details > summary";
+    const overflowSummary = "#assessment-delivery [data-assessment-overflow=risks] > summary";
     const firstThree = ["U8", "U4", "U10"];
     await overload("B4", "B5");
     assert.equal(await evaluate('WorkflowUI.state.workspace.check?.results._analysis_status'), "unavailable");
@@ -578,6 +677,7 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       return rounds.onchange();
     })()`);
     await openLoadConditions();
+    const beforeOrdinarySave = engineLaunches();
     await evaluate(`(() => {
       document.querySelector('[data-analysis-load="B2"]').click();
       const shared = document.querySelector('[data-analysis-field="load"]');
@@ -586,6 +686,8 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       document.querySelector("[data-analysis-apply]").click();
     })()`);
     await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
+    assert.equal(engineLaunches(), beforeOrdinarySave, "A normal save after delivery must not calculate");
+    assert.match(await evaluate('document.querySelector("#condition-overview strong").textContent'), /待重算/);
     await calculateOnce();
     await openLoadConditions();
     await assertLoadRisk("load", "current");
@@ -601,11 +703,9 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       const shared = document.querySelector('[data-analysis-field="load"]');
       shared.value = "0.1";
       shared.dispatchEvent(new Event("input"));
-      document.querySelector("[data-analysis-apply]").click();
+      document.querySelector("[data-analysis-recompute]").click();
     })()`);
-    await until(() => evaluate('!document.getElementById("analysis-conditions-dialog").open'));
-    assert.equal(await savedCount(), count, "Saving the load alone must not create history");
-    await calculateOnce();
+    await until(async () => await savedCount() === count + 1);
     assert.equal(await savedCount(), count + 1);
     assert.ok(await evaluate("WorkflowUI.state.workspace.check.results._issues.some(issue => issue.block_id === 'B2' && issue.severity !== 'risk')"));
     assert.equal(await evaluate(`JSON.stringify(WorkflowUI.state.workspace.checks.find(check => check.id === ${JSON.stringify(overloadedCheck)}))`), overloadedSnapshot);
@@ -622,7 +722,11 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
     assert.match(comparison, /两次均未算出电压/);
     console.log("AUTOMATIC_ASSESSMENT_OK"); return;
   }
+  const launches = engineLaunches();
   const savedRuns = await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)");
+  const savedId = await evaluate("ComponentWorkspace.latestAssessmentSnapshot(WorkflowUI.state.workspace).id");
+  const workspaceFile = path.join(directory, "workspace.json");
+  const savedWorkspace = fs.readFileSync(workspaceFile, "utf8");
   try {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [sourceFile] });
     await evaluate('document.getElementById("btn-import-schematic").onclick()');
@@ -630,27 +734,43 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
   assert.deepEqual(await screen(), { step: "import", primary: ["btn-copilot"], advanced: [] });
   assert.equal(fs.readdirSync(inbox).some(name => name.endsWith(".request.json")), false);
   await evaluate('document.getElementById("btn-copilot").onclick()');
-  await until(() => evaluate('WorkflowUI.state.automatic?.phase === "researching"'));
-  assert.equal(await evaluate("WorkflowUI.state.file"), file, "An explicit cached import must advance on the saved extraction");
-  const failedId = await evaluate("WorkflowUI.state.automatic.waitingId");
-  const followup = JSON.parse(fs.readFileSync(path.join(inbox, failedId + ".request.json"), "utf8"));
-  assert.ok(followup.groups.every(group => !group.refs.includes("U8")),
-    "The current Python overload finding and already sourced rating eliminate redundant U8 voltage lookup");
+  await until(() => evaluate('WorkflowUI.state.workspace?.enrichment?.job?.status === "complete"'));
+  assert.equal(await evaluate("WorkflowUI.state.file"), file, "An explicit cached import reopens the saved extraction");
+  assert.equal((await screen()).step, "analysis", "Reusing recognition on import must not jump to old results");
+  assert.equal(await evaluate('document.querySelector("#condition-overview strong").textContent'), "待开始分析");
+  assert.equal(await evaluate('document.querySelector("[data-workflow-action=automatic]").textContent'), "开始分析");
+  assert.equal(await evaluate('document.getElementById("assessment-delivery").classList.contains("hidden")'), true);
+  assert.deepEqual(await evaluate("Object.keys(overlay.results)"), [], "No old voltages on the imported drawing until requested");
+  assert.equal(await evaluate("WorkflowUI.state.workspace.enrichment.job.id"), id);
+  assert.equal(engineLaunches(), launches, "Reopening the cached drawing does not start a second wave or run");
+  assert.equal(fs.readdirSync(inbox).some(name => name.endsWith(".request.json")), false);
+  assert.equal(await evaluate('document.querySelector("[data-workflow-action=saved-result]").textContent'), "查看上次结果");
+  await click("saved-result");
+  assert.equal((await screen()).step, "result");
+  assert.equal(await evaluate("WorkflowUI.state.currentId"), savedId);
+  assert.ok((await evaluate("Object.keys(overlay.results)")).length, "The existing result can still be displayed on demand");
+  assert.equal(engineLaunches(), launches);
+  assert.equal(fs.readFileSync(workspaceFile, "utf8"), savedWorkspace, "Import and result viewing preserve the archive");
+  await evaluate('document.getElementById("btn-parameter-research").onclick()');
+  await evaluate('document.getElementById("research-retry").onclick()');
+  const failedId = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
+  assert.notEqual(failedId, id);
   const failedMonitor = await monitorFor(failedId);
   const failedClaim = command(failedMonitor, failedId, "Claim");
   assert.equal(failedClaim.result, "CLAIMED");
   command(failedMonitor, failedId, "Progress", ["-ClaimId", failedClaim.claim_id,
     "-Stage", "error", "-Message", "Synthetic lookup failure"]);
-  await until(() => evaluate('WorkflowUI.state.automatic?.phase === "paused"'));
-  assert.match(await evaluate("WorkflowUI.state.automatic.message"), /Synthetic lookup failure/);
+  await until(() => evaluate('document.querySelector("[data-workflow-action=retry]")'));
+  assert.match(await evaluate("WorkflowUI.state.backendStatus.message"), /Synthetic lookup failure/);
   assert.equal(await progressText("research"), "", "A paused lookup must not keep showing an active progress line");
   assert.equal(await evaluate('document.getElementById("btn-auto-assess").disabled'), false,
-    "A failed lookup must not permanently disable automatic assessment");
-  await evaluate('document.getElementById("btn-auto-assess").onclick()');
-  await until(() => evaluate('WorkflowUI.state.automatic?.phase === "researching"'));
-  const retryId = await evaluate("WorkflowUI.state.automatic.waitingId");
+    "A failed lookup must not disable analysis");
+  await evaluate('document.getElementById("research-close").click()');
+  await click("retry");
+  const retryId = await evaluate("WorkflowUI.state.workspace.enrichment.job.id");
   assert.notEqual(retryId, failedId);
   const retry = JSON.parse(fs.readFileSync(path.join(inbox, retryId + ".request.json"), "utf8"));
+  assert.doesNotMatch(JSON.stringify(retry.groups), /private-specification|local_pdf|0\.12/);
   const retryMonitor = await monitorFor(retryId);
   const retryClaim = command(retryMonitor, retryId, "Claim");
   assert.equal(retryClaim.result, "CLAIMED");
@@ -664,12 +784,12 @@ module.exports = async function verifyAutomaticAssessment(win, root) {
       id: group.id, candidates: [], missing: group.missing, notes: "Synthetic no-new-data result",
     })),
   }));
-  await until(() => evaluate('WorkflowUI.state.workspace.enrichment.job.status === "complete" && WorkflowUI.state.automatic?.phase === "paused"'));
-  assert.match(await evaluate("WorkflowUI.state.automatic.message"), /输入已改变/);
+  await until(() => evaluate('WorkflowUI.state.workspace.enrichment.job.status === "complete"'));
   assert.equal(await evaluate('document.getElementById("analysis-mode").value'), "strict",
     "Late lookup results must not restore the old selected analysis mode");
   assert.equal(await evaluate("JSON.stringify(WorkflowUI.state.workspace.runs)"), savedRuns,
     "Failed lookups and unchanged cached estimates must not create spurious numeric rounds");
+  assert.equal(engineLaunches(), launches, "Failure, retry, and late successful lookup do not invoke the numerical engine");
   assert.equal(fs.readFileSync(file, "utf8"), savedExtraction);
   console.log("AUTOMATIC_ASSESSMENT_OK");
 };

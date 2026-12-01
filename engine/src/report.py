@@ -33,9 +33,23 @@ def render(extraction: Extraction, results: dict[str, list[TPResult]],
         w(extraction.analysis_note)
 
     block_map = {b.id: b for b in extraction.blocks}
+    ideal_outputs = getattr(results, "ideal_outputs", {})
+    if ideal_outputs:
+        w("\n## 理想直通试算（非正式 WCCA 结果）")
+        for output in ideal_outputs.values():
+            w(f"- {output['net']}：{output['min_v']:g}～{output['max_v']:g} V")
+            for note in output["assumptions"]:
+                w(f"  - {note}")
+    rail_outputs = getattr(results, "rail_outputs", {})
+    if rail_outputs:
+        w("\n## 固定隔离 DC/DC 模块稳态输出（非测试点）")
+        for bid, output in rail_outputs.items():
+            w(f"- {block_map[bid].name} / {output['net']}：{output['min_v']:g}～{output['max_v']:g} V")
+            for note in output["assumptions"]:
+                w(f"  - {note}")
     all_warnings: list[str] = []
     issues = getattr(results, "issues", [])
-    unavailable = {issue.block_id for issue in issues}
+    unavailable = {issue.block_id for issue in issues if issue.scope != "test_point"}
     if issues:
         w("\n## 缺项与不可计算项\n")
         w("本报告为不完整分析：仅信息充分且不依赖缺项的支路提供数值；以下项目未生成电压结果，不能视为通过。")
@@ -44,9 +58,9 @@ def render(extraction: Extraction, results: dict[str, list[TPResult]],
             if not issue.block_id:
                 w(f"- 本次图纸 [{issue.code}]；{issue.reason}")
                 continue
-            block = block_map[issue.block_id]
+            block = block_map.get(issue.block_id)
             source = source_names.get(issue.source_id, issue.source_id)
-            w(f"- {issue.block_id} ({block.name}) [{issue.code}]；原图: {source}；"
+            w(f"- {issue.block_id} ({block.name if block else '直通试算阶段'}) [{issue.code}]；原图: {source}；"
               f"受影响 TP: {', '.join(issue.test_points) or '无 TP，影响下游供电'}；{issue.reason}")
 
     for bid, tp_results in results.items():
@@ -57,6 +71,8 @@ def render(extraction: Extraction, results: dict[str, list[TPResult]],
         if extraction.sources:
             w(f"- 所在原图: {block.source_id} ({source_names[block.source_id]})")
             for r in tp_results:
+                for note in r.assumptions:
+                    w(f"- {r.tp_id} 试算条件：{note}")
                 w(f"- TP 来源: {r.tp_id} → {r.source_id} ({source_names[r.source_id]}; 模块 {bid})")
         w("| TP | 网络 | 标称(V) | EVA min(V) | EVA max(V) | EVA误差 | "
           "RSS min(V) | RSS max(V) |")

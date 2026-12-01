@@ -50,6 +50,7 @@ class CircuitBlock:
     source_id: str = ""
     board_id: str = ""
     parameter_sources: dict = field(default_factory=dict)
+    fixed_dc_dc: dict | None = None
 
 
 @dataclass
@@ -67,6 +68,8 @@ class Extraction:
     analysis_note: str = ""
     input_reference: str = ""
     parameter_workflow: bool = False
+    ideal_pass_trial: dict | None = None
+    operating_input_limits: list[dict] = field(default_factory=list)
 
     # ---------- 序列化 ----------
     def save(self, path: str | Path) -> None:
@@ -98,6 +101,8 @@ class Extraction:
             analysis_note=data.get("analysis_note", ""),
             input_reference=data.get("input_reference", ""),
             parameter_workflow=data.get("parameter_workflow", False),
+            ideal_pass_trial=data.get("ideal_pass_trial"),
+            operating_input_limits=data.get("operating_input_limits", []),
         )
 
 
@@ -124,6 +129,8 @@ class AnalysisResults(dict[str, list["TPResult"]]):
         super().__init__()
         self.issues: list[AnalysisIssue] = []
         self.supply_graph: dict = {}
+        self.ideal_outputs: dict = {}
+        self.rail_outputs: dict = {}
 
 
 class AnalysisUnavailable(ValueError):
@@ -160,9 +167,21 @@ def verified_condition(source: dict | None, values: dict) -> bool:
     return True
 
 
+def local_pdf_evidence(source: dict, part: str, key: str | None) -> bool:
+    digest = source.get("document_sha256")
+    page, quote = source.get("page"), source.get("quote")
+    return (source.get("kind") == "datasheet" and source.get("verified") is True and
+            source.get("limit_type") == "guaranteed" and
+            isinstance(digest, str) and len(digest) == 64 and all(char in "0123456789abcdef" for char in digest) and
+            type(page) is int and page > 0 and isinstance(quote, str) and bool(quote.strip()) and
+            (key is None or key == source.get("parameter_key")) and bool(part.strip()) and
+            str(source.get("matched_part", "")).strip().upper() == part.strip().upper())
+
+
 def source_validation_issues(source: dict | None, part: str, temp_min: float, temp_max: float,
                             load_a: float | None = None, input_rail=None,
-                            requires_load: bool = False, requires_input: bool = False) -> list[dict]:
+                            requires_load: bool = False, requires_input: bool = False, *,
+                            key: str | None = None) -> list[dict]:
     if not isinstance(source, dict):
         return [{"code": "source_missing", "message": "未记录该数值的资料来源"}]
     issues = []
@@ -174,12 +193,14 @@ def source_validation_issues(source: dict | None, part: str, temp_min: float, te
         issues.append({"code": "source_unverified", "message": "来源仍是候选、假设或未识别的来源类型"})
     if source.get("confidence") in {"assumed", "typical", "estimated", "unverified"} or source.get("limit_type") == "typical":
         issues.append({"code": "not_guaranteed", "message": "资料中的数值为典型值、估计值或未核实值，不是已确认保证值"})
-    if source.get("origin") not in {"online", "review"}:
+    origin = source.get("origin")
+    if origin not in {"online", "review", "local_pdf"}:
         return issues
+    if origin == "local_pdf" and not local_pdf_evidence(source, part, key):
+        issues.append({"code": "local_evidence_invalid", "message": "本地规格书缺少可追溯页码、对应字段或确认的型号和保证原文"})
     if source.get("limit_type") != "guaranteed":
         issues.append({"code": "guarantee_missing", "message": "所记录资料未提供已核实的保证值"})
-    if (source.get("origin") == "online" and source.get("condition_scope") != "full_operating_range" or
-            source.get("origin") == "review" and source.get("condition_scope") != "project_conditions"):
+    if source.get("condition_scope") != ("project_conditions" if origin == "review" else "full_operating_range"):
         issues.append({"code": "envelope_unverified", "message": "资料尚未核实为覆盖当前全部工况的保证规格"})
     if str(source.get("matched_part", "")).strip().upper() != part.strip().upper():
         issues.append({"code": "part_mismatch", "message": "资料对应型号与当前器件型号不一致",
@@ -189,7 +210,7 @@ def source_validation_issues(source: dict | None, part: str, temp_min: float, te
     if not all(finite(value) for value in [minimum, maximum, temp_min, temp_max]) or not minimum <= temp_min <= temp_max <= maximum:
         issues.append({"code": "temperature_uncovered", "message": "资料未覆盖当前分析温度范围",
                        "actual": [temp_min, temp_max], "documented": [minimum, maximum], "unit": "C"})
-    if requires_load:
+    if requires_load or origin == "local_pdf" and "load_min_a" in source:
         low, high = source.get("load_min_a"), source.get("load_max_a")
         if not all(finite(value) for value in [low, high, load_a]) or not low <= load_a <= high:
             issues.append({"code": "load_uncovered", "message": "资料未覆盖当前负载电流",
@@ -205,8 +226,9 @@ def source_validation_issues(source: dict | None, part: str, temp_min: float, te
 
 def source_covers_conditions(source: dict | None, part: str, temp_min: float, temp_max: float,
                              load_a: float | None = None, input_rail=None,
-                             requires_load: bool = False, requires_input: bool = False) -> bool:
-    return not source_validation_issues(source, part, temp_min, temp_max, load_a, input_rail, requires_load, requires_input)
+                             requires_load: bool = False, requires_input: bool = False, *,
+                             key: str | None = None) -> bool:
+    return not source_validation_issues(source, part, temp_min, temp_max, load_a, input_rail, requires_load, requires_input, key=key)
 
 
 def reference_source_reason(source: dict | None, part: str, key: str,
@@ -249,7 +271,7 @@ def parameter_unavailable(component: Component, key: str, value, temp_min: float
         reason = f"器件 {component.ref} 的 {name} 不是有效的有限数值"
     else:
         checks = source_validation_issues(source, component.part, temp_min, temp_max,
-                                          load_a, input_rail, requires_load, requires_input)
+                                          load_a, input_rail, requires_load, requires_input, key=key)
         applicability = {"part_mismatch", "temperature_uncovered", "load_uncovered", "input_uncovered"}
         state = "source_inapplicable" if any(check["code"] in applicability for check in checks) else "source_unverified"
         reason = f"器件 {component.ref} 的 {name} 已填写 {value}，" + ("资料适用性待核对" if state == "source_inapplicable" else "来源待核实")

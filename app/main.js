@@ -12,6 +12,7 @@ const { VERSION: RECOGNITION_VERSION, prepareRecognition, savedRecognition, reco
 const { WorkspaceStore } = require("./workspace-store");
 const { listDrawingLibrary } = require("./drawing-library");
 const { ParameterResearch } = require("./parameter-enrichment");
+const { LocalDatasheets } = require("./local-datasheet");
 const { resolveRuntime, registerRuntime, seedComponentLibrary, appendRuntimeLog } = require("./runtime-layout");
 
 // 交付布局:软件根/ engine/ python/ data/;兼容开发期平铺布局(自动探测)
@@ -25,6 +26,7 @@ const runtime = resolveRuntime({
 });
 const DATA_ROOT = runtime.dataRoot;
 const workspaceStore = new WorkspaceStore(DATA_ROOT);
+const localDatasheets = new LocalDatasheets(workspaceStore);
 const EMBEDDED_PYTHON = path.join(ROOT, "python", "python.exe");
 const PYTHON = process.env.WCCA_PYTHON ||
   (fs.existsSync(EMBEDDED_PYTHON) ? EMBEDDED_PYTHON : "python");
@@ -169,7 +171,7 @@ function watchOutbox(win) {
         try {
           const model = JSON.parse(fs.readFileSync(full, "utf8"));
           logHandoffTiming(win.webContents, fp, false);
-          win.webContents.send("log", `[识别] 已收到电路模型：${model.blocks?.length || 0} 个计算模块、${model.inventory?.length || 0} 个独立器件；正在加载首次分析\n`);
+          win.webContents.send("log", `[识别] 已收到电路模型：${model.blocks?.length || 0} 个计算模块、${model.inventory?.length || 0} 个独立器件；已进入资料准备\n`);
         } catch (error) { win.webContents.send("log", `[识别] 电路模型无法读取：${error.message}\n`); }
         win.webContents.send("outbox-json", full);
       }
@@ -394,6 +396,26 @@ ipcMain.handle("workspace-research", (_event, jsonPath, revision, conditions, fo
   }
 });
 ipcMain.handle("workspace-research-approve", (_event, jsonPath, revision, selections) => parameterResearch.approve(jsonPath, revision, selections));
+ipcMain.handle("workspace-research-skip", (_event, file, id) => parameterResearch.skip(file, id));
+ipcMain.handle("workspace-local-datasheet-attach", async (event, file, revision, device) => {
+  workspaceStore.directory(file);
+  const { canceled, filePaths } = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+    title: "选择此器件的本地规格书", properties: ["openFile"], filters: [{ name: "PDF 规格书", extensions: ["pdf"] }],
+  });
+  if (canceled) return null;
+  if (shuttingDown || event.sender.isDestroyed()) throw new Error("本次读取已取消");
+  const controller = new AbortController();
+  const abort = () => controller.abort(new Error("本次读取已取消"));
+  event.sender.once("destroyed", abort);
+  try { return await localDatasheets.attach(file, revision, device, filePaths[0], controller.signal); }
+  finally { event.sender.removeListener("destroyed", abort); }
+});
+ipcMain.handle("workspace-local-datasheet-approve", (_event, file, revision, device, digest, rows) =>
+  localDatasheets.approve(file, revision, device, digest, rows));
+ipcMain.handle("workspace-local-datasheet-open", async (_event, file, device, digest) => {
+  const failure = await shell.openPath(localDatasheets.open(file, device, digest));
+  if (failure) throw new Error(`无法打开本地规格书：${failure}`);
+});
 ipcMain.handle("workspace-documents", (_event, file) => { workspaceStore.directory(file); return parameterResearch.documents.list(file); });
 ipcMain.handle("workspace-document-cancel", (_event, file, id) => { workspaceStore.directory(file); return parameterResearch.documents.cancel(file, id); });
 ipcMain.handle("workspace-document-retry", (_event, file, id) => { workspaceStore.directory(file); return parameterResearch.documents.retry(file, id); });
@@ -408,7 +430,6 @@ ipcMain.handle("workspace-research-source", async (_event, jsonPath, groupId, ca
 ipcMain.handle("workspace-report", (_event, jsonPath, runId) => workspaceStore.report(jsonPath, runId));
 ipcMain.handle("workspace-deliver", (event, jsonPath, snapshotId) => {
   if (shuttingDown || event.sender.isDestroyed()) throw new Error("本次评估已取消");
-  if (workspaceStore.pendingAssessment(jsonPath, snapshotId)) connection.assertConnected();
   return workspaceStore.deliver(jsonPath, snapshotId);
 });
 ipcMain.handle("workspace-export-report", async (event, jsonPath, snapshotId) => {
@@ -432,7 +453,7 @@ ipcMain.handle("workspace-analyze", async (event, jsonPath, revision, settings, 
     const trialTemperature = run.trial?.temperature;
     const effective = trialTemperature ? { ...run.settings, ...trialTemperature.values,
       conditionSources: { ...run.settings.conditionSources, temperature: trialTemperature } } : run.settings;
-    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", ...paramArgs(effective),
+    const args = ["analyze", "--json", inputPath, "--out", outputPath, "--results-only", "--partial-branches", ...paramArgs(effective),
       "--condition-sources", JSON.stringify(effective.conditionSources)];
     if (run.settings.mode === "strict") args.push("--strict");
     if (run.settings.mode === "automatic") args.push("--qualified");
@@ -532,7 +553,8 @@ function submitImageTask(imagePath, origin = {}, localHint, modern = false) {
   const bytes = fs.readFileSync(imagePath);
   const digest = crypto.createHash("sha256").update(bytes).digest("hex");
   const imageFp = digest.slice(0, 12);
-  const scope = origin.doc_fp ? `${origin.doc_fp}:${origin.page_no}:${digest}` : digest;
+  const scope = origin.doc_fp ? `${origin.doc_fp}:${origin.page_no}:${digest}` +
+    (origin.upstream_unresolved ? `:${JSON.stringify(origin.upstream_unresolved)}` : "") : digest;
   const slot = modern ? recognitionSlot(DATA_ROOT, scope) : null;
   const fp = slot?.fingerprint || imageFp;
   const dstImage = path.join(INBOX, fp + ".png");
@@ -569,7 +591,9 @@ function submitImageTask(imagePath, origin = {}, localHint, modern = false) {
     const size = nativeImage.createFromBuffer(bytes).getSize();
     if (!size.width || !size.height) throw new Error("无法读取电路图尺寸");
     const sources = [{ id: "single", file: "original.png", name: origin.doc_name
-      ? `${origin.doc_name} · 第 ${origin.page_no} 页` : path.basename(imagePath), purpose: "circuit", fingerprint: digest, ...size }];
+      ? `${origin.doc_name} · 第 ${origin.page_no} 页` : path.basename(imagePath), purpose: "circuit", fingerprint: digest, ...size,
+      ...(origin.upstream_unresolved ? { pdf: { doc_fp: origin.doc_fp, page_no: origin.page_no,
+        name: origin.doc_name, upstream_unresolved: origin.upstream_unresolved } } : {}) }];
     recognition = prepareRecognition(archiveDir, sources, cropRecognition);
     fs.writeFileSync(path.join(archiveDir, "task.json"), JSON.stringify({
       schema_version: 1, recognition_version: RECOGNITION_VERSION, fingerprint: fp, sources, recognition,
@@ -621,6 +645,7 @@ ipcMain.handle("send-joint-to-copilot", (event, imagePaths, purposes) => {
   return publishJointTask(event, imagePaths, null, purposes);
 });
 
+const upstreamNoticeReasons = new Set(["ambiguous", "unavailable", "not_circuit", "limit", "prepare_failed"]);
 ipcMain.handle("send-sources-to-copilot", (event, sources) => {
   connection.assertConnected();
   if (!Array.isArray(sources) || !sources.length || sources.length > 500 || !sources.some(source => source.purpose === "circuit")) {
@@ -631,6 +656,16 @@ ipcMain.handle("send-sources-to-copilot", (event, sources) => {
     if (source.pdf) {
       validatePdfPage(source.pdf.doc_fp, source.pdf.page_no);
       if (path.resolve(source.imagePath) !== path.resolve(PDF_PAGES, source.pdf.doc_fp, `page-${source.pdf.page_no}.png`)) throw new Error("PDF 来源路径与页身份不一致");
+      const followed = source.pdf.upstream_reference;
+      if (followed !== undefined && (source.purpose !== "circuit" || !followed ||
+          !Number.isSafeInteger(followed.from_page_no) || followed.from_page_no === source.pdf.page_no ||
+          typeof followed.reference !== "string" || !followed.reference.trim() || followed.reference.length > 120 ||
+          !sources.some(other => other.purpose === "circuit" && other.pdf?.doc_fp === source.pdf.doc_fp &&
+            other.pdf.page_no === followed.from_page_no))) throw new Error("自动补看页缺少同一 PDF 的引用来源");
+      const unresolved = source.pdf.upstream_unresolved;
+      if (unresolved !== undefined && (source.purpose !== "circuit" || !Array.isArray(unresolved) || unresolved.length > 32 ||
+          unresolved.some(item => typeof item?.reference !== "string" || !item.reference.trim() || item.reference.length > 120 ||
+            !upstreamNoticeReasons.has(item.reason)))) throw new Error("PDF 上游页提示不属于本次有效来源");
     }
   }
   if (sources.length === 1) {
@@ -638,6 +673,7 @@ ipcMain.handle("send-sources-to-copilot", (event, sources) => {
     const document = source.pdf && pdfDocuments.get(source.pdf.doc_fp);
     const origin = source.pdf ? {
       doc_fp: source.pdf.doc_fp, page_no: source.pdf.page_no, doc_name: document?.name || source.pdf.name,
+      ...(source.pdf.upstream_unresolved?.length ? { upstream_unresolved: source.pdf.upstream_unresolved } : {}),
       ...(document ? { source_path: `${document.path}#page=${source.pdf.page_no}` } : {}),
     } : {};
     const result = submitImageTask(source.imagePath, origin, source.localHint, true);

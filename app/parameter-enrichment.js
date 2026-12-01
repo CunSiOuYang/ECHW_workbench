@@ -2,14 +2,27 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { components, properties, calculationProperties, sameData, sameSettings, latestAssessmentSnapshot,
-  assessmentRevision } = require("./component-workspace");
+  assessmentRevision, conditionConfirmed, effectiveExtraction, hasPowerModel } = require("./component-workspace");
 const { DatasheetCache, documentUrl } = require("./datasheet-cache");
 
 const clone = value => JSON.parse(JSON.stringify(value));
 const normalize = value => String(value || "").trim().toUpperCase().replace(/\s+/g, " ");
 const digest = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 12);
-const loadSensitiveKeys = new Set(["acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "dcr_ohm", "vf_min", "vf_max"]);
-const powerKinds = new Set(["buck_adj", "ldo_fixed", "charge_pump_inverter"]);
+const fixedConverter = "isolated_dc_dc_fixed";
+const fixedOutputKeys = new Set(["vout_min_v", "vout_max_v"]);
+const fixedEnableWirings = new Set(["no_pin", "open", "input_return", "input_positive"]);
+const fixedModes = new Set(["default", "select_low", "select_high"]);
+const loadSensitiveKeys = new Set(["acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "dcr_ohm", "vf_min", "vf_max",
+  ...fixedOutputKeys]);
+const orderedRange = (low, high, floor) => Number.isFinite(low) && Number.isFinite(high) && floor <= low && low <= high;
+function fixedEnvelope(source) {
+  return source?.spec_kind === "fixed_output_envelope" &&
+    ["full_operating_range", "bounded_operating_range"].includes(source.condition_scope) &&
+    source.temperature_basis === "ambient" && fixedEnableWirings.has(source.enable_wiring) && fixedModes.has(source.output_mode) &&
+    orderedRange(source.vin_min_v, source.vin_max_v, 0) && source.vin_min_v > 0 &&
+    orderedRange(source.load_min_a, source.load_max_a, 0) &&
+    orderedRange(source.temp_min, source.temp_max, -273.15);
+}
 function validSource(source, conditions = {}, operating = {}) {
   const load = Number.isFinite(operating.load_a) ? operating.load_a : conditions.load_current_a;
   if (!source?.reference || source.verified === false ||
@@ -19,10 +32,14 @@ function validSource(source, conditions = {}, operating = {}) {
   if (source.origin !== "online") return true;
   if (source.limit_type !== "guaranteed" ||
       Object.hasOwn(operating, "part") && normalize(source.matched_part) !== normalize(operating.part)) return false;
+  if (operating.kind === fixedConverter && operating.parameter_key === "vout_nom")
+    return source.spec_kind === "nominal_rating" && source.official === true && source.verified === true && fixedModes.has(source.output_mode);
+  if (operating.kind === fixedConverter && fixedOutputKeys.has(operating.parameter_key) && !fixedEnvelope(source)) return false;
   if (operating.parameter_key === "iout_max_a") return source.spec_kind === "rated_limit" &&
     source.official === true && source.verified === true && String(source.url || "").startsWith("https://") &&
     Boolean(source.revision && source.page && source.quote);
-  return source.condition_scope === "full_operating_range" &&
+  return (source.condition_scope === "full_operating_range" ||
+      operating.kind === fixedConverter && fixedOutputKeys.has(operating.parameter_key) && fixedEnvelope(source)) &&
     Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) &&
     conditions.reference && source.temp_min <= conditions.temp_min && source.temp_max >= conditions.temp_max &&
     (!Object.hasOwn(operating, "part") || normalize(source.matched_part) === normalize(operating.part)) &&
@@ -35,7 +52,9 @@ const officialDomains = { MICROCHIP: ["microchip.com"], "TEXAS INSTRUMENTS": ["t
   "ANALOG DEVICES": ["analog.com"], ADI: ["analog.com"], ST: ["st.com"], STMICROELECTRONICS: ["st.com"],
   NXP: ["nxp.com"], ONSEMI: ["onsemi.com"], NEXPERIA: ["nexperia.com"], VISHAY: ["vishay.com"],
   YAGEO: ["yageo.com"], MURATA: ["murata.com"], PANASONIC: ["panasonic.com"], TDK: ["tdk.com"],
-  RENESAS: ["renesas.com"], INFINEON: ["infineon.com"], ROHM: ["rohm.com"], BOURNS: ["bourns.com"] };
+  RENESAS: ["renesas.com"], INFINEON: ["infineon.com"], ROHM: ["rohm.com"], BOURNS: ["bourns.com"],
+  CINCON: ["cincon.com"], "CINCON ELECTRONICS": ["cincon.com"], RECOM: ["recom-power.com"],
+  "TRACO POWER": ["tracopower.com"] };
 
 function stoppedBranches(assessment) {
   const issues = assessment?.results?._issues || [];
@@ -69,17 +88,23 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
   const assessment = preflight || latestAssessmentSnapshot(workspace);
   const sameRevision = assessmentRevision(workspace, assessment) === workspace.revision;
   const stopped = stoppedBranches(preflight);
+  const model = scope.preparation ? effectiveExtraction(workspace) : null;
+  const blocks = new Map((model?.blocks || []).map(block => [block.id, block]));
+  const baselineBlocks = new Map((workspace.baseline.blocks || []).map(block => [block.id, block]));
+  const external = new Map((model?.external_inputs || []).map(input => [input.block_id, input]));
   for (const device of devices) {
     if (scope.device_id && device.id !== scope.device_id || scope.fields && !scope.fields.has(device.id)) continue;
     const fields = calculationProperties(workspace, device.id).filter(field => field.engine && field.type === "number" &&
       (!field.optional || conditions.assessment_mode === "automatic" ||
         conditions.include_operating_limits === true || scope.key === field.key));
     const allFields = properties(workspace, device.id);
-    const part = allFields.find(field => field.key === "part")?.value || "";
+    const partField = allFields.find(field => field.key === "part");
+    const part = scope.preparation && partField?.conflict ? "" : partField?.value || "";
     const kind = allFields.find(field => field.key === "kind")?.value;
-    const nominalOnly = preflight && kind === "resistor" && !normalize(part) &&
+    const nominalOnly = (preflight || scope.preparation) && kind === "resistor" && !normalize(part) &&
       Number.isFinite(allFields.find(field => field.key === "value")?.value);
     if (nominalOnly) continue;
+    if (scope.preparation && allFields.find(field => field.key === "fitted")?.value === false) continue;
     const voltageIrrelevant = device.members.length && device.members.every(member => stopped.has(member.block_id));
     const singleBlock = new Set(device.members.map(member => member.block_id)).size === 1;
     const diagnosed = sameRevision && singleBlock && (!scope.assessment || preflight) ? (assessment.results?._issues || [])
@@ -87,16 +112,28 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
         device.members.some(member => member.block_id === issue.block_id))
       .flatMap(issue => issue.parameter_diagnostics || []).find(detail =>
         detail.conditions?.temp_min === conditions.temp_min && detail.conditions.temp_max === conditions.temp_max)?.conditions : null;
-    const operating = { ...diagnosed, part };
+    const memberBlocks = [...new Set(device.members.map(member => member.block_id).filter(Boolean))];
+    const block = memberBlocks.length === 1 && blocks.get(memberBlocks[0]);
+    const setup = kind === fixedConverter && memberBlocks.length === 1 && baselineBlocks.get(memberBlocks[0])?.fixed_dc_dc;
+    const input = block && external.get(block.id);
+    const context = model ? {
+      ...(input && conditionConfirmed(input.source, { nominal: input.nominal, tolerance: input.tolerance })
+        ? { input_min_v: input.nominal - Math.abs(input.nominal) * input.tolerance,
+          input_max_v: input.nominal + Math.abs(input.nominal) * input.tolerance } : {}),
+      ...(block && conditionConfirmed(block.parameter_sources?.load_current_a, { load: block.load_current_a })
+        ? { load_a: block.load_current_a } : {}),
+    } : diagnosed;
+    const operating = { ...context, part, kind };
     const sourced = field => validSource(field.source, conditions, { ...operating,
       parameter_key: field.key,
-      requires_load: loadSensitiveKeys.has(field.key), requires_input: powerKinds.has(kind) });
+      requires_load: loadSensitiveKeys.has(field.key), requires_input: hasPowerModel(kind) });
     const missing = fields.filter(field => (!scope.key || scope.key === field.key) &&
       (!voltageIrrelevant || field.key === "iout_max_a") &&
       (!scope.fields || scope.fields.get(device.id).has(field.key)) &&
       !(field.value === null && !field.conflict && conditions.reference &&
       ["tol", "tcr_ppm", "aging"].includes(field.key) && Number.isFinite(conditions.bulk?.[field.key]) &&
       conditions.bulk[field.key] >= 0 && (field.key === "tcr_ppm" || conditions.bulk[field.key] < 1)) &&
+      field.source?.origin !== "local_pdf" &&
       !Object.hasOwn(workspace.overrides[device.id] || {}, field.key) &&
       !workspace.enrichment?.reset_fields?.[device.id]?.includes(field.key) &&
       (field.value === null || field.conflict || !sourced(field)));
@@ -111,8 +148,10 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
     const identity = { part, manufacturer, package: packageName,
       kind,
       description: String(row?.description || device.members[0]?.component.description || "").slice(0, 400),
-      known: Object.fromEntries(fields.filter(field => field.value !== null && !field.conflict && sourced(field))
+      known: Object.fromEntries(fields.filter(field => field.value !== null && !field.conflict &&
+        field.source?.origin !== "local_pdf" && sourced(field))
         .map(field => [field.key, field.value])), required, conditions: queryConditions };
+    if (setup) identity.configuration = { enable_wiring: setup.enable_wiring, output_mode: setup.output_mode };
     identity.search_terms = [manufacturer, part, identity.kind, packageName,
       ...Object.entries(identity.known).map(([key, value]) => `${value} ${required.find(field => field.key === key)?.unit || ""}`)].filter(Boolean);
     const cacheId = digest(identity);
@@ -121,7 +160,7 @@ function buildQueries(workspace, conditions = {}, scope = {}) {
     if (!groups.has(groupKey)) groups.set(groupKey, { id: cacheId, cache_id: cacheId, ...identity, missing: [], targets: [], refs: [], operating_contexts: {} });
     const query = groups.get(groupKey);
     query.targets.push(device.id); query.refs.push(device.ref);
-    if (diagnosed) query.operating_contexts[device.id] = clone(diagnosed);
+    if (context && Object.keys(context).length) query.operating_contexts[device.id] = clone(context);
     query.missing = Array.from(new Set([...query.missing, ...missing.map(field => field.key)]));
   }
   return Array.from(groups.values()).map(query => scope.device_id || scope.fields || preflight
@@ -150,7 +189,7 @@ function officialEvidence(source, manufacturer) {
   return (officialDomains[normalize(manufacturer)] || []).some(domain => url.hostname === domain || url.hostname.endsWith("." + domain));
 }
 
-function validateCandidate(query, candidate) {
+function validateCandidate(query, candidate, { preparation = false } = {}) {
   if (!candidate || typeof candidate.part !== "string" || !candidate.part.trim() ||
       typeof candidate.manufacturer !== "string" || !candidate.manufacturer.trim()) throw new Error("候选需有厂家和型号");
   const parameters = {};
@@ -168,11 +207,22 @@ function validateCandidate(query, candidate) {
     const source = provided.source || {};
     const official = officialEvidence(source, candidate.manufacturer);
     const conditions = query.conditions || {};
-    const power = powerKinds.has(query.kind);
+    const power = hasPowerModel(query.kind);
+    const fixedBound = query.kind === fixedConverter && fixedOutputKeys.has(key);
+    const fixedNominal = query.kind === fixedConverter && key === "vout_nom";
+    if ((fixedBound || fixedNominal) && (value <= 0 || !Number.isInteger(source.page) || source.page <= 0 ||
+        provided.limit_type !== "guaranteed" ||
+        (fixedBound ? !fixedEnvelope(source) : source.spec_kind !== "nominal_rating" || !fixedModes.has(source.output_mode))))
+      throw new Error("隔离 DC/DC 只接受原厂明确的标称值或覆盖完整工况的稳态输出保证限值: " + key);
+    if ((fixedBound || fixedNominal) && fixedModes.has(query.configuration?.output_mode) &&
+          source.output_mode !== query.configuration.output_mode ||
+        fixedBound && fixedEnableWirings.has(query.configuration?.enable_wiring) &&
+          source.enable_wiring !== query.configuration.enable_wiring)
+      throw new Error("隔离 DC/DC 规格不适用于本图的控制接法或输出设定: " + key);
     const loadSensitive = loadSensitiveKeys.has(key);
     const operating = query.targets.map(target => query.operating_contexts?.[target] || {});
     const inputCovered = !power || Number.isFinite(source.vin_min_v) && Number.isFinite(source.vin_max_v) &&
-      source.vin_min_v < source.vin_max_v && operating.every(context =>
+      (fixedBound ? source.vin_min_v <= source.vin_max_v : source.vin_min_v < source.vin_max_v) && operating.every(context =>
         context.input_min_v == null && context.input_max_v == null ||
         Number.isFinite(context.input_min_v) && Number.isFinite(context.input_max_v) &&
         source.vin_min_v <= context.input_min_v && context.input_max_v <= source.vin_max_v);
@@ -183,23 +233,35 @@ function validateCandidate(query, candidate) {
     });
     const lifeCovered = key !== "aging" || Number.isFinite(conditions.service_life_years) && Number.isFinite(source.service_life_years) && source.service_life_years >= conditions.service_life_years;
     const rated = key === "iout_max_a" && source.spec_kind === "rated_limit";
-    const covered = rated || inputCovered && loadCovered && lifeCovered && Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) && conditions.reference &&
+    const covered = rated || fixedNominal || inputCovered && loadCovered && lifeCovered && Number.isFinite(conditions.temp_min) && Number.isFinite(conditions.temp_max) && conditions.reference &&
       Number.isFinite(source.temp_min) && Number.isFinite(source.temp_max) &&
       source.temp_min <= conditions.temp_min && source.temp_max >= conditions.temp_max &&
-      source.condition_scope === "full_operating_range";
+      (source.condition_scope === "full_operating_range" || fixedBound && fixedEnvelope(source));
     if (key === "iout_max_a" && (!rated || value <= 0)) throw new Error("额定输出电流必须是资料明确列出的额定上限，不能使用参数测试电流");
-    const guaranteed = provided.limit_type === "guaranteed" && official && covered && !["assumed", "typical", "unverified"].includes(source.confidence);
+    const documented = provided.limit_type === "guaranteed" && official &&
+      !["assumed", "typical", "estimated", "unverified"].includes(source.confidence);
+    const guaranteed = documented && covered;
+    const range = (low, high) => Number.isFinite(low) && Number.isFinite(high) && low < high;
+    // Verify a prefetched envelope as a document fact; Python still checks the actual calculation conditions.
+    const verifiedEnvelope = fixedBound && identityMatches && documented || preparation && identityMatches && documented && key !== "aging" &&
+      source.condition_scope === "full_operating_range" && range(source.temp_min, source.temp_max) &&
+      (!power || range(source.vin_min_v, source.vin_max_v)) &&
+      (!loadSensitive || range(source.load_min_a, source.load_max_a));
     if (!guaranteed) reasons.push(key + " 的保证范围或工况需要确认");
     if (query.known[key] !== undefined && query.known[key] !== value) reasons.push(key + " 与已有规格冲突");
     parameters[key] = { value, source: { ...clone(source), kind: "datasheet", reference: `${source.url} · ${source.revision} · p.${source.page}`,
-      limit_type: provided.limit_type, verified: guaranteed, origin: "online",
+      limit_type: provided.limit_type, verified: guaranteed || verifiedEnvelope, origin: "online",
       matched_part: candidate.part, manufacturer: candidate.manufacturer, model_kind: query.kind,
       official, conditions_covered: Boolean(covered), load_sensitive: loadSensitive, input_sensitive: power } };
   }
   const bounds = { ...query.known, ...Object.fromEntries(Object.entries(parameters).map(([key, parameter]) => [key, parameter.value])) };
-  for (const [minimum, maximum] of [["vref_min", "vref_max"], ["rout_min_ohm", "rout_max_ohm"], ["vf_min", "vf_max"]]) {
+  for (const [minimum, maximum] of [["vref_min", "vref_max"], ["rout_min_ohm", "rout_max_ohm"], ["vf_min", "vf_max"],
+    ["vout_min_v", "vout_max_v"]]) {
     if (bounds[minimum] !== undefined && bounds[maximum] !== undefined && bounds[minimum] > bounds[maximum]) throw new Error("联网参数上下限颠倒");
   }
+  if (query.kind === fixedConverter && Number.isFinite(bounds.vout_nom) &&
+      (bounds.vout_min_v > bounds.vout_nom || bounds.vout_max_v < bounds.vout_nom))
+    throw new Error("原厂输出上下限不包含本图所列标称值");
   if (!Object.keys(parameters).length) reasons.push("未找到可补充的计算参数");
   return { ...clone(candidate), parameters, automatic: reasons.length === 0,
     automatic_import: identityMatches && Object.keys(parameters).length > 0 &&
@@ -218,11 +280,12 @@ function applyResult(workspace, query, candidate, confirmed = false) {
     const sourced = field => validSource(field.source, query.conditions, { ...query.operating_contexts?.[id],
       parameter_key: field.key,
       part: fields.find(field => field.key === "part")?.value,
+      kind: query.kind,
       requires_load: loadSensitiveKeys.has(field.key),
-      requires_input: powerKinds.has(fields.find(field => field.key === "kind")?.value) });
+      requires_input: hasPowerModel(query.kind) });
     for (const [key, value] of Object.entries(candidate.parameters)) {
       const current = fields.find(field => field.key === key);
-        if (!current || !query.missing.includes(key) || workspace.enrichment?.reset_fields?.[id]?.includes(key) ||
+        if (!current || current.source?.origin === "local_pdf" || !query.missing.includes(key) || workspace.enrichment?.reset_fields?.[id]?.includes(key) ||
             Object.hasOwn(workspace.overrides[id] || {}, key)) continue;
         if (confirmed && ["value", "vout_nom", "vref_nom"].includes(key) && current.value !== null &&
           sourced(current) && current.value !== value.value) throw new Error("候选标称值与已有规格不一致，请选择匹配器件");
@@ -286,7 +349,7 @@ function cacheCandidates(file, candidates) {
 }
 
 const factId = query => "part-" + digest([normalize(query.part), normalize(query.kind)]);
-const knownInputRange = query => !powerKinds.has(query.kind) || query.targets.every(target => {
+const knownInputRange = query => !hasPowerModel(query.kind) || query.targets.every(target => {
   const context = query.operating_contexts?.[target];
   return Number.isFinite(context?.input_min_v) && Number.isFinite(context?.input_max_v);
 });
@@ -473,6 +536,20 @@ class ParameterResearch {
       path.resolve(path.dirname(task.archive_file)) === path.resolve(directory) && fs.existsSync(path.join(this.inbox, task.fingerprint + ".request.json")));
   }
 
+  skip(file, id) {
+    const workspace = this.store.load(file);
+    const job = workspace.enrichment?.job;
+    if (typeof id !== "string" || !/^[0-9a-f]{12}$/.test(id) || job?.id !== id) throw new Error("本轮查询已变化");
+    if (job.status !== "queued") return workspace;
+    if (this.store.busy.has(this.store.directory(file))) throw new Error("本轮正在计算，暂不能变更资料查询");
+    fs.rmSync(path.join(this.inbox, id + ".request.json"), { force: true });
+    this.jobs.delete(id);
+    return this.store.updateEnrichment(file, workspace.revision, next => {
+      next.enrichment.job = { ...job, status: "skipped", notice: "已跳过本轮联网查询，未采用后续结果" };
+      return next;
+    }, false);
+  }
+
   submit(file, revision, conditions, force = false, selection = {}) {
     let workspace = this.store.load(file);
     if (workspace.revision !== revision) throw new Error("参数版本已变化");
@@ -480,7 +557,8 @@ class ParameterResearch {
     if (!current || current.state !== "open") throw new Error("请先连接当前 Copilot 对话");
     const previous = workspace.enrichment?.job;
     if (!selection || typeof selection !== "object" || Array.isArray(selection) ||
-        Object.keys(selection).some(key => !["device_id", "key", "group_ids", "failed_only", "assessment"].includes(key)) ||
+        Object.keys(selection).some(key => !["device_id", "key", "group_ids", "failed_only", "assessment", "preparation"].includes(key)) ||
+        selection.preparation !== undefined && (selection.preparation !== true || force || Object.keys(selection).length !== 1) ||
         selection.device_id !== undefined && (typeof selection.device_id !== "string" || !selection.device_id.trim()) ||
         selection.key !== undefined && (typeof selection.key !== "string" || !selection.key.trim()) ||
         selection.failed_only !== undefined && selection.failed_only !== true ||
@@ -491,6 +569,7 @@ class ParameterResearch {
           selection.group_ids.length > 200 || selection.group_ids.some(id => typeof id !== "string" || !/^[0-9a-f]{12}$/.test(id)) ||
           new Set(selection.group_ids).size !== selection.group_ids.length) ||
         (selection.device_id || selection.key) && (selection.group_ids || selection.failed_only)) throw new Error("补参查询范围无效");
+    if (selection.preparation && previous) return workspace;
     const monitorFile = path.join(this.inbox, ".status.json");
     const monitor = fs.existsSync(monitorFile) ? JSON.parse(fs.readFileSync(monitorFile, "utf8")) : null;
     const pending = previous?.status === "queued" && previous.session_id === current.session_id &&
@@ -633,13 +712,17 @@ class ParameterResearch {
           new Set(progress.completed_sources).size !== task.sources.length || progress.completed_sources.some(source => !task.sources.some(item => item.id === source)) ||
           !Array.isArray(payload.groups) || payload.groups.length > task.groups.length) throw new Error("联网结果不属于当前有效认领");
       const workspace = this.store.load(task.archive_file);
+      if (workspace.enrichment?.job?.id !== id || workspace.enrichment.job.status !== "queued") {
+        fs.rmSync(requestPath, { force: true });
+        this.jobs.delete(id); continue;
+      }
       const stale = workspace.revision !== task.base_revision;
       const groups = [];
       const evidence = [];
       for (const row of payload.groups) {
         const query = task.groups.find(group => group.id === row.id);
         if (!query || !Array.isArray(row.candidates) || row.candidates.length > 10 || groups.some(group => group.id === row.id)) throw new Error("联网候选组无效");
-        const candidates = row.candidates.map(candidate => validateCandidate(query, candidate));
+        const candidates = row.candidates.map(candidate => validateCandidate(query, candidate, { preparation: task.scope?.preparation === true }));
         const automatic = !stale && candidates.length === 1 && (candidates[0].automatic || candidates[0].automatic_import);
         if (row.missing !== undefined && (!Array.isArray(row.missing) || row.missing.some(key => typeof key !== "string" || !query.missing.includes(key)))) throw new Error("缺参清单超出本次查询范围");
         if (row.documented_absences !== undefined && (!Array.isArray(row.documented_absences) ||

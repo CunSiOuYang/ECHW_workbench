@@ -30,7 +30,29 @@ function documentUrl(value) {
   return url;
 }
 
-async function extractPdf(file) {
+function textLines(items) {
+  const lines = [];
+  let line = "", previous;
+  for (const item of items) {
+    if (typeof item.str !== "string") continue;
+    const [,, skew, scale, x, y] = item.transform;
+    if (previous && item.str && (Math.abs(y - previous.y) > 1 || x < previous.end - 1 ||
+        x - previous.end > Math.max(4, Math.abs(scale) * 0.75))) {
+      if (line.trim()) lines.push(line.trim());
+      line = "";
+    }
+    if (!skew) line += item.str;
+    previous = { y, end: x + item.width };
+    if (item.hasEOL) {
+      if (line.trim()) lines.push(line.trim());
+      line = ""; previous = null;
+    }
+  }
+  if (line.trim()) lines.push(line.trim());
+  return lines;
+}
+
+async function extractPdf(file, includeLines) {
   const pdfjs = require("pdfjs-dist/legacy/build/pdf.js");
   const document = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0,
     isEvalSupported: false, disableFontFace: true }).promise;
@@ -44,16 +66,16 @@ async function extractPdf(file) {
       const text = content.items.map(item => item.str).join(" ");
       length += Buffer.byteLength(text);
       if (length > 4 * 1024 * 1024) throw failure("PDF_LIMIT", "资料文本超过本次读取限制");
-      pages.push({ page: pageNo, text });
+      pages.push({ page: pageNo, text, ...(includeLines ? { lines: textLines(content.items) } : {}) });
       page.cleanup();
     }
     return { num_pages: document.numPages, pages };
   } finally { await document.destroy(); }
 }
 
-function parseDocument(file, signal, timeoutMs = 10000) {
+function parseDocument(file, signal, timeoutMs = 10000, { includeLines = false } = {}) {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(__filename, { workerData: { datasheet: file }, stdout: true, stderr: true,
+    const worker = new Worker(__filename, { workerData: { datasheet: file, includeLines }, stdout: true, stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 192 } });
     worker.stdout.resume(); worker.stderr.resume();
     let settled = false;
@@ -249,7 +271,7 @@ class DatasheetCache {
 }
 
 if (!isMainThread && workerData?.datasheet) {
-  extractPdf(workerData.datasheet).then(value => parentPort.postMessage(value), error =>
+  extractPdf(workerData.datasheet, workerData.includeLines).then(value => parentPort.postMessage(value), error =>
     parentPort.postMessage({ error: error.message, code: error.code }));
 }
 

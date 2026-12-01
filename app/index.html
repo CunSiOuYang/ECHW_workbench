@@ -39,7 +39,7 @@
     <div class="workbench-header workflow-control">
       <ol id="workbench-steps" aria-label="分析流程">
         <li data-step="import" aria-current="step"><span>1</span>导入图纸</li>
-        <li data-step="analysis"><span>2</span>分析</li>
+        <li data-step="analysis"><span>2</span>准备与分析</li>
         <li data-step="result"><span>3</span>看结果</li>
       </ol>
       <details id="workbench-tools">
@@ -50,7 +50,7 @@
             <h3>分析设置</h3>
             <div class="row">
               <button id="btn-module-conditions" class="ghost" disabled>项目条件</button>
-              <button id="btn-auto-assess" class="ghost" disabled>重新评估</button>
+              <button id="btn-auto-assess" class="ghost" disabled>开始分析</button>
               <button id="btn-reanalyze" class="ghost" disabled>仅计算一次</button>
               <button id="btn-generate-report" class="ghost" disabled>查看评估报告</button>
             </div>
@@ -167,11 +167,13 @@
       <section class="right">
         <div class="workflow-control" id="workflow-results">
           <div id="condition-overview" aria-live="polite"></div>
+          <div class="calculation-route-entry"><button id="btn-calculation-route" type="button" class="ghost" hidden>查看计算路线</button></div>
           <section id="assessment-delivery" class="hidden" aria-live="polite"></section>
           <details id="comparison-summary" class="comparison-summary" hidden>
             <summary id="comparison-summary-title"></summary>
             <div id="comparison-summary-content"></div>
           </details>
+          <div id="schematic-and-route"></div>
         </div>
         <div class="card report-card legacy-control">
           <h2>📋 WCCA 报告</h2>
@@ -219,10 +221,20 @@
         <section class="schematic-pane">
           <div class="schematic-header workflow-control">
             <h3 id="schematic-title" aria-live="polite"></h3>
-            <details id="schematic-modules" hidden>
-              <summary id="schematic-module-count">模块</summary>
-              <div id="schematic-module-list" class="schematic-module-list" aria-label="按电源支路定位"></div>
-            </details>
+            <div class="schematic-browsers">
+              <details id="schematic-modules" name="schematic-catalog" hidden>
+                <summary id="schematic-module-count">模块</summary>
+                <div id="schematic-module-list" class="schematic-module-list" aria-label="按电源支路定位"></div>
+              </details>
+              <details id="schematic-devices" name="schematic-catalog" hidden>
+                <summary id="schematic-device-count">器件</summary>
+                <div id="schematic-device-list" class="schematic-module-list" aria-label="按功能和器件类型定位"></div>
+              </details>
+              <details id="schematic-test-points" name="schematic-catalog" hidden>
+                <summary id="schematic-tp-count">TP</summary>
+                <div id="schematic-tp-list" class="schematic-module-list" aria-label="按原图测试点定位"></div>
+              </details>
+            </div>
           </div>
           <div class="overlay-canvas-wrapper"><canvas id="overlay-canvas"></canvas></div>
         </section>
@@ -284,6 +296,33 @@
   </div>
   </div><!-- /app-main -->
 
+  <div id="calculation-route-splitter" role="separator" aria-label="调整原理图与计算路线的大小" tabindex="0" hidden></div>
+  <section id="calculation-route-panel" aria-labelledby="calculation-route-title" hidden>
+    <header class="row"><h2 id="calculation-route-title">计算路线</h2>
+      <button id="calculation-route-close" type="button" class="icon-button ghost" aria-label="关闭计算路线">×</button>
+    </header>
+    <div class="row calculation-route-toolbar">
+      <label>想算 <select id="calculation-route-target"></select></label>
+      <span id="calculation-route-summary" class="muted" role="status"></span>
+    </div>
+    <nav id="calculation-route-blockers" aria-label="首要卡点" hidden></nav>
+    <nav id="calculation-route-inputs" aria-label="路线中的可登记输入" hidden></nav>
+    <div class="calculation-route-columns">
+      <section aria-labelledby="calculation-route-graph-title">
+        <h3 id="calculation-route-graph-title">目标路径与旁支</h3>
+        <p class="muted" id="calculation-route-legend"></p>
+        <div id="calculation-route-graph" tabindex="0" aria-label="供电路径图，可滚动查看更多环节"></div>
+      </section>
+      <section id="calculation-route-detail" aria-label="当前卡点和下一步"></section>
+    </div>
+    <p id="calculation-route-message" role="status"></p>
+    <footer class="row">
+      <span class="muted">缺项可留空，保存输入不会自动重算。</span>
+      <button id="calculation-route-discard" type="button" class="ghost" hidden>放弃未保存输入</button>
+      <button id="calculation-route-analyze" type="button">按现有资料分析</button>
+    </footer>
+  </section>
+
   <dialog id="analysis-conditions-dialog">
     <div class="row"><h2>分析条件</h2><span style="flex:1"></span><button id="analysis-conditions-close" class="icon-button ghost" title="关闭分析条件" aria-label="关闭分析条件"><i data-lucide="x"></i></button></div>
     <form id="analysis-conditions-form"></form>
@@ -330,7 +369,12 @@
         <button id="pdf-confirm">确定选择</button>
         <button id="pdf-close" class="ghost">取消</button>
       </div>
-      <p class="muted" style="margin:8px 16px">先用缩略图选页，确定后只准备所选页的高清图。回到主界面点击“开始分析”才会提交。</p>
+      <p class="muted" style="margin:8px 16px">选好页后点击「确定选择」。
+        <span class="workflow-control">提交时自动补看同一 PDF 内有明确引用的上游页。</span></p>
+      <details id="pdf-page-options" class="workflow-control">
+        <summary class="muted">更多选页设置</summary>
+        <p class="muted">仅在需要排除某页时，点该页的「不补看」。</p>
+      </details>
       <div id="pdf-grid" style="flex:1;overflow:auto;padding:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;align-content:start"></div>
     </div>
   </div>
@@ -346,7 +390,20 @@
     <div class="row"><button id="research-adopt"><i data-lucide="check"></i>采用已确认的候选</button><button id="research-retry" class="ghost"><i data-lucide="refresh-cw"></i>重新查找缺项</button></div>
     <p id="research-error" class="issue-warning" role="alert"></p>
   </dialog>
+  <dialog id="local-datasheet-dialog" aria-labelledby="local-datasheet-title">
+    <div class="row">
+      <h2 id="local-datasheet-title">本地规格书</h2><span style="flex:1"></span>
+      <form method="dialog"><button class="icon-button ghost" aria-label="关闭本地规格书"><i data-lucide="x"></i></button></form>
+    </div>
+    <p class="muted">PDF 仅保存在当前图纸档案。请对照原件核对型号、规格原文和适用条件；采用不会开始分析。</p>
+    <div class="row"><button id="local-datasheet-attach" class="ghost">选择本地 PDF…</button><button id="local-datasheet-open" class="ghost" hidden>打开 PDF 原件</button></div>
+    <p id="local-datasheet-status" class="muted" aria-live="polite"></p>
+    <div id="local-datasheet-rows"></div>
+    <div class="row"><button id="local-datasheet-adopt" disabled>采用所选规格</button></div>
+    <p id="local-datasheet-error" class="issue-warning" role="alert"></p>
+  </dialog>
   <script src="component-workspace.js"></script>
+  <script src="calculation-route.js"></script>
   <script src="pdf-evidence.js"></script>
   <script src="renderer.js"></script>
   <script src="workflow-ui.js"></script>

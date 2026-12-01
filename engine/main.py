@@ -54,7 +54,13 @@ def _write_results_json(report_path: str, results: dict, model: dict | None = No
     payload = {bid: [asdict(r) for r in tp_list] for bid, tp_list in results.items()}
     issues = getattr(results, "issues", [])
     payload["_issues"] = [asdict(issue) for issue in issues]
-    payload["_analysis_status"] = "unavailable" if not any(results.values()) else "partial" if issues else "complete"
+    ideal_outputs = getattr(results, "ideal_outputs", {})
+    if ideal_outputs:
+        payload["_ideal_outputs"] = ideal_outputs
+    rail_outputs = getattr(results, "rail_outputs", {})
+    if rail_outputs:
+        payload["_rail_outputs"] = rail_outputs
+    payload["_analysis_status"] = "partial" if ideal_outputs else "unavailable" if not (rail_outputs or any(results.values())) else "partial" if issues else "complete"
     payload["_supply_graph"] = getattr(results, "supply_graph", None)
     if model is not None:
         payload["_model"] = model
@@ -68,7 +74,7 @@ def cmd_analyze(args) -> None:
     settings = get_settings()
     _apply_overrides(settings.wcca, args)
     extraction = Extraction.load(args.json)
-    results = wcca_run(extraction, settings.wcca)
+    results = wcca_run(extraction, settings.wcca, allow_partial_branches=args.partial_branches)
     out = args.out or str(Path(args.json).parent / "wcca.md")
     model = json.loads(Path(args.json).read_text(encoding="utf-8"))
     _write_results_json(out, results, model, {
@@ -154,6 +160,7 @@ def main() -> None:
 
     p_an = sub.add_parser("analyze", help="对已提取的 JSON 做 WCCA")
     p_an.add_argument("--json", required=True)
+    p_an.add_argument("--partial-branches", action="store_true", help="只阻断供电关系待确认或冲突的支路，继续计算独立支路")
     add_wcca_args(p_an)
     p_an.set_defaults(fn=cmd_analyze)
 

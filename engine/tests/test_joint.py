@@ -54,7 +54,176 @@ def load(data):
         return Extraction.load(p)
 
 
+def fixed_converter():
+    part = "PDC-2412S"
+    proof = {
+        "kind": "datasheet", "reference": "fixture manufacturer p. 3", "verified": True, "origin": "online",
+        "official": True, "limit_type": "guaranteed", "spec_kind": "fixed_output_envelope",
+        "condition_scope": "full_operating_range", "model_kind": "isolated_dc_dc_fixed", "matched_part": part,
+        "manufacturer": "fixture", "url": "https://example.com/data.pdf", "page": 3, "revision": "A",
+        "quote": "Guaranteed regulated output 11.6 to 12.3 V",
+        "vin_min_v": 18, "vin_max_v": 36, "temp_min": -20, "temp_max": 70,
+        "load_min_a": 0.05, "load_max_a": 0.6, "temperature_basis": "ambient",
+        "enable_wiring": "input_return", "output_mode": "default",
+    }
+    return {
+        "id": "CONV", "name": "isolated supply", "source_id": "S1", "topology": "isolated_dc_dc_fixed",
+        "input_net": "SUPPLY", "output_net": "RADIO_V", "load_current_a": 0.2,
+        "fixed_dc_dc": {"part": part, "paired_ports": True, "enable_wiring": "input_return", "output_mode": "default"},
+        "parameter_sources": {"load_current_a": {"kind": "project", "reference": "fixture load",
+                                                 "verified": True, "values": {"load": 0.2}}},
+        "components": [{"ref": "PS9", "role": "regulator", "part": part,
+            "parameters": {"vout_nom": 12, "vout_min_v": 11.6, "vout_max_v": 12.3},
+            "parameter_sources": {"vout_nom": {"kind": "bom", "reference": "fixture part row"},
+                                  "vout_min_v": dict(proof), "vout_max_v": dict(proof)}}],
+        "test_points": [],
+    }
+
+
+class FixedIsolatedTests(unittest.TestCase):
+    def setUp(self):
+        self.data = model()
+        self.data["parameter_workflow"] = True
+        self.converter = fixed_converter()
+        self.data["blocks"] = [self.converter]
+        self.data["connections"] = []
+        self.input_values = {"nominal": 24, "tolerance": 0.1}
+        self.input_source = {"kind": "project", "reference": "fixture supply", "verified": True, "values": self.input_values}
+        self.data["external_inputs"] = [{"block_id": "CONV", **self.input_values, "source": self.input_source}]
+        self.cfg = WCCADefaults(strict=True, temp_min=0, temp_max=55, explicit_parameters={"temp_min", "temp_max"},
+            condition_sources={"temperature": {"kind": "project", "reference": "fixture ambient test",
+                                               "verified": True, "values": {"tempMin": 0, "tempMax": 55}}})
+
+    def evaluate(self):
+        return run(load(self.data), self.cfg, allow_partial_branches=True)
+
+    def test_documented_envelope_produces_a_rail_without_inventing_a_tp(self):
+        results = self.evaluate()
+        self.assertEqual(results.issues, [])
+        self.assertEqual(results["CONV"], [])
+        self.assertEqual(results.rail_outputs["CONV"], {"net": "RADIO_V", "source_id": "S1",
+            "nominal": 12, "min_v": 11.6, "max_v": 12.3, "assumptions": []})
+        self.assertIn("RADIO_V", render(load(self.data), results, self.cfg))
+
+    def test_ideal_input_provenance_reaches_the_module_output_and_passive_output(self):
+        self.cfg.allow_reference = True
+        self.data["external_inputs"] = []
+        self.data["ideal_pass_trial"] = {
+            "stages": [
+                {"id": "INPUT", "name": "input filter", "source_id": "S1",
+                 "input_net": "SOURCE", "output_net": "SUPPLY", "topology": "input_protection_filter"},
+                {"id": "OUTPUT", "name": "output filter", "source_id": "S1",
+                 "input_net": "RADIO_V", "output_net": "PORT", "topology": "output_emi_filter"},
+            ],
+            "inputs": [{"block_id": "INPUT", **self.input_values, "source": self.input_source}],
+            "links": [{"from": "INPUT", "to": "CONV", "return_evidence": "Input pair traced"},
+                      {"from": "CONV", "to": "OUTPUT", "return_evidence": "Output pair traced"}],
+        }
+        results = self.evaluate()
+        self.assertEqual(results.issues, [])
+        self.assertEqual((results.ideal_outputs["OUTPUT"]["min_v"], results.ideal_outputs["OUTPUT"]["max_v"]), (11.6, 12.3))
+        self.assertTrue(any("input filter" in note for note in results.rail_outputs["CONV"]["assumptions"]))
+        self.converter["fixed_dc_dc"]["enable_wiring"] = "controlled"
+        results = self.evaluate()
+        self.assertEqual(results.rail_outputs, {})
+        self.assertEqual(set(results.ideal_outputs), {"INPUT"})
+        self.assertEqual({issue.code for issue in results.issues}, {"isolated_enable_unconfirmed", "upstream_unavailable"})
+
+    def test_full_range_fit_and_actual_operating_conditions_are_independent_gates(self):
+        self.data["external_inputs"][0].update(nominal=19, tolerance=0.1)
+        self.input_values.update(nominal=19, tolerance=0.1)
+        self.assertEqual(self.evaluate().issues[0].parameter_diagnostics[0]["checks"][0]["code"], "input_uncovered")
+        self.data["external_inputs"][0].update(nominal=24, tolerance=0.1)
+        self.input_values.update(nominal=24, tolerance=0.1)
+        self.converter["parameter_sources"] = {}
+        self.assertEqual(self.evaluate().issues[0].parameter_keys, ["load_current_a"])
+        self.cfg.condition_sources.clear()
+        self.assertEqual(self.evaluate().issues[0].scope, "project")
+
+    def test_no_typical_mixed_source_or_other_part_is_allowed_even_in_exploration(self):
+        self.cfg.strict = False
+        source = self.converter["components"][0]["parameter_sources"]["vout_max_v"]
+        for patch in ({"limit_type": "typical"}, {"matched_part": "OTHER"}, {"revision": "B"},
+                      {"output_mode": "select_high"}, {"temperature_basis": "case"}):
+            with self.subTest(patch=patch):
+                original = source.copy()
+                source.update(patch)
+                results = self.evaluate()
+                self.assertEqual(results.rail_outputs, {})
+                self.assertEqual(results.issues[0].parameter_keys, ["vout_max_v"])
+                source.clear()
+                source.update(original)
+
+    def test_same_positive_net_without_return_does_not_power_a_following_module(self):
+        downstream = model()["blocks"][1]
+        downstream["input_net"] = "RADIO_V"
+        self.data["blocks"].append(downstream)
+        extraction = load(self.data)
+        self.assertEqual(resolve_supply(extraction)[0]["B1"].status, "pending")
+        extraction.connections = [{"id": "paired", "kind": "net_name", "status": "confirmed",
+            "evidence": "Same positive node", "return_evidence": "Same output return also traced",
+            "from": {"block_id": "CONV", "source_id": "S1", "net": "RADIO_V"},
+            "to": {"block_id": "B1", "source_id": "S1", "net": "RADIO_V"}}]
+        self.assertEqual(resolve_supply(extraction)[0]["B1"].upstream, "CONV")
+
+
 class JointTests(unittest.TestCase):
+    def test_operating_input_limit_blocks_the_affected_stage_and_not_independent_outputs(self):
+        data = model()
+        data["connections"] = []
+        data["external_inputs"].append({"block_id": "B2", "nominal": 6, "tolerance": 0.1})
+        data["operating_input_limits"] = [{"block_id": "B1", "min_v": 14, "max_v": 160,
+                                           "reference": "Fixture documented operating range"}]
+        results = run(load(data), WCCADefaults(), allow_partial_branches=True)
+        self.assertEqual(results["B1"], [])
+        self.assertTrue(results["B2"])
+        issue = next(item for item in results.issues if item.block_id == "B1")
+        self.assertEqual(issue.code, "operating_input_range_exceeded")
+        self.assertEqual(issue.severity, "unassessed")
+        self.assertIn("Fixture documented operating range", issue.reason)
+
+    def test_explicit_ideal_filters_copy_available_ranges_and_taint_only_dependent_results(self):
+        data = model()
+        data["parameter_workflow"] = True
+        data["blocks"].append({
+            "id": "B3", "name": "local regulator", "source_id": "S1",
+            "topology": "ldo_fixed", "input_net": "FILT", "output_net": "OUT3",
+            "components": [{"ref": "U3", "role": "regulator", "part": "MIC5209-5.0"}],
+            "test_points": [{"id": "TP3", "net": "OUT3"}],
+        })
+        data["ideal_pass_trial"] = {
+            "stages": [
+                {"id": "FILTER", "name": "input filter", "source_id": "S1",
+                 "topology": "input_protection_filter", "input_net": "VBAT", "output_net": "FILT"},
+                {"id": "OUTPUT", "name": "output filter", "source_id": "S1",
+                 "topology": "output_emi_filter", "input_net": "+5V", "output_net": "J2"},
+            ],
+            "inputs": [{"block_id": "FILTER", "nominal": 10, "tolerance": 0.1}],
+            "links": [{"from": "FILTER", "to": "B3", "return_evidence": "Exact same unnamed return traced on the original sheet"},
+                      {"from": "B1", "to": "OUTPUT", "reference_net": "GND"}],
+        }
+        extraction = load(data)
+        results = run(extraction, WCCADefaults(), allow_partial_branches=True)
+        self.assertEqual((results.ideal_outputs["FILTER"]["min_v"], results.ideal_outputs["FILTER"]["max_v"]), (9, 11))
+        self.assertIn("OUTPUT", results.ideal_outputs, "A calculated rail can feed a filter without a physical output TP")
+        self.assertNotIn("FILTER", results, "A trial output is not a new physical TP")
+        self.assertEqual(results["B3"][0].quality, "reference")
+        self.assertTrue(any(note.startswith("理想直通试算：") for note in results["B3"][0].assumptions))
+        self.assertEqual(results["B2"][0].quality, "supported")
+
+        formal = run(extraction, WCCADefaults(strict=True), allow_partial_branches=True)
+        self.assertFalse(formal.ideal_outputs)
+        self.assertFalse(formal["B3"])
+
+        data["ideal_pass_trial"]["links"] = []
+        disconnected = run(load(data), WCCADefaults(), allow_partial_branches=True)
+        self.assertFalse(disconnected["B3"], "A matching net name is not an allowed trial wire")
+        self.assertNotIn("OUTPUT", disconnected.ideal_outputs)
+        data["ideal_pass_trial"]["inputs"][0]["nominal"] = -10
+        reversed_diode = run(load(data), WCCADefaults(), allow_partial_branches=True)
+        self.assertNotIn("FILTER", reversed_diode.ideal_outputs)
+        self.assertIn("ideal_pass_polarity", [issue.code for issue in reversed_diode.issues])
+
     def test_no_supported_power_blocks_produces_a_drawing_level_unassessed_report(self):
         joint = model()
         joint.update(blocks=[], connections=[], external_inputs=[])
@@ -467,6 +636,42 @@ class JointTests(unittest.TestCase):
         wrong_input = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))
         self.assertEqual(wrong_input.issues[0].code, "unverified_parameters")
 
+    def test_adopted_local_pdf_revalidates_field_part_and_envelope_before_calculation(self):
+        data = model()
+        data.update(blocks=[data["blocks"][1]], connections=[])
+        data["external_inputs"][0]["reference"] = "fixture supply range"
+        block = data["blocks"][0]
+        manual = {"kind": "manual", "verified": True, "reference": "fixture operating data"}
+        block.update(load_current_a=0.02, parameter_sources={"load_current_a": manual},
+                     test_points=[{"id": "TP_LDO", "net": "+5V"}])
+        component = block["components"][0]
+        component["parameters"] = {"vout_nom": 5, "acc_total": 0.01, "dropout_max_v": 0.3}
+        component["parameter_sources"] = {key: manual for key in component["parameters"]}
+        proof = {"kind": "datasheet", "origin": "local_pdf", "verified": True, "reference": "fixture, p. 2",
+                 "document_sha256": "a" * 64, "quote": "Guaranteed total output accuracy: +/- 1%",
+                 "page": 2, "matched_part": component["part"], "parameter_key": "acc_total",
+                 "limit_type": "guaranteed", "condition_scope": "full_operating_range", "temp_min": 0,
+                 "temp_max": 50, "vin_min_v": 6, "vin_max_v": 20, "load_min_a": 0, "load_max_a": 0.1}
+        component["parameter_sources"]["acc_total"] = proof
+        self.assertEqual(run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))["B1"][0].tp_id,
+                         "TP_LDO")
+        for strict in (True, False):
+            result = run(load(data), WCCADefaults(strict=strict, temp_min=-20, temp_max=50))
+            self.assertEqual(result["B1"], [])
+            checks = result.issues[0].parameter_diagnostics[0]["checks"]
+            self.assertIn("temperature_uncovered", [check["code"] for check in checks])
+        for change, code in [({"parameter_key": "vout_nom"}, "local_evidence_invalid"),
+                             ({"matched_part": "MIC5209-3.3"}, "part_mismatch"),
+                             ({"limit_type": "typical"}, "not_guaranteed"),
+                             ({"load_max_a": 0.01}, "load_uncovered"),
+                             ({"vin_max_v": 12}, "input_uncovered")]:
+            with self.subTest(code=code):
+                component["parameter_sources"]["acc_total"] = {**proof, **change}
+                result = run(load(data), WCCADefaults(strict=True, temp_min=0, temp_max=50))
+                self.assertEqual(result["B1"], [])
+                checks = result.issues[0].parameter_diagnostics[0]["checks"]
+                self.assertIn(code, [check["code"] for check in checks])
+
     def test_strict_load_cannot_inherit_an_unverified_extraction_value(self):
         from src.topologies import AnalysisContext
         from src.wcca_engine import analyze_block
@@ -531,11 +736,52 @@ class JointTests(unittest.TestCase):
         self.assertIn("J1 pin 1 mates with J2 pin 3", report)
         self.assertIn("TP1 → S2", report)
 
+    def test_bad_auxiliary_tp_does_not_discard_the_actual_output_rail(self):
+        for with_output_tp in (True, False):
+            with self.subTest(with_output_tp=with_output_tp):
+                data = model()
+                source = data["blocks"][1]
+                if with_output_tp:
+                    source["test_points"] = [
+                        {"id": "TP_OUT", "net": "+5V", "bbox": [45, 40, 10, 10]},
+                        {"id": "TP_PEER", "net": "+5V", "bbox": [65, 40, 10, 10]},
+                    ]
+                source["test_points"].append({"id": "TP_EN", "net": "EN", "bbox": [10, 60, 10, 10]})
+                extraction, cfg = load(data), WCCADefaults()
+                results = run(extraction, cfg)
+                self.assertEqual([point.tp_id for point in results["B1"]],
+                                 ["TP_OUT", "TP_PEER"] if with_output_tp else [])
+                self.assertEqual([point.tp_id for point in results["B2"]], ["TP1"])
+                self.assertFalse(results.supply_graph["inputs"]["B2"]["blocked"])
+                self.assertEqual([(issue.scope, issue.block_id, issue.test_points) for issue in results.issues],
+                                 [("test_point", "B1", ["TP_EN"])])
+                report = render(extraction, results, cfg)
+                self.assertIn("受影响 TP: TP_EN", report)
+                self.assertIn("| TP1 |", report)
+                if with_output_tp:
+                    self.assertIn("| TP_OUT |", report)
+
     def test_pending_connections_fail_closed(self):
         data = model()
         data["connections"][0]["status"] = "pending"
         with self.assertRaisesRegex(ValueError, "unconfirmed"):
             run(load(data), WCCADefaults())
+
+    def test_partial_workbench_run_keeps_an_independent_branch_when_supply_is_not_resolved(self):
+        for state in ("pending", "conflict"):
+            with self.subTest(state=state):
+                data = model()
+                data["blocks"][1]["test_points"] = [{"id": "TP_OUT", "net": "+5V"}]
+                if state == "pending":
+                    data["connections"][0]["status"] = state
+                else:
+                    data["external_inputs"].append({"block_id": "B2", "nominal": 5, "tolerance": 0.1})
+                result = run(load(data), WCCADefaults(), allow_partial_branches=True)
+                self.assertEqual([point.tp_id for point in result["B1"]], ["TP_OUT"])
+                self.assertEqual(result["B2"], [])
+                self.assertEqual(result.supply_graph["inputs"]["B2"]["status"], state)
+                self.assertEqual([(issue.block_id, issue.code) for issue in result.issues],
+                                 [("B2", "unconfirmed_connection" if state == "pending" else "supply_conflict")])
 
     def test_missing_and_rejected_inputs_are_reported_without_fake_values(self):
         for status in ["rejected", "missing"]:

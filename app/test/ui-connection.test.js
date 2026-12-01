@@ -127,6 +127,30 @@ test("real Electron edits BOM-bound properties and compares immutable analysis r
   assert.equal(fs.existsSync(path.join(root, "copilot_inbox", ".listener_alive")), false);
 });
 
+test("real Electron highlights only diagnosed parameter fields and live condition errors", { timeout: 30000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-field-highlights-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--field-highlights-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /FIELD_HIGHLIGHTS_OK/);
+});
+
+test("real Electron leaves unresolved inlet wiring read-only while evaluating an independent branch", { timeout: 35000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-manual-inlet-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--unresolved-inlet-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /UNRESOLVED_INLET_OK/);
+});
+
 test("real Electron scopes failed research retries and preserves computed results on identical saves", { timeout: 60000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-scoped-ui-"));
   const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
@@ -142,10 +166,10 @@ test("real Electron scopes failed research retries and preserves computed result
 });
 
 for (const [strict, noSupported, title] of [
-  [false, false, "real Electron automatically delivers supported results, reference estimates, risks and unassessed branches"],
-  [true, false, "real Electron evaluates a multi-page PDF and separate BOM, checks rated risks and delivers a readable report"],
-  [true, true, "real Electron preserves a multi-page recognition with no supported modules and delivers an unassessed report"],
-]) test(title, { timeout: 60000 }, async t => {
+  [false, false, "real Electron prepares once and delivers reference results and risks only on explicit analysis"],
+  [true, false, "real Electron starts strict analysis with missing PDF and BOM conditions, then continues to a readable report"],
+  [true, true, "real Electron preserves a multi-page recognition with no supported modules and explicitly delivers an unassessed report"],
+]) test(title, { timeout: 90000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-automatic-ui-"));
   const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
@@ -171,6 +195,30 @@ test("real Electron uses the engine supply graph and locates whole modules indep
   child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
   const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   assert.equal(code, 0, output); assert.match(output, /SUPPLY_FLOW_OK/);
+});
+
+test("real Electron follows calculation targets and saves only necessary inputs before explicit analysis", { timeout: 45000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-route-ui-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--calculation-route-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /CALCULATION_ROUTE_OK/);
+});
+
+test("real Electron opts into ideal pass-through only for verified filters and keeps formal results separate", { timeout: 45000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-ideal-pass-ui-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--ideal-pass-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /IDEAL_PASS_OK/);
 });
 
 test("real Electron restores archives and previews reports without creating requests or rewriting files", { timeout: 30000 }, async t => {
@@ -220,6 +268,18 @@ test("real Electron sends local PDF hints only for submitted sources and falls b
   child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
   const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   assert.equal(code, 0, output); assert.match(output, /LOCAL_PDF_HINTS_OK/);
+});
+
+test("real Electron follows a printed upstream sheet reference before evaluating the PDF", { timeout: 60000 }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-pdf-upstream-"));
+  const env = { ...process.env, WCCA_TEST_DATA: root }; delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [path.join(__dirname, "..", "test-support", "connection-ui.cjs"),
+    "--parameter-workflow", "--pdf-upstream-only", "--copilot-managed"], { env });
+  let output = "";
+  t.after(() => { if (child.exitCode === null) child.kill(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+  assert.equal(code, 0, output); assert.match(output, /PDF_UPSTREAM_OK/);
 });
 
 test("real Electron reads cached official PDF pages and owns download cancellation and retry", { timeout: 45000 }, async t => {

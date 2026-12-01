@@ -57,8 +57,9 @@ def _kb_entry(ctx: AnalysisContext, component: Component, required: tuple[str, .
         value = component.parameters[key] if overridden else result.get(key)
         source = component.parameter_sources.get(key) if overridden else result.get("sources", {}).get(key)
         load_sensitive = key in {"acc_total", "dropout_max_v", "rout_min_ohm", "rout_max_ohm", "vf_min", "vf_max"}
-        if ctx.cfg.strict and (value is None or not source_covers_conditions(source, component.part,
-            ctx.cfg.temp_min, ctx.cfg.temp_max, load_a, input_rail, load_sensitive, component.role == "regulator")):
+        local = bool(source and source.get("origin") == "local_pdf")
+        if (ctx.cfg.strict or local) and (value is None or not source_covers_conditions(source, component.part,
+            ctx.cfg.temp_min, ctx.cfg.temp_max, load_a, input_rail, load_sensitive, component.role == "regulator", key=key)):
             reference = reference_source_reason(source, component.part, key, load_a, input_rail) if ctx.cfg.allow_reference and value is not None else ""
             if not reference:
                 raise parameter_unavailable(component, key, value, ctx.cfg.temp_min, ctx.cfg.temp_max,
@@ -103,6 +104,121 @@ def _find(block_components: list[Component], role: str) -> Component:
 
 def _fmt_pct(x: float) -> str:
     return f"±{x * 100:.3f}%"
+
+
+FIXED_ISOLATED_DC_DC = "isolated_dc_dc_fixed"
+_FIXED_OUTPUT_KEYS = ("vout_min_v", "vout_max_v")
+_FIXED_ENABLE = {"no_pin", "open", "input_return", "input_positive"}
+_FIXED_OUTPUT_MODES = {"default", "select_low", "select_high"}
+_ENVELOPE_BOUNDS = ("vin_min_v", "vin_max_v", "load_min_a", "load_max_a", "temp_min", "temp_max")
+
+
+def _finite(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def isolated_dc_dc_fixed(components: list[Component], tps, ctx: AnalysisContext,
+                         input_rail: RailRange, setup: dict | None, load_a: float | None,
+                         temperature_verified: bool) -> list[TPResult]:
+    regulator = _find(components, "regulator")
+    if not isinstance(setup, dict) or setup.get("paired_ports") is not True:
+        raise AnalysisUnavailable("isolated_ports_unconfirmed", "隔离 DC/DC 的输入或输出回流尚未成对确认",
+                                  scope="model", component_ref=regulator.ref)
+    part = regulator.part.strip().upper()
+    if not part or str(setup.get("part", "")).strip().upper() != part:
+        raise AnalysisUnavailable("isolated_part_unconfirmed", "器件型号与原图端口、控制证据尚未匹配",
+                                  scope="model", component_ref=regulator.ref, parameter_keys=["part"])
+    if setup.get("enable_wiring") not in _FIXED_ENABLE:
+        raise AnalysisUnavailable("isolated_enable_unconfirmed", "ON/OFF 由外部电路驱动或接法未确认；不能保证本工况内开启",
+                                  scope="model", component_ref=regulator.ref)
+    if setup.get("output_mode") not in _FIXED_OUTPUT_MODES:
+        raise AnalysisUnavailable("isolated_output_setting_unconfirmed", "未确认固定输出设置、默认调压及本地采样接法",
+                                  scope="model", component_ref=regulator.ref)
+
+    cfg = ctx.cfg
+    values = regulator.parameters
+    sources = regulator.parameter_sources
+
+    def unavailable(key, message, *, code="envelope_unverified", state="source_unverified",
+                    actual=None, documented=None, unit=""):
+        error = parameter_unavailable(regulator, key, values.get(key), cfg.temp_min, cfg.temp_max,
+                                      load_a, input_rail, True, True, source=sources.get(key))
+        if values.get(key) is not None and _finite(values[key]):
+            detail = error.parameter_diagnostics[0]
+            detail["state"] = state
+            detail["checks"] = [{"code": code, "message": message, "actual": actual, "documented": documented, "unit": unit}]
+            error.args = (f"器件 {regulator.ref}：{message}",)
+        return error
+
+    for key in ("vout_nom", *_FIXED_OUTPUT_KEYS):
+        value = values.get(key)
+        if value is None or not _finite(value):
+            raise parameter_unavailable(regulator, key, value, cfg.temp_min, cfg.temp_max,
+                                        load_a, input_rail, source=sources.get(key))
+    nominal, minimum, maximum = (values[key] for key in ("vout_nom", *_FIXED_OUTPUT_KEYS))
+    if not 0 < minimum <= nominal <= maximum:
+        raise AnalysisUnavailable("invalid_parameters", "固定 DC/DC 输出须满足 0 < 下限 ≤ 标称 ≤ 上限",
+                                  component_ref=regulator.ref, parameter_keys=["vout_nom", *_FIXED_OUTPUT_KEYS])
+    if not verified_source(sources.get("vout_nom")):
+        raise unavailable("vout_nom", "输出标称值缺少原图、BOM 或规格书依据")
+    nominal_source = sources["vout_nom"]
+    if nominal_source.get("origin") == "online" and (
+        nominal_source.get("official") is not True or nominal_source.get("spec_kind") != "nominal_rating" or
+        str(nominal_source.get("matched_part", "")).strip().upper() != part or
+        nominal_source.get("output_mode") != setup["output_mode"]
+    ):
+        raise unavailable("vout_nom", "标称值不是本型号和本图输出设置对应的原厂规格")
+
+    for key in _FIXED_OUTPUT_KEYS:
+        source = sources.get(key)
+        if not (verified_source(source) and source.get("verified") is True and source.get("origin") == "online" and
+                source.get("official") is True and source.get("limit_type") == "guaranteed" and
+                source.get("spec_kind") == "fixed_output_envelope" and
+                source.get("condition_scope") in {"full_operating_range", "bounded_operating_range"} and
+                source.get("model_kind") == FIXED_ISOLATED_DC_DC and str(source.get("url", "")).startswith("https://") and
+                type(source.get("page")) is int and source["page"] > 0 and
+                all(isinstance(source.get(field), str) and source[field].strip() for field in ("revision", "quote")) and
+                str(source.get("matched_part", "")).strip().upper() == part and
+                source.get("temperature_basis") == "ambient" and
+                all(_finite(source.get(field)) for field in _ENVELOPE_BOUNDS) and
+                0 < source["vin_min_v"] <= source["vin_max_v"] and
+                0 <= source["load_min_a"] <= source["load_max_a"] and
+                -273.15 <= source["temp_min"] <= source["temp_max"]):
+            raise unavailable(key, "需要同一精确料号、覆盖输入/负载/环境温度的原厂稳压输出保证限值；典型值、测试点或壳温限值不能代用")
+        if source.get("enable_wiring") != setup["enable_wiring"] or source.get("output_mode") != setup["output_mode"]:
+            raise unavailable(key, "原厂保证的开启接法或输出设定与本图不一致",
+                              code="configuration_uncovered", state="source_inapplicable")
+    lower, upper = (sources[key] for key in _FIXED_OUTPUT_KEYS)
+    if any(lower.get(key) != upper.get(key) for key in ("url", "revision", "manufacturer", *_ENVELOPE_BOUNDS)):
+        raise unavailable("vout_max_v", "输出上下限未引用同一份原厂资料的同一保证工况，不能拼接")
+    if not (0 < input_rail.v_min <= input_rail.v_max and
+            lower["vin_min_v"] - 1e-9 <= input_rail.v_min and input_rail.v_max <= lower["vin_max_v"] + 1e-9):
+        raise unavailable("vout_min_v", "原厂稳压输出限值不覆盖本次完整输入范围",
+                          code="input_uncovered", state="source_inapplicable",
+                          actual=[input_rail.v_min, input_rail.v_max],
+                          documented=[lower["vin_min_v"], lower["vin_max_v"]], unit="V")
+    if not temperature_verified:
+        raise AnalysisUnavailable("unverified_parameters", "固定隔离 DC/DC 需要有依据的实际环境温度范围",
+                                  scope="project", parameter_keys=["temp_min", "temp_max", "temperature_source"])
+    if not lower["temp_min"] <= cfg.temp_min <= cfg.temp_max <= lower["temp_max"]:
+        raise unavailable("vout_min_v", "原厂稳压输出限值不覆盖本次环境温度范围",
+                          code="temperature_uncovered", state="source_inapplicable",
+                          actual=[cfg.temp_min, cfg.temp_max], documented=[lower["temp_min"], lower["temp_max"]], unit="C")
+    if not _finite(load_a) or load_a < 0:
+        raise AnalysisUnavailable("unverified_parameters", "固定隔离 DC/DC 需要有依据的模块实际负载",
+                                  scope="module", component_ref=regulator.ref, parameter_keys=["load_current_a"])
+    if not lower["load_min_a"] <= load_a <= lower["load_max_a"]:
+        raise unavailable("vout_min_v", "原厂稳压输出限值不覆盖本次实际负载",
+                          code="load_uncovered", state="source_inapplicable",
+                          actual=load_a, documented=[lower["load_min_a"], lower["load_max_a"]], unit="A")
+
+    if not cfg.strict:
+        cfg.reference_notes.append("探索性分析；即使器件规格有保证，也不能作为正式最坏情况通过判定")
+    contributors = ["原厂稳态直流输出上下限；不含启动瞬态、纹波或统计 RSS",
+                    *dict.fromkeys([lower["reference"], upper["reference"]])]
+    # There is no independent statistical error model for the vendor envelope.
+    return [TPResult(tp_id=tp.id, net=tp.net, nominal=nominal, eva_min=minimum, eva_max=maximum,
+                     rss_min=minimum, rss_max=maximum, contributors=contributors.copy()) for tp in tps]
 
 
 # ---------- 1. 可调 Buck(LM2675-ADJ 类):Vout = Vref × (1 + Rtop/Rbot) ----------

@@ -57,7 +57,7 @@ app.setPath("userData", path.join(root, "electron-profile"));
 app.commandLine.appendSwitch("disable-gpu");
 
 const chatAttempts = [];
-const engineHold = { enabled: false, callback: null };
+const engineHold = { enabled: false, callback: null, launches: 0 };
 const originalExecFile = childProcess.execFile;
 childProcess.execFile = function (file, args, options, callback) {
   const command = args?.find(argument => typeof argument === "string" && argument.includes(" chat --mode agent --reuse-window "));
@@ -65,6 +65,7 @@ childProcess.execFile = function (file, args, options, callback) {
     chatAttempts.push(command);
     throw new Error("WCCA must notify this conversation, not create a new chat");
   }
+  if (args?.includes("analyze")) engineHold.launches++;
   if (engineHold.enabled && args?.includes("analyze")) {
     engineHold.callback = callback;
     return { stdout: new PassThrough(), stderr: new PassThrough() };
@@ -138,12 +139,17 @@ async function run(win) {
     assert.equal(confirmed.engine_health, "PASS");
     await until(async () => !(await view()).waiting);
     await evaluate('document.getElementById("pdf-modal").style.display="none"');
-    if (process.argv.includes("--automatic-assessment")) await require("./automatic-assessment.cjs")(win, root);
+    if (process.argv.includes("--automatic-assessment")) await require("./automatic-assessment.cjs")(win, root, () => engineHold.launches);
     else if (process.argv.includes("--pdf-preparation-only")) await require("./pdf-joint.cjs").verifyPdfPreparation(win, root);
     else if (process.argv.includes("--local-pdf-hints-only")) await require("./pdf-joint.cjs").verifyLocalPdfHints(win, root);
+    else if (process.argv.includes("--pdf-upstream-only")) await require("./pdf-joint.cjs").verifyPdfUpstream(win, root);
     else if (process.argv.includes("--archive-restore-only")) await require("./archive-restore.cjs")(win, root, fixtureImage);
     else if (process.argv.includes("--drawing-library-only")) await require("./drawing-library.cjs")(win, root, fixtureImage);
     else if (process.argv.includes("--supply-flow-only")) await require("./supply-flow.cjs")(win, root);
+    else if (process.argv.includes("--calculation-route-only")) await require("./supply-flow.cjs").verifyCalculationRoute(win, root, () => engineHold.launches);
+    else if (process.argv.includes("--ideal-pass-only")) await require("./supply-flow.cjs").verifyIdealPass(win, root, () => engineHold.launches);
+    else if (process.argv.includes("--unresolved-inlet-only")) await require("./supply-flow.cjs").verifyUnresolvedInlets(win, root, () => engineHold.launches);
+    else if (process.argv.includes("--field-highlights-only")) await require("./parameter-workflow.cjs").verifyFieldHighlights(win, root, fixtureImage);
     else if (process.argv.includes("--scoped-research-only")) await require("./parameter-workflow.cjs").verifyScopedResearch(win, root, fixtureImage);
     else if (process.argv.includes("--document-only")) await require("./parameter-workflow.cjs").verifyDocuments(win, root, fixtureImage);
     else await require("./parameter-workflow.cjs")(win, root, fixtureImage);
@@ -355,6 +361,9 @@ async function run(win) {
 
 app.on("browser-window-created", (_event, win) => {
   win.hide();
+  win.webContents.on("console-message", (_message, level, text, line, source) => {
+    if (level >= 3) console.error(`${source}:${line}: ${text}`);
+  });
   win.webContents.once("did-finish-load", () => {
     run(win).catch((error) => {
       console.error(error);

@@ -5,9 +5,11 @@ const os = require("node:os");
 const path = require("node:path");
 const { WorkspaceStore, renderAssessmentReport } = require("../workspace-store");
 const { createWorkspace, components, properties, editProperty, effectiveExtraction,
+  drawingDevices, drawingTestPoints, testPointFlow, assessmentIssueIndex,
   beginRun, completeRun, compareRuns, calculationProperties, issueScope, moduleDiagnostics,
   editCondition, conditionSettings, conditionConfirmed, inputConfiguration, supplyFlow, conditionTodos, parameterDiagnostics,
-  reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary, assessmentSnapshots, assessmentRevision } = require("../component-workspace");
+  reviewParameter, analysisSummary, nextStep, sameSettings, assessmentSummary, assessmentSnapshots, assessmentRevision,
+  projectSupply, supplyInputAnchor, blockingProjectConditions } = require("../component-workspace");
 
 function extraction() {
   return { source_image: "board", blocks: [{ id: "B1", topology: "buck_adj", source_id: "S1",
@@ -39,6 +41,128 @@ test("first pass copies known values into a marked scenario without changing act
   const withActual = beginRun(actual, conditionSettings(actual, { mode: "automatic", tempMin: 6, tempMax: 20 }));
   assert.equal(withActual.trial.temperature, undefined, "A user-recorded range must not be replaced by a trial");
   assert.equal(withActual.settings.tempMin, "6");
+});
+
+test("an observed upstream path does not turn a named rail into an independent trial input", () => {
+  const model = extraction();
+  model.blocks[0].input_net = "24V";
+  model.blocks.push({ id: "B2", topology: "ldo_fixed", input_net: "5V", output_net: "OUT2", components: [] });
+  model.drawing_structure = { stages: [{ id: "OBS", status: "unsupported_topology" }],
+    connections: [{ from: "OBS", to: "B1", status: "observed" }] };
+  const prepare = () => {
+    const workspace = createWorkspace(model);
+    return beginRun(workspace, conditionSettings(workspace, { mode: "automatic" }));
+  };
+  assert.deepEqual(prepare().trial.inputs.map(input => input.block_id), ["B2"]);
+  const values = { nominal: 24, tolerance: 0.1 };
+  const boundary = { block_id: "B1", ...values, reference: "Fixture project input measurement",
+    source: { kind: "project", verified: true, reference: "Fixture project input measurement", values } };
+  model.external_inputs = [boundary];
+  assert.deepEqual(prepare().extraction.external_inputs.find(input => input.block_id === "B1"), boundary,
+    "An independently verified boundary can still be used to calculate a partial schematic");
+});
+
+test("a shared project inlet supplies only direct modeled branches and freezes its range and proof", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-project-entry-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "extraction.json");
+  const inlet = { id: "J1-entry", ref: "J1", source_id: "S1", pin: "1", return_pin: "2",
+    net: "VBAT", reference_net: "GND_IN", bbox: [5, 5, 12, 12], evidence: "Fixture connector evidence", target_ids: ["B1", "B2", "EMI", "B4"] };
+  const block = (id, input_net, source_id = "S1") => ({
+    id, name: id, topology: "ldo_fixed", source_id, input_net, output_net: id + "-OUT", components: [], test_points: [],
+  });
+  const model = { blocks: [block("B1", "VBAT"), block("B2", "VBAT"), block("B3", "FILTERED"), block("B4", "VBAT", "S2"),
+    block("B5", "24V")], power_entries: [inlet], external_inputs: [],
+  drawing_structure: { stages: [{ id: "EMI", source_id: "S1", name: "输入滤波", input_net: "VBAT", output_net: "FILTERED", status: "unsupported_topology" }],
+    connections: [{ from: "EMI", to: "B3", status: "observed" }] } };
+  fs.writeFileSync(file, JSON.stringify(model));
+  const store = new WorkspaceStore(root);
+  const before = store.open(file).workspace;
+  const settings = { mode: "automatic" };
+  const beforeRun = beginRun(before, conditionSettings(before, settings));
+  assert.deepEqual(blockingProjectConditions(beforeRun), [], "Preparation does not request values before analysis");
+  const missingResults = { _issues: ["B1", "B2", "B3", "B4", "B5"].map(block_id =>
+    ({ block_id, code: "missing_input", scope: "input", severity: "unassessed" })) };
+  assert.deepEqual(blockingProjectConditions({ ...beforeRun, results: missingResults }).map(task => [task.key, task.block_ids]),
+    [["power.J1-entry", ["B1", "B2"]]], "Only the proven inlet of direct calculable branches needs its actual range once");
+  assert.deepEqual(conditionTodos(before, settings).filter(item => item.scope === "input").map(item => [item.type, item.block_ids]),
+    [["powerEntry", ["B1", "B2"]]]);
+  assert.deepEqual(beginRun(before, conditionSettings(before, settings)).extraction.external_inputs, [],
+    "Neither the confirmed inlet nor an unknown voltage-like rail may be guessed");
+  const save = (revision, input) => store.save(file, revision, [], { powerEntries: { [inlet.id]: input } });
+  assert.throws(() => save(0, { min_v: 0, max_v: 16, reference: "Fixture supply specification" }), /上下限/);
+  assert.throws(() => save(0, { min_v: 12, max_v: 16 }), /项目依据/);
+  assert.throws(() => store.save(file, 0, [], { powerEntries: { unknown: { min_v: 12, max_v: 16, reference: "Incorrect" } } }), /入口未确认/);
+  const recorded = { min_v: 12, max_v: 16, reference: "Fixture supply specification" };
+  const saved = save(0, recorded);
+  assert.equal(saved.revision, 1);
+  assert.equal(save(1, recorded).revision, 1, "An unchanged entry does not invalidate the current assessment");
+  const snapshot = beginRun(saved, conditionSettings(saved, settings));
+  const numeric = snapshot.extraction.external_inputs;
+  assert.deepEqual(numeric.map(input => input.block_id), ["B1", "B2"]);
+  for (const { nominal, tolerance, source } of numeric) {
+    assert.equal(source.power_entry_id, inlet.id);
+    assert.equal(conditionConfirmed(source, { nominal, tolerance }), true);
+  }
+  assert.equal(projectSupply(snapshot.extraction).trace("B3").modelBlocker.id, "EMI");
+  const results = { _analysis_status: "partial", B1: [], _issues: [
+    { block_id: "B3", code: "missing_input", scope: "input", reason: "Fixture unmodeled upstream" },
+  ] };
+  const summary = assessmentSummary({ ...snapshot, results });
+  assert.equal(summary.unassessed[0].title, "前级缺计算模型");
+  assert.equal(summary.unassessed[0].power_entry_id, inlet.id);
+  assert.match(renderAssessmentReport({ ...snapshot, results }).content, /J1.*12～16 V.*Fixture supply specification/);
+  const cleared = save(1, null);
+  assert.deepEqual(effectiveExtraction(cleared).external_inputs, []);
+  const after = { ...beginRun(cleared, conditionSettings(cleared, settings)), results };
+  assert.equal(snapshot.extraction.power_entries[0].range.min_v, 12);
+  const compare = compareRuns(cleared, { ...snapshot, results }, after);
+  assert.ok(compare.settings.some(change => /J1 供电范围/.test(change.label) && change.after === null));
+  assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(model));
+});
+
+test("previous manual inlet records remain usable and revocable without introducing manually transcribed wiring", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-manual-entry-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "extraction.json");
+  const site = { source_id: "S1", board_id: "A" };
+  const stage = (id, input_net, output_net, x, extra = {}) => ({ id, name: id, ...site, input_net, output_net,
+    status: "unsupported_topology", anchors: [{ kind: "input", net: input_net, bbox: [x, 20, 10, 10] }], ...extra });
+  const connector = (ref, x, extra = {}) => ({ ref, ...site, bbox: [x, 0, 10, 10], drawing_kind: "connector", ...extra });
+  const block = (id, input_net, output_net) => ({ id, name: id, ...site, input_net, output_net,
+    topology: "ldo_fixed", components: [{ ref: `U${id}`, role: "regulator" }], test_points: [] });
+  const model = { sources: [{ id: "S1", width: 200, height: 100 }, { id: "S2", width: 200, height: 100 }],
+    blocks: [block("1", "FILTERED", "REGULATED"), block("2", "24V", "OTHER")],
+    inventory: [connector("J1", 0), connector("J8", 20), connector("J9", 30, { board_id: "B" }),
+      connector("J10", 40, { source_id: "S2" }), connector("J11", 55, { functional_areas: ["output"] })],
+    drawing_structure: { stages: [
+      stage("EMI", "VBAT_IN", "FILTERED", 60), stage("SWITCH", "VBAT_IN", "MON", 75),
+      stage("AMBIG", "VBAT_IN", "AMBIG-OUT", 90), stage("ISOLATED", "VBAT_IN", "ISO", 100, { board_id: "B" }),
+      stage("NO_EVIDENCE", "VBAT_IN", "OTHER-OUT", 110, { anchors: [] }),
+    ], connections: [{ from: "EMI", to: "1", status: "observed" }, { from: "EMI", to: "AMBIG", status: "pending" }] } };
+  fs.writeFileSync(file, JSON.stringify(model));
+  const store = new WorkspaceStore(root);
+  assert.deepEqual(supplyInputAnchor(model, model.drawing_structure.stages[0]), { source_id: "S1", bbox: [60, 20, 10, 10] });
+  assert.equal(supplyInputAnchor(model, model.drawing_structure.stages.at(-1)), null);
+  assert.throws(() => store.save(file, 0, [], { powerEntryBinding: {} }), /不再接收手填接线/);
+  const id = "manual-supply-legacy";
+  const workspace = store.open(file).workspace;
+  workspace.manualPowerEntries = { [id]: { id, ...connector("J1", 0), pin: "3/4", return_pin: "1/2", net: "VBAT_IN", reference_net: "GND_IN",
+    evidence: "Previously confirmed fixture", target_ids: ["EMI", "SWITCH"], manual_evidence: { EMI: "Previously confirmed fixture", SWITCH: "Fixture fan-out evidence" } } };
+  fs.writeFileSync(path.join(root, "workspace.json"), JSON.stringify(workspace));
+  const saved = store.save(file, 0, [], { powerEntries: { [id]: { min_v: 12, max_v: 16, reference: "Fixture actual supply" } } });
+  const numeric = effectiveExtraction(saved);
+  assert.equal(numeric.power_entries.length, 1, "The same inlet still stores one range");
+  assert.deepEqual(numeric.power_entries[0].target_ids, ["EMI", "SWITCH"]);
+  assert.equal(numeric.power_entries[0].manual_evidence.SWITCH, "Fixture fan-out evidence");
+  assert.deepEqual(numeric.external_inputs || [], [], "The structural filter does not pass its inlet voltage to the modeled regulator");
+  assert.equal(projectSupply(numeric).trace("1").modelBlocker.id, "EMI");
+  const run = beginRun(saved, conditionSettings(saved, { mode: "automatic" }));
+  assert.deepEqual(run.trial.inputs.map(input => input.block_id), ["2"], "An unrelated inlet record does not change older trial inputs");
+  const revoked = store.save(file, saved.revision, [], { removePowerEntryBinding: id });
+  assert.equal(projectSupply(effectiveExtraction(revoked)).entries.length, 0);
+  assert.equal(run.extraction.power_entries[0].range.min_v, 12, "Removing a draft binding does not rewrite a frozen run");
+  assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(model));
 });
 
 test("BOM rows bind exact references and preserve original values and conflicts", () => {
@@ -75,6 +199,44 @@ test("multi-unit symbols share one physical device and do not merge unrelated bo
   const devices = components(workspace).filter(component => component.ref === "U5");
   assert.equal(devices.length, 2);
   assert.equal(devices.find(device => device.board === "board").members.length, 2);
+});
+
+test("the drawing catalog keeps functional groups and BOM-only entries separate without changing model types", () => {
+  const model = extraction();
+  model.blocks[0].components.push({ ref: "U9", part: "FIXTURE", role: "regulator", bbox: [10, 10, 20, 20] });
+  model.inventory.push(
+    { ref: "U9", source_id: "S1", drawing_kind: "ic", functional_areas: ["conversion"], bbox: [10, 10, 20, 20] },
+    { ref: "U5A", board_id: "other", drawing_kind: "opamp", functional_areas: ["control"] },
+    { ref: "TP7", role: "testpoint", bbox: [3, 4, 5, 6] },
+  );
+  const workspace = createWorkspace(model, { rows: [{ refs: ["J99"] }] });
+  const catalog = drawingDevices(model, workspace.bom);
+  assert.equal(catalog.filter(device => device.ref === "U5").length, 2);
+  assert.equal(catalog.find(device => device.ref === "U9").kind, "集成电路");
+  assert.deepEqual(catalog.find(device => device.ref === "R2").areas, ["feedback"]);
+  assert.equal(catalog.find(device => device.ref === "J99").bomOnly, true);
+  assert.ok(!catalog.some(device => device.ref === "TP7"));
+  const evaluated = effectiveExtraction(workspace).blocks[0].components.find(device => device.ref === "U9");
+  assert.equal(evaluated.parameters.device_kind, "buck_adj", "Display-only categories cannot replace the calculation topology");
+});
+
+test("physical test points are not duplicated or attached to another page's same-named voltage result", () => {
+  const model = extraction();
+  model.sources = [{ id: "S1" }, { id: "S2" }];
+  model.blocks[0].test_points = [{ id: "TP7", net: "OUT", bbox: [3, 4, 5, 6] }];
+  model.test_points = [
+    { id: "TP7", source_id: "S1", net: "OUT", reference_net: "GND_ISO", bbox: [3, 4, 5, 6] },
+    { id: "TP7", source_id: "S2", net: "CTRL", bbox: [3, 4, 5, 6] },
+    { id: "__output__", source_id: "S2", net: "OUT", bbox: [8, 4, 5, 6] },
+  ];
+  const original = JSON.stringify(model);
+  const [bound, independent] = drawingTestPoints(model);
+  assert.equal(drawingTestPoints(model).length, 2);
+  assert.equal(bound.resultKey, "B1:TP7");
+  assert.equal(bound.reference_net, "GND_ISO");
+  assert.equal(independent.source_id, "S2");
+  assert.equal(independent.resultKey, "");
+  assert.equal(JSON.stringify(model), original);
 });
 
 test("run snapshots are immutable and failed rounds do not replace successful history", () => {
@@ -489,6 +651,19 @@ test("condition checks list independent missing inputs and preserve network-name
   assert.equal(JSON.stringify(workspace.baseline), JSON.stringify(model));
 });
 
+test("a local PDF with load-dependent coverage requires a real load even for exploratory analysis", () => {
+  const model = extraction();
+  model.blocks[0].topology = "ldo_fixed";
+  model.blocks[0].components = [{ ref: "U1", role: "regulator", part: "FIXTURE-LDO",
+    parameters: { dropout_max_v: 0.25 }, parameter_sources: {
+      dropout_max_v: { origin: "local_pdf", load_min_a: 0, load_max_a: 0.1 },
+    } }];
+  let workspace = createWorkspace(model);
+  assert.ok(conditionTodos(workspace, { mode: "exploratory" }).some(todo => todo.type === "moduleLoad"));
+  workspace = editCondition(workspace, "load", { load: 0.02 }, { kind: "manual", verified: true });
+  assert.ok(!conditionTodos(workspace, { mode: "exploratory", load: 0.02 }).some(todo => todo.type === "moduleLoad"));
+});
+
 test("archive condition saves isolate temperature, module load and supply evidence from original data", context => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wcca-conditions-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -572,6 +747,10 @@ test("parameter actions distinguish filling a value from verifying an existing v
     { key: "tcr_ppm", value: null, state: "value_missing", checks: [] }] })[0];
   assert.equal(missing.action, "value");
   assert.match(missing.action_label, /^补充/);
+  const pointOnly = parameterDiagnostics(workspace, { ...issue, scope: "test_point", test_points: ["TP2"] })[0];
+  assert.equal(pointOnly.device_id, detail.device_id);
+  assert.equal(pointOnly.key, "tcr_ppm");
+  assert.deepEqual(parameterDiagnostics(workspace, { ...issue, scope: "test_point", component_ref: "" }), []);
   const old = parameterDiagnostics(workspace, { block_id: "B1", code: "unverified_parameters",
     reason: "电阻 R4 的 tcr_ppm 缺少有依据的参数；不使用经验默认值" })[0];
   assert.equal(old.value, 100);
@@ -704,6 +883,57 @@ test("current-check evidence can be reviewed without manufacturing a numbered ro
   assert.equal(JSON.stringify(reviewed.check), originalCheck);
   assert.equal(effectiveExtraction(reviewed).blocks[0].components[1].tcr_ppm, 100);
   assert.throws(() => reviewParameter(reviewed, review), /变化/);
+});
+
+test("a physical TP traces verified branches but not peers, same names on other pages or past a pending edge", () => {
+  const model = { source_image: "board", blocks: [
+    { id: "A", source_id: "S1", input_net: "FILTERED", output_net: "OUT", test_points: [
+      { id: "TP1", net: "OUT" }, { id: "TP_PEER", net: "OUT" },
+    ] },
+    { id: "B", source_id: "S2", input_net: "OUT", output_net: "B_OUT", test_points: [{ id: "TP2", net: "B_OUT" }] },
+    { id: "C", source_id: "S2", input_net: "B_OUT", output_net: "C_OUT", test_points: [{ id: "TP3", net: "C_OUT" }] },
+    { id: "PENDING", source_id: "S3" }, { id: "BEHIND", source_id: "S3" },
+  ], drawing_structure: { stages: [
+    { id: "FILTER", source_id: "S1", output_net: "FILTERED", status: "unsupported_topology" },
+  ], connections: [{ from: "FILTER", to: "A", status: "observed" }] }, test_points: [
+    { id: "TP1", net: "OUT", source_id: "S2" },
+    { id: "TP_FILTER", net: "FILTERED", reference_net: "ISO_GND", source_id: "S1",
+      binding: { stage_id: "FILTER", port: "output", reference_net: "ISO_GND", evidence: "Direct wire to the output pin" } },
+  ] };
+  const checked = { schema_version: 1, inputs: {
+    A: { status: "unknown" }, B: { status: "connected", upstream: "A", blocked: true },
+    C: { status: "connected", upstream: "B", blocked: true },
+    PENDING: { status: "pending", candidates: ["A"] }, BEHIND: { status: "connected", upstream: "PENDING" },
+  } };
+  const localIssue = { block_id: "A", code: "unsupported_test_point", scope: "test_point", test_points: ["TP_PEER"] };
+  const results = { _supply_graph: checked, _issues: [localIssue], A: [], B: [], C: [] };
+  const all = drawingTestPoints(model);
+  const get = (id, source) => all.find(point => point.id === id && point.source_id === source);
+  const pack = steps => steps.map(step => [step.id, step.status, step.blocked]).sort();
+  const flow = testPointFlow(model, get("TP1", "S1"), results);
+  assert.deepEqual(pack(flow.upstream), [["FILTER", "observed", false]]);
+  assert.deepEqual(pack(flow.downstream), [["B", "confirmed", true], ["C", "confirmed", true], ["PENDING", "pending", false]]);
+  assert.deepEqual(flow.downstream.flatMap(item => item.points.map(point => point.id)), ["TP2", "TP3"]);
+  assert.equal(flow.localIssue, undefined);
+  assert.equal(testPointFlow(model, get("TP1", "S2"), results), null, "A repeated TP name is not a binding");
+  const upstream = testPointFlow(model, get("TP_FILTER", "S1"), results);
+  assert.deepEqual(pack(upstream.downstream), [
+    ["A", "observed", false], ["B", "observed", false], ["C", "observed", false], ["PENDING", "pending", false],
+  ]);
+  assert.equal(testPointFlow(model, { ...get("TP_FILTER", "S1"), reference_net: "GND" }, results), null);
+  assert.ok(testPointFlow(model, get("TP1", "S1"), {}, checked).downstream.every(step => !step.blocked),
+    "A topology inspection alone cannot claim the calculation blocked");
+  const withSource = { ...model, blocks: [...model.blocks, { id: "SOURCE", source_id: "S1" }] };
+  const linkedInput = { ...results, _supply_graph: { ...checked, inputs: { ...checked.inputs,
+    A: { status: "connected", upstream: "SOURCE", blocked: false }, SOURCE: { status: "external" } } } };
+  const tracedBack = testPointFlow(withSource, get("TP3", "S2"), linkedInput).upstream;
+  assert.equal(tracedBack.find(step => step.id === "A").viaStage.id, "B");
+  assert.equal(tracedBack.find(step => step.id === "A").blocked, true);
+  assert.equal(tracedBack.find(step => step.id === "SOURCE").blocked, false,
+    "Blocked descendants do not make healthy ancestors blocked");
+  const indexed = assessmentIssueIndex([localIssue]);
+  assert.equal(indexed.blocks.A, undefined);
+  assert.equal(indexed.points.get(JSON.stringify(["A", "TP_PEER"])), localIssue);
 });
 
 test("supply flow distinguishes a single rail's branches, recorded output voltages and actual downstream blocking", () => {

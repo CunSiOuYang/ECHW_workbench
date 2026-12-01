@@ -8,6 +8,7 @@ from pathlib import PureWindowsPath
 from typing import Literal
 
 from .models import CircuitBlock, Extraction, RailRange
+from .topologies import FIXED_ISOLATED_DC_DC
 
 
 @dataclass
@@ -32,6 +33,17 @@ def _number(value, label, positive=False):
     if positive and value <= 0:
         raise ValueError(f"{label}: must be positive")
     return value
+
+
+def _needs_paired_supply(source: CircuitBlock, target: CircuitBlock) -> bool:
+    return FIXED_ISOLATED_DC_DC in (source.topology, target.topology)
+
+
+def _paired_supply(link: dict, source: CircuitBlock, target: CircuitBlock) -> bool:
+    proof = link.get("return_evidence")
+    return (isinstance(proof, str) and bool(proof.strip()) and source.source_id == target.source_id and
+            source.board_id == target.board_id and source.output_net == target.input_net and
+            link["from"].get("source_id") == source.source_id and link["to"].get("source_id") == target.source_id)
 
 
 def _validated_links(extraction: Extraction, blocks: dict[str, CircuitBlock]):
@@ -117,19 +129,40 @@ def _validated_links(extraction: Extraction, blocks: dict[str, CircuitBlock]):
         if link["status"] == "pending":
             pending.setdefault(ends[1].id, []).append(ends[0].id)
         elif link["status"] == "confirmed":
-            cross_page = ends[0].source_id != ends[1].source_id or link["from"]["source_id"] != link["to"]["source_id"]
-            confirmed.setdefault(ends[1].id, []).append((ends[0].id, cross_page))
+            if _needs_paired_supply(*ends) and not _paired_supply(link, *ends):
+                pending.setdefault(ends[1].id, []).append(ends[0].id)
+            else:
+                cross_page = ends[0].source_id != ends[1].source_id or link["from"]["source_id"] != link["to"]["source_id"]
+                confirmed.setdefault(ends[1].id, []).append((ends[0].id, cross_page))
         elif link["status"] == "rejected":
             rejected.add((ends[0].id, ends[1].id))
     return confirmed, pending, rejected
 
 
-def resolve_supply(extraction: Extraction, *, allow_unresolved: bool = False) -> tuple[dict[str, SupplyInput], dict[str, RailRange]]:
+def resolve_supply(extraction: Extraction, *, allow_unresolved: bool = False,
+                   trial_ids: frozenset[str] = frozenset(), trial_links: tuple[tuple[str, str], ...] = ()
+                   ) -> tuple[dict[str, SupplyInput], dict[str, RailRange]]:
     joint = bool(extraction.sources) or extraction.schema_version != 1
     blocks = {block.id: block for block in extraction.blocks}
     if len(blocks) != len(extraction.blocks) or any(not block_id for block_id in blocks):
         raise ValueError("Invalid or duplicate block IDs")
     confirmed, pending, rejected = _validated_links(extraction, blocks) if joint else ({}, {}, set())
+    if not joint:
+        for link in extraction.connections:
+            fr, to = link.get("from", {}), link.get("to", {})
+            source, target = blocks.get(fr.get("block_id")), blocks.get(to.get("block_id"))
+            if not source or not target or source is target or not _needs_paired_supply(source, target):
+                continue
+            if link.get("status") == "rejected":
+                rejected.add((source.id, target.id))
+            elif (link.get("status") == "confirmed" and fr.get("net") == source.output_net and
+                  to.get("net") == target.input_net and _paired_supply(link, source, target)):
+                confirmed.setdefault(target.id, []).append((source.id, False))
+            else:
+                pending.setdefault(target.id, []).append(source.id)
+    for source, target in trial_links:
+        if (source, target) not in rejected:
+            confirmed.setdefault(target, []).append((source, False))
 
     producers: dict[tuple[str, str], list[str]] = {}
     for block in blocks.values():
@@ -154,8 +187,12 @@ def resolve_supply(extraction: Extraction, *, allow_unresolved: bool = False) ->
             inputs[bid] = SupplyInput("pending", candidates=list(dict.fromkeys([*pending[bid], *(source for source, _ in explicit)])))
             continue
         # A matching net name only implies a connection on the same sheet.
-        choices = explicit or [(source, False) for source in producers.get((block.source_id if joint else "", block.input_net), [])
-                               if source != bid and (source, bid) not in rejected]
+        local = [source for source in producers.get((block.source_id if joint else "", block.input_net), [])
+                 if source != bid and source not in trial_ids and bid not in trial_ids and (source, bid) not in rejected]
+        if not explicit and any(_needs_paired_supply(blocks[source], block) for source in local):
+            inputs[bid] = SupplyInput("pending", candidates=local)
+            continue
+        choices = explicit or [(source, False) for source in local]
         saved = entries.get(bid, [])
         if len(choices) > 1 or len(saved) > 1 or choices and saved:
             inputs[bid] = SupplyInput("conflict", candidates=list(dict.fromkeys(source for source, _ in choices)))
@@ -163,7 +200,7 @@ def resolve_supply(extraction: Extraction, *, allow_unresolved: bool = False) ->
             source, cross_page = choices[0]
             inputs[bid] = SupplyInput("connected", upstream=source, cross_page=cross_page)
         else:
-            entry = saved[0] if saved else common
+            entry = saved[0] if saved else None if bid in trial_ids else common
             if entry is None:
                 inputs[bid] = SupplyInput("unknown")
                 continue
@@ -204,14 +241,17 @@ def _external_values(entry: dict, bid: str, *, allow_unresolved: bool) -> tuple[
     return nom, tol
 
 
-def prepare_power_tree(extraction: Extraction, *, allow_missing_inputs: bool, allow_unresolved: bool):
-    inputs, external = resolve_supply(extraction, allow_unresolved=allow_unresolved)
+def prepare_power_tree(extraction: Extraction, *, allow_missing_inputs: bool, allow_unresolved: bool,
+                       allow_partial_branches: bool = False, trial_ids: frozenset[str] = frozenset(),
+                       trial_links: tuple[tuple[str, str], ...] = ()):
+    inputs, external = resolve_supply(extraction, allow_unresolved=allow_unresolved or allow_partial_branches,
+                                      trial_ids=trial_ids, trial_links=trial_links)
     for bid, item in inputs.items():
-        if item.status == "pending" and not allow_unresolved:
+        if item.status == "pending" and not (allow_unresolved or allow_partial_branches):
             raise ValueError(f"Block {bid}: unconfirmed supply connection; confirm or reject it before WCCA")
-        if item.status == "conflict":
+        if item.status == "conflict" and not allow_partial_branches:
             raise ValueError(f"Block {bid}: ambiguous local power net, multiple input producers or conflicting external inputs")
-        if item.status == "cycle":
+        if item.status == "cycle" and not allow_partial_branches:
             raise ValueError(f"Block {bid}: power tree contains a cycle")
         if not allow_missing_inputs and item.status != "connected" and bid not in external:
             raise ValueError(f"Block {bid}: disconnected/unconfirmed input; specify external_inputs or a confirmed connection")
